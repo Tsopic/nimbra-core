@@ -45,13 +45,21 @@ use crate::mail::{
 };
 use crate::store::Store;
 
+pub mod address_book;
+pub mod calendar;
 mod discover;
 mod events;
 mod list;
 mod mapping;
+pub mod oauth;
 mod read;
 mod send;
+pub mod settings;
+mod shared;
+pub use shared::{Delegation, SharedMailbox};
+pub mod sieve;
 mod sync;
+mod websocket;
 mod write;
 
 #[cfg(test)]
@@ -101,6 +109,9 @@ pub struct Server {
     /// other than Fastmail take); `None`: an API token (Bearer), as Fastmail's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    #[cfg(feature = "jmap-shared")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Delegation>,
 }
 
 impl Server {
@@ -129,20 +140,18 @@ impl Server {
 
 // ------------------------------------------------------------------ the token or password
 
-fn keychain(account: &str) -> Result<keyring::Entry> {
+fn keychain(account: &str) -> Result<String> {
     if account.is_empty() || !crate::mail::is_account_id(account) {
         bail!("unexpected account id");
     }
-    crate::secret_store::prepare();
-    keyring::Entry::new(KEYCHAIN_SERVICE, &format!("{KEYCHAIN_USER}-{account}"))
-        .context("opening the system keychain")
+    Ok(format!("{KEYCHAIN_USER}-{account}"))
 }
 
 /// The account's saved API token or password: `None` when there is none. A keychain that cannot be
 /// read (denied, locked) is an error, which is not the same as having none. Blocking
 /// (Keychain).
 pub fn stored_token(account: &str) -> Result<Option<String>> {
-    match keychain(account)?.get_password() {
+    match crate::secret_store::load(KEYCHAIN_SERVICE, &keychain(account)?) {
         Ok(token) => Ok(Some(token)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => Err(error).context("reading the token from the system keychain"),
@@ -151,16 +160,25 @@ pub fn stored_token(account: &str) -> Result<Option<String>> {
 
 /// Keeps the account's API token or password in the keychain. Blocking (Keychain).
 pub fn store_token(account: &str, token: &str) -> Result<()> {
-    keychain(account)?
-        .set_password(token)
+    let _guard = oauth::REFRESH
+        .lock()
+        .map_err(|_| anyhow!("The sign-in is busy."))?;
+    store_token_unlocked(account, token)
+}
+
+fn store_token_unlocked(account: &str, token: &str) -> Result<()> {
+    crate::secret_store::save(KEYCHAIN_SERVICE, &keychain(account)?, token)
         .context("saving the token to the system keychain")
 }
 
 /// Deletes the account's API token or password from the keychain, if there is one.
 /// Blocking (Keychain).
 pub fn forget_token(account: &str) {
+    let _guard = oauth::REFRESH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if let Ok(entry) = keychain(account) {
-        let _ = entry.delete_credential();
+        crate::secret_store::forget(KEYCHAIN_SERVICE, &entry);
     }
 }
 
@@ -222,6 +240,10 @@ pub(crate) struct Session {
     pub(crate) download_url: String,
     pub(crate) upload_url: String,
     pub(crate) event_source_url: Option<String>,
+    pub(crate) web_socket_url: Option<String>,
+    extension_accounts: HashMap<String, String>,
+    shared_mailboxes: Vec<SharedMailbox>,
+    read_only: bool,
     /// The mail account (`primaryAccounts`).
     pub(crate) account_id: String,
     pub(crate) username: String,
@@ -231,6 +253,18 @@ pub(crate) struct Session {
     pub(crate) max_mailboxes: Option<u64>,
     /// The token may send (`urn:ietf:params:jmap:submission`).
     pub(crate) can_send: bool,
+}
+
+impl Session {
+    fn target(&self, capability: &str) -> Result<&str> {
+        if capability == MAIL {
+            return Ok(&self.account_id);
+        }
+        self.extension_accounts
+            .get(capability)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("This account does not support that JMAP feature."))
+    }
 }
 
 /// Whether `id` is a JMAP id (RFC 8620 1.2): 1 to 255 of `A-Za-z0-9_-`.
@@ -357,8 +391,42 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
         .cloned()
         .unwrap_or(Value::Null);
     let as_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let api_url = url("apiUrl")?;
+    let web_socket_url = capabilities
+        .get("urn:ietf:params:jmap:websocket")
+        .filter(|ws| ws.get("supportsPush").and_then(Value::as_bool) == Some(true))
+        .and_then(|ws| ws.get("url")?.as_str())
+        .and_then(|raw| {
+            let ws = url::Url::parse(raw).ok()?;
+            let api = url::Url::parse(&api_url).ok()?;
+            (ws.scheme() == "wss"
+                && ws.host() == api.host()
+                && ws.port_or_known_default() == api.port_or_known_default()
+                && ws.username().is_empty()
+                && ws.password().is_none()
+                && ws.fragment().is_none())
+            .then(|| ws.to_string())
+        });
+    let mut extension_accounts = HashMap::new();
+    for capability in capabilities.keys() {
+        let target = value["primaryAccounts"]
+            .get(capability)
+            .and_then(Value::as_str)
+            .unwrap_or(&account_id);
+        if is_id(target)
+            && value["accounts"][target]["accountCapabilities"]
+                .get(capability)
+                .is_some()
+        {
+            extension_accounts.insert(capability.clone(), target.to_owned());
+        }
+    }
     Ok(Session {
-        api_url: url("apiUrl")?,
+        api_url,
+        web_socket_url,
+        extension_accounts,
+        shared_mailboxes: shared::mailboxes(value, &account_id),
+        read_only: account["isReadOnly"].as_bool().unwrap_or(false),
         download_url: url("downloadUrl")?,
         upload_url: url("uploadUrl")?,
         event_source_url,
@@ -835,7 +903,7 @@ pub struct Client {
     server: Server,
     /// The `Authorization` header, with the API token or password in it. Never logged,
     /// never in an error.
-    authorization: String,
+    authorization: Arc<Credentials>,
     session: Mutex<Option<Arc<Session>>>,
     /// The mailboxes, as last fetched (`mapping::Mailboxes`).
     mailboxes: Mutex<Option<Arc<mapping::Mailboxes>>>,
@@ -852,6 +920,28 @@ pub struct Client {
     watch: Arc<events::Watch>,
 }
 
+struct Credentials {
+    account: String,
+    server: Server,
+    secret: String,
+}
+
+impl Credentials {
+    fn header(&self) -> Result<String> {
+        let owner = self.server.owner(&self.account);
+        oauth::authorization(owner, &self.server, &self.secret).map_err(|error| {
+            if owner != self.account && error.is::<SignedOut>() {
+                SignedOut {
+                    account: self.account.clone(),
+                }
+                .into()
+            } else {
+                error
+            }
+        })
+    }
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
         self.watch.stop();
@@ -862,9 +952,13 @@ impl Client {
     /// `secret` is the account's API token, or its password when `server.login` is set.
     pub fn new(account: String, email: String, server: Server, secret: String) -> Self {
         Client {
+            authorization: Arc::new(Credentials {
+                account: account.clone(),
+                server: server.clone(),
+                secret,
+            }),
             account,
             email,
-            authorization: server.authorization(&secret),
             server,
             session: Mutex::new(None),
             mailboxes: Mutex::new(None),
@@ -883,11 +977,15 @@ impl Client {
         if let Some(session) = self.session.lock().unwrap().clone() {
             return Ok(session);
         }
-        let session = Arc::new(fetch_session(
+        let mut session = fetch_session(
             &self.server.session_url,
-            &self.authorization,
+            &self.authorization.header()?,
             &self.account,
-        )?);
+        )?;
+        if let Some(shared) = self.server.delegation() {
+            session.select_shared(&shared.account_id)?;
+        }
+        let session = Arc::new(session);
         *self.session.lock().unwrap() = Some(session.clone());
         Ok(session)
     }
@@ -905,11 +1003,18 @@ impl Client {
     /// Sends one request of method calls and reads the answers. Blocking (network).
     pub(crate) fn call(&self, batch: &Batch) -> Result<Answers> {
         let session = self.session()?;
+        self.request(&session, batch, &batch.using())
+    }
+
+    fn request(&self, session: &Session, batch: &Batch, using: &[&str]) -> Result<Answers> {
+        if self.server.delegation().is_some() {
+            session.check_shared_calls(batch, using)?;
+        }
         if batch.len() > session.limits.calls {
             bail!("That needs more of the mail server than it allows at once.");
         }
         let body = serde_json::to_vec(&json!({
-            "using": batch.using(),
+            "using": using,
             "methodCalls": batch.calls,
         }))?;
         if body.len() > session.limits.request_bytes {
@@ -918,7 +1023,7 @@ impl Client {
         let answer = crate::http::direct()
             .post(&session.api_url)
             .timeout(TIMEOUT)
-            .set("Authorization", &self.authorization)
+            .set("Authorization", &self.authorization.header()?)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json")
             .send_bytes(&body);
@@ -959,14 +1064,33 @@ impl Client {
         answers.of(&id, name).cloned()
     }
 
+    fn extension_call(&self, capability: &str, method: &str, mut args: Value) -> Result<Value> {
+        let session = self.session()?;
+        args["accountId"] = json!(session.target(capability)?);
+        let mut batch = Batch::new();
+        let id = batch.add(method, args);
+        let answers = self.request(&session, &batch, &[CORE, MAIL, capability])?;
+        answers.of(&id, method).cloned()
+    }
+
     /// A blob (RFC 8620 6.2), at most `MAX_BLOB_BYTES`. Blocking (network).
     pub(crate) fn download_blob(&self, blob_id: &str, name: &str, kind: &str) -> Result<Vec<u8>> {
+        self.download_blob_for(MAIL, blob_id, name, kind)
+    }
+
+    fn download_blob_for(
+        &self,
+        capability: &str,
+        blob_id: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<Vec<u8>> {
         checked(blob_id, "blob")?;
         let session = self.session()?;
         let url = expand(
             &session.download_url,
             &[
-                ("accountId", session.account_id.as_str()),
+                ("accountId", session.target(capability)?),
                 ("blobId", blob_id),
                 ("name", name),
                 ("type", kind),
@@ -975,7 +1099,7 @@ impl Client {
         let answer = crate::http::direct()
             .get(&url)
             .timeout(UPLOAD_TIMEOUT)
-            .set("Authorization", &self.authorization)
+            .set("Authorization", &self.authorization.header()?)
             .call();
         let response = answer.map_err(|error| failed(error, &self.account))?;
         read_capped(response, MAX_BLOB_BYTES)
@@ -983,18 +1107,25 @@ impl Client {
 
     /// Uploads `bytes` as a blob of type `kind` (RFC 8620 6.1); its id. Blocking (network).
     pub(crate) fn upload_blob(&self, bytes: &[u8], kind: &str) -> Result<String> {
+        self.upload_blob_for(MAIL, bytes, kind)
+    }
+
+    fn upload_blob_for(&self, capability: &str, bytes: &[u8], kind: &str) -> Result<String> {
         let session = self.session()?;
+        if session.read_only {
+            bail!("This account is read-only.");
+        }
         if bytes.len() as u64 > session.limits.upload_bytes {
             bail!("That message is larger than the mail server takes.");
         }
         let url = expand(
             &session.upload_url,
-            &[("accountId", session.account_id.as_str())],
+            &[("accountId", session.target(capability)?)],
         );
         let answer = crate::http::direct()
             .post(&url)
             .timeout(UPLOAD_TIMEOUT)
-            .set("Authorization", &self.authorization)
+            .set("Authorization", &self.authorization.header()?)
             .set("Content-Type", kind)
             .send_bytes(bytes);
         let response = answer.map_err(|error| failed(error, &self.account))?;

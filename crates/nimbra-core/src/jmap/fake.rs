@@ -73,6 +73,8 @@ pub(crate) struct Model {
     pub(crate) refuse_events: bool,
     /// The session is given to anyone, without accounts, as Stalwart does.
     pub(crate) open_session: bool,
+    pub(crate) delegated: bool,
+    pub(crate) shared_submission: bool,
     pub(crate) max_get: u64,
     pub(crate) max_mailboxes: Option<u64>,
     /// Every API request's method calls.
@@ -252,6 +254,8 @@ impl Fake {
             ME.into(),
             Server {
                 session_url: format!("https://{HOST}/jmap/session"),
+                #[cfg(feature = "jmap-shared")]
+                shared: None,
                 username: ME.into(),
                 login: None,
             },
@@ -474,7 +478,7 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
 }
 
 fn session(model: &Model) -> Value {
-    json!({
+    let mut session = json!({
         "capabilities": {
             super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": 4096,
                 "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
@@ -493,7 +497,21 @@ fn session(model: &Model) -> Value {
         "uploadUrl": format!("https://{HOST}/jmap/upload/{{accountId}}/"),
         "eventSourceUrl": format!("https://{HOST}/jmap/event/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
         "state": "s1",
-    })
+    });
+    if model.delegated {
+        session["accounts"]["owner"] = session["accounts"][ACCOUNT].clone();
+        session["primaryAccounts"] = json!({super::MAIL: "owner", super::SUBMISSION: "owner"});
+        session["accounts"][ACCOUNT] = json!({
+            "name": "team@example.com", "isReadOnly": true, "isPersonal": false,
+            "accountCapabilities": {super::MAIL: {"maxMailboxesPerEmail": 1}}
+        });
+        if model.shared_submission {
+            session["accounts"][ACCOUNT]["name"] = json!("Team Inbox");
+            session["accounts"][ACCOUNT]["isReadOnly"] = json!(false);
+            session["accounts"][ACCOUNT]["accountCapabilities"][super::SUBMISSION] = json!({});
+        }
+    }
+    session
 }
 
 fn events(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar>) {

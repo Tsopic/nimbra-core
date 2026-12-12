@@ -28,6 +28,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Test desktop delegation
+        run: cargo test -p nimbra-core --features jmap-shared shared_
 
   linux:
     name: Format, lint and test on Linux

@@ -1327,6 +1327,8 @@ struct FileOut<'a> {
     settings: &'a Settings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     jmap_accounts: Vec<Placed>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    jmap_shared_accounts: Vec<Placed>,
 }
 
 #[derive(Deserialize)]
@@ -1335,27 +1337,36 @@ struct FileIn {
     settings: Settings,
     #[serde(default)]
     jmap_accounts: Vec<Placed>,
+    #[cfg(feature = "jmap-shared")]
+    #[serde(default)]
+    jmap_shared_accounts: Vec<Placed>,
 }
 
 /// The file's bytes for `settings`, JMAP accounts kept apart (`FileOut`).
 fn to_file(settings: &Settings) -> Result<Vec<u8>> {
     let mut plain = settings.clone();
     let mut jmap_accounts = Vec::new();
+    let mut jmap_shared_accounts = Vec::new();
     let mut at = 0;
     plain.accounts.retain(|account| {
-        let jmap = account.jmap.is_some();
-        if jmap {
-            jmap_accounts.push(Placed {
+        if let Some(server) = &account.jmap {
+            let entries = if server.delegation().is_some() {
+                &mut jmap_shared_accounts
+            } else {
+                &mut jmap_accounts
+            };
+            entries.push(Placed {
                 at,
                 account: account.clone(),
             });
         }
         at += 1;
-        !jmap
+        account.jmap.is_none()
     });
     Ok(serde_json::to_vec_pretty(&FileOut {
         settings: &plain,
         jmap_accounts,
+        jmap_shared_accounts,
     })?)
 }
 
@@ -1365,7 +1376,17 @@ fn from_file(bytes: &[u8]) -> Option<Settings> {
     let FileIn {
         mut settings,
         mut jmap_accounts,
+        #[cfg(feature = "jmap-shared")]
+        jmap_shared_accounts,
     } = serde_json::from_slice(bytes).ok()?;
+    #[cfg(feature = "jmap-shared")]
+    jmap_accounts.extend(jmap_shared_accounts.into_iter().filter(|placed| {
+        placed
+            .account
+            .jmap
+            .as_ref()
+            .is_some_and(|server| server.delegation().is_some())
+    }));
     jmap_accounts.sort_by_key(|placed| placed.at);
     for Placed { at, account } in jmap_accounts {
         // Only what is a JMAP account, and once: the file may have been edited by hand.
@@ -2461,9 +2482,32 @@ mod tests {
                 session_url: "https://api.fastmail.com/jmap/session".into(),
                 login: None,
                 username: format!("{id}@fastmail.com"),
+                #[cfg(feature = "jmap-shared")]
+                shared: None,
             }),
             own: Default::default(),
         }
+    }
+
+    #[cfg(feature = "jmap-shared")]
+    #[test]
+    fn shared_accounts_cannot_be_loaded_as_primary_accounts_by_older_apps() {
+        let mut settings = three();
+        let owner = jmap("a1");
+        let mut shared = owner.clone();
+        shared.id = "b2".into();
+        shared.jmap.as_mut().unwrap().shared = Some(crate::jmap::Delegation {
+            owner: owner.id.clone(),
+            account_id: "team".into(),
+        });
+        settings.accounts.insert(1, shared);
+        settings.accounts.push(owner);
+        let bytes = to_file(&settings).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["jmap_accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(file["jmap_accounts"][0]["account"]["id"], "a1");
+        assert_eq!(file["jmap_shared_accounts"][0]["account"]["id"], "b2");
+        assert_eq!(from_file(&bytes).unwrap().accounts, settings.accounts);
     }
 
     #[test]
