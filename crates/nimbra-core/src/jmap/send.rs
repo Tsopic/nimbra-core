@@ -44,7 +44,7 @@ pub(crate) struct Identity {
 
 impl Identity {
     /// Whether mail from `address` may go as this identity.
-    fn sends_as(&self, address: &str) -> bool {
+    pub(super) fn sends_as(&self, address: &str) -> bool {
         let address = address.trim();
         if self.email.eq_ignore_ascii_case(address) {
             return true;
@@ -59,10 +59,19 @@ impl Identity {
 impl Client {
     /// The identities, fetched now. Blocking (network).
     fn fresh_identities(&self) -> Result<Vec<Identity>> {
+        let identities = self.identities_for(&self.account_id()?)?;
+        *self.identities.lock().unwrap() = Some(identities.clone());
+        Ok(identities)
+    }
+
+    pub(super) fn identities_for(&self, account_id: &str) -> Result<Vec<Identity>> {
         let answer = self.call_one(
             "Identity/get",
-            json!({ "accountId": self.account_id()?, "ids": null }),
+            json!({ "accountId": account_id, "ids": null }),
         )?;
+        if answer["accountId"].as_str() != Some(account_id) {
+            bail!("The server returned identities for a different account.");
+        }
         let identities: Vec<Identity> = answer
             .get("list")
             .and_then(Value::as_array)
@@ -84,7 +93,6 @@ impl Client {
                 })
             })
             .collect();
-        *self.identities.lock().unwrap() = Some(identities.clone());
         Ok(identities)
     }
 
@@ -116,7 +124,9 @@ impl Client {
             .fresh_identities()?
             .into_iter()
             .filter(|i| {
-                crate::mail::is_address(&i.email) && !i.email.eq_ignore_ascii_case(&self.email)
+                !i.email.starts_with("*@")
+                    && crate::mail::is_address(&i.email)
+                    && !i.email.eq_ignore_ascii_case(&self.email)
             })
             .map(|i| Alias {
                 address: i.email,

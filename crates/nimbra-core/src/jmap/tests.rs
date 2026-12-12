@@ -181,6 +181,53 @@ fn websocket_push_requires_a_secure_api_peer_and_explicit_support() {
     }
 }
 
+#[cfg(feature = "jmap-shared")]
+#[test]
+fn shared_display_names_are_not_used_as_senders() {
+    let fake = Fake::start();
+    {
+        let mut model = fake.model();
+        model.delegated = true;
+        model.shared_submission = true;
+        model.identities = vec![("wild".into(), "Team".into(), "*@example.com".into())];
+    }
+    let owner = fake.client();
+    let mailbox = owner.shared_mailboxes().unwrap().remove(0);
+    assert_eq!(mailbox.name, "Team Inbox");
+    assert_eq!(owner.shared_sender(&mailbox.id).unwrap(), None);
+    fake.model()
+        .identities
+        .push(("team".into(), "Team".into(), "team@example.com".into()));
+    let sender = owner.shared_sender(&mailbox.id).unwrap().unwrap();
+    assert_eq!(sender, "team@example.com");
+    assert!(owner.identities.lock().unwrap().is_none());
+    let mut server = owner.server.clone();
+    server.shared = Some(Delegation {
+        owner: "a1".into(),
+        account_id: mailbox.id,
+    });
+    let client = Client::new("b2".into(), sender, server, fake::TOKEN.into());
+    client
+        .save_draft(None, &outgoing("ana@x.test", "Plan"))
+        .unwrap();
+    client
+        .send_message(&outgoing("ana@x.test", "Hello"))
+        .unwrap();
+    let model = fake.model();
+    let submission = &model.submissions[0]["spec"];
+    assert_eq!(submission["identityId"], "team");
+    assert_eq!(
+        submission["envelope"]["mailFrom"]["email"],
+        "team@example.com"
+    );
+    for batch in &model.requests {
+        for call in batch.as_array().unwrap() {
+            assert_eq!(call[1]["accountId"], fake::ACCOUNT);
+        }
+    }
+}
+
+#[cfg(feature = "jmap-shared")]
 #[test]
 fn shared_mail_reads_only_the_selected_account_and_never_falls_back() {
     let fake = Fake::start();
@@ -191,6 +238,8 @@ fn shared_mail_reads_only_the_selected_account_and_never_falls_back() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "team@example.com");
     assert!(listed[0].read_only && !listed[0].can_send);
+    assert_eq!(owner.shared_sender(&listed[0].id).unwrap(), None);
+    assert!(owner.shared_sender("owner").is_err());
     let mut server = owner.server.clone();
     server.shared = Some(Delegation {
         owner: "a1".into(),
@@ -1484,6 +1533,7 @@ const TOKEN_FOR_TESTS: &str = fake::TOKEN;
 fn only_fastmails_own_session_is_fastmail() {
     let server = |url: &str| super::Server {
         session_url: url.to_string(),
+        #[cfg(feature = "jmap-shared")]
         shared: None,
         username: "me@example.com".to_string(),
         login: None,

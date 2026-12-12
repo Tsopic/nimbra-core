@@ -35,6 +35,13 @@ pub enum Kind {
 }
 
 impl AccountRef {
+    pub fn is_shared_mailbox(&self) -> bool {
+        self.jmap
+            .as_ref()
+            .and_then(jmap::Server::delegation)
+            .is_some()
+    }
+
     /// The account's kind, from what its entry holds: JMAP when it has a session
     /// (`jmap`), Gmail when it has no servers (all an older settings file has), Microsoft
     /// when its servers sign in with Microsoft, else IMAP.
@@ -386,10 +393,16 @@ pub fn remove(settings: &mut Settings, id: &str) {
 /// Another account with this address than `id`: a second sign-in to an account already
 /// here, which is dropped for the one there is.
 pub fn duplicate_of<'a>(settings: &'a Settings, email: &str, id: &str) -> Option<&'a AccountRef> {
-    settings
+    if settings
         .accounts
         .iter()
-        .find(|a| a.email.eq_ignore_ascii_case(email) && a.id != id)
+        .any(|entry| entry.id == id && entry.is_shared_mailbox())
+    {
+        return None;
+    }
+    settings.accounts.iter().find(|entry| {
+        !entry.is_shared_mailbox() && entry.email.eq_ignore_ascii_case(email) && entry.id != id
+    })
 }
 
 #[cfg(test)]
@@ -670,6 +683,33 @@ mod tests {
         assert_eq!(store.load::<Vec<u32>>("view-inbox"), Some(vec![3]));
     }
 
+    #[cfg(feature = "jmap-shared")]
+    #[test]
+    fn shared_addresses_do_not_make_other_accounts_duplicates() {
+        let owner = account("a1", "team@example.com");
+        let mut shared = account("b2", &owner.email);
+        shared.jmap = Some(jmap::Server {
+            shared: Some(jmap::Delegation {
+                owner: owner.id.clone(),
+                account_id: "team".into(),
+            }),
+            ..Default::default()
+        });
+        let settings = Settings {
+            accounts: vec![shared, owner],
+            ..Default::default()
+        };
+        assert!(duplicate_of(&settings, "team@example.com", "a1").is_none());
+        assert!(duplicate_of(&settings, "team@example.com", "b2").is_none());
+        assert_eq!(
+            duplicate_of(&settings, "team@example.com", "c3")
+                .unwrap()
+                .id,
+            "a1"
+        );
+    }
+
+    #[cfg(feature = "jmap-shared")]
     #[test]
     fn shared_credentials_require_a_matching_primary_sign_in() {
         let mut owner = account("a1", "a@example.com");
@@ -705,6 +745,7 @@ mod tests {
             aliases: Vec::new(),
             jmap: jmap.then(|| crate::jmap::Server {
                 session_url: "https://api.fastmail.com/jmap/session".into(),
+                #[cfg(feature = "jmap-shared")]
                 shared: None,
                 login: None,
                 username: "a@example.com".into(),

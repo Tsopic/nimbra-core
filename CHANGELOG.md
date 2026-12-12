@@ -7,9 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 - JMAP mail push over WebSocket with event-stream fallback, browser sign-in with PKCE and token renewal, and shared mailboxes using the owner's sign-in.
 - JMAP APIs for address books and contacts, calendars and events, Sieve scripts, vacation responses and quotas.
-
-### Changed
-- **Breaking:** `jmap::Server` literals now need `shared: None` for primary accounts. Saved accounts without the field still load as primary accounts.
+- The optional `jmap-shared` feature adds `Server::shared` for desktop delegation. The default build keeps the original three-field `Server` literals. Shared display names are kept separate from sending identities.
 
 ## [0.1.63] - 2026-12-12
 

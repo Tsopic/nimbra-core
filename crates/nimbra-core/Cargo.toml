@@ -9,6 +9,7 @@ publish = false
 [features]
 # Temporary stores and the like, for the app's own tests.
 test-support = []
+jmap-shared = []
 
 [dependencies]
 anyhow = "1.0.105"

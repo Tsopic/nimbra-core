@@ -74,6 +74,7 @@ pub(crate) struct Model {
     /// The session is given to anyone, without accounts, as Stalwart does.
     pub(crate) open_session: bool,
     pub(crate) delegated: bool,
+    pub(crate) shared_submission: bool,
     pub(crate) max_get: u64,
     pub(crate) max_mailboxes: Option<u64>,
     /// Every API request's method calls.
@@ -253,6 +254,7 @@ impl Fake {
             ME.into(),
             Server {
                 session_url: format!("https://{HOST}/jmap/session"),
+                #[cfg(feature = "jmap-shared")]
                 shared: None,
                 username: ME.into(),
                 login: None,
@@ -503,6 +505,11 @@ fn session(model: &Model) -> Value {
             "name": "team@example.com", "isReadOnly": true, "isPersonal": false,
             "accountCapabilities": {super::MAIL: {"maxMailboxesPerEmail": 1}}
         });
+        if model.shared_submission {
+            session["accounts"][ACCOUNT]["name"] = json!("Team Inbox");
+            session["accounts"][ACCOUNT]["isReadOnly"] = json!(false);
+            session["accounts"][ACCOUNT]["accountCapabilities"][super::SUBMISSION] = json!({});
+        }
     }
     session
 }

@@ -46,10 +46,15 @@ pub(super) fn mailboxes(value: &Value, primary: &str) -> Vec<SharedMailbox> {
 }
 
 impl Server {
+    pub(crate) fn delegation(&self) -> Option<&Delegation> {
+        #[cfg(feature = "jmap-shared")]
+        return self.shared.as_ref();
+        #[cfg(not(feature = "jmap-shared"))]
+        None
+    }
+
     pub fn owner<'a>(&'a self, local_id: &'a str) -> &'a str {
-        self.shared
-            .as_ref()
-            .map_or(local_id, |shared| &shared.owner)
+        self.delegation().map_or(local_id, |shared| &shared.owner)
     }
 
     pub fn credential_owner<'a>(
@@ -57,7 +62,7 @@ impl Server {
         local_id: &'a str,
         accounts: &[AccountRef],
     ) -> Result<&'a str> {
-        let Some(shared) = &self.shared else {
+        let Some(shared) = self.delegation() else {
             return Ok(local_id);
         };
         if shared.owner == local_id
@@ -65,7 +70,7 @@ impl Server {
             || !accounts.iter().any(|entry| {
                 entry.id == shared.owner
                     && entry.jmap.as_ref().is_some_and(|parent| {
-                        parent.shared.is_none()
+                        parent.delegation().is_none()
                             && parent.session_url == self.session_url
                             && parent.username == self.username
                             && parent.login == self.login
@@ -81,6 +86,31 @@ impl Server {
 impl Client {
     pub fn shared_mailboxes(&self) -> Result<Vec<SharedMailbox>> {
         Ok(self.session()?.shared_mailboxes.clone())
+    }
+
+    pub fn shared_sender(&self, id: &str) -> Result<Option<String>> {
+        let session = self.session()?;
+        let mailbox = session
+            .shared_mailboxes
+            .iter()
+            .find(|mailbox| mailbox.id == id)
+            .ok_or_else(|| anyhow!("This shared mailbox is no longer available."))?;
+        if !session.can_send || !mailbox.can_send {
+            return Ok(None);
+        }
+        let identities = self.identities_for(id)?;
+        if crate::mail::is_address(&mailbox.name)
+            && !mailbox.name.starts_with("*@")
+            && identities
+                .iter()
+                .any(|identity| identity.sends_as(&mailbox.name))
+        {
+            return Ok(Some(mailbox.name.clone()));
+        }
+        Ok(identities
+            .into_iter()
+            .map(|identity| identity.email)
+            .find(|email| !email.starts_with("*@") && crate::mail::is_address(email)))
     }
 }
 

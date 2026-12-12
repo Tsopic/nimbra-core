@@ -109,6 +109,7 @@ pub struct Server {
     /// other than Fastmail take); `None`: an API token (Bearer), as Fastmail's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    #[cfg(feature = "jmap-shared")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<Delegation>,
 }
@@ -971,7 +972,7 @@ impl Client {
             &self.authorization.header()?,
             &self.account,
         )?;
-        if let Some(shared) = &self.server.shared {
+        if let Some(shared) = self.server.delegation() {
             session.select_shared(&shared.account_id)?;
         }
         let session = Arc::new(session);
@@ -996,7 +997,7 @@ impl Client {
     }
 
     fn request(&self, session: &Session, batch: &Batch, using: &[&str]) -> Result<Answers> {
-        if self.server.shared.is_some() {
+        if self.server.delegation().is_some() {
             session.check_shared_calls(batch, using)?;
         }
         if batch.len() > session.limits.calls {
