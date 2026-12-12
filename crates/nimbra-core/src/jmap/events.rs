@@ -1,12 +1,14 @@
-//! New mail as the server says it comes: its event stream (RFC 8620 7.3, Server-Sent
-//! Events), read in a thread of its own, wakes `wait_for_change` as soon as the state of the
-//! account's mail or mailboxes moves, as IMAP IDLE does.
+//! New mail as the server says it comes: RFC 8887 WebSocket push when advertised, falling
+//! back to RFC 8620 7.3 Server-Sent Events when an upgrade is blocked. A thread of its
+//! own wakes `wait_for_change` as soon as mail or mailboxes move, as IMAP IDLE does.
 //!
 //! - It asks for Email and Mailbox changes, a ping every 30 seconds, and a stream that
 //!   stays open. A stream that goes quiet for three pings is taken as dropped.
-//! - The first event of a stream says where things are (Fastmail's "connect"): it wakes
+//! - The first SSE event says where things are (Fastmail's "connect"): it wakes
 //!   nothing, unless it differs from what an earlier stream said, which is a change missed
 //!   while reconnecting.
+//!   WebSocket changes have no assumed baseline: the first real change wakes the app.
+//!   Every WebSocket reconnect wakes a catch-up check even without a new event.
 //! - A failed or dropped stream is opened again after 5 seconds, twice as long each time up
 //!   to 5 minutes. A refused token stops it for good, so the same refused token is never
 //!   sent again and again; the app's own checks then find the sign-in refused.
@@ -60,12 +62,12 @@ struct Watching {
 }
 
 impl Watch {
-    fn announce(&self) {
+    pub(super) fn announce(&self) {
         self.state.lock().unwrap().announced += 1;
         self.wake.notify_all();
     }
 
-    fn stopped(&self) -> bool {
+    pub(super) fn stopped(&self) -> bool {
         self.state.lock().unwrap().stop
     }
 
@@ -95,6 +97,11 @@ impl Watch {
     pub(crate) fn is_off(&self) -> bool {
         self.state.lock().unwrap().off
     }
+
+    #[cfg(test)]
+    pub(super) fn announced(&self) -> u64 {
+        self.state.lock().unwrap().announced
+    }
 }
 
 /// The wait before the next try, after one of `retry` failed: twice as long, to a limit.
@@ -104,13 +111,16 @@ pub(crate) fn next_retry(retry: Duration) -> Duration {
 
 /// How a stream ended.
 #[derive(Debug, PartialEq, Eq)]
-enum Ended {
+pub(super) enum Ended {
     /// The token was refused: never again.
     Refused,
     /// The client is gone.
     Stopped,
     /// It failed, or the server ended it: open it again.
     Dropped,
+    Unavailable,
+    /// The WebSocket transport was blocked or unsupported; try SSE instead.
+    Blocked,
 }
 
 impl Client {
@@ -122,9 +132,9 @@ impl Client {
         let Some(session) = self.session.lock().unwrap().clone() else {
             return false;
         };
-        let Some(template) = session.event_source_url.clone() else {
+        if session.event_source_url.is_none() && session.web_socket_url.is_none() {
             return false;
-        };
+        }
         let mut state = self.watch.state.lock().unwrap();
         if state.off || state.stop {
             return false;
@@ -132,16 +142,19 @@ impl Client {
         if !state.started {
             state.started = true;
             let ping = PING.to_string();
-            let url = expand(
-                &template,
-                &[
-                    ("types", &TYPES.join(",")),
-                    ("closeafter", "no"),
-                    ("ping", &ping),
-                ],
-            )
-            // `types` is a list: its commas stay commas.
-            .replace("%2C", ",");
+            let url = session.event_source_url.as_ref().map(|template| {
+                expand(
+                    template,
+                    &[
+                        ("types", &TYPES.join(",")),
+                        ("closeafter", "no"),
+                        ("ping", &ping),
+                    ],
+                )
+                // `types` is a list: its commas stay commas.
+                .replace("%2C", ",")
+            });
+            let websocket = session.web_socket_url.clone();
             let watch = self.watch.clone();
             let authorization = self.authorization.clone();
             let account = session.account_id.clone();
@@ -152,7 +165,13 @@ impl Client {
                 .spawn(move || {
                     #[cfg(test)]
                     crate::fetching::set_routes(routes);
-                    watch_stream(&watch, &url, &authorization, &account);
+                    watch_stream(
+                        &watch,
+                        websocket.as_deref(),
+                        url.as_deref(),
+                        &authorization,
+                        &account,
+                    );
                 });
             if spawned.is_err() {
                 state.off = true;
@@ -178,23 +197,57 @@ impl Client {
 }
 
 /// The stream's thread: opens it, again after it drops, until it is stopped or refused.
-fn watch_stream(watch: &Watch, url: &str, authorization: &str, account: &str) {
+fn watch_stream(
+    watch: &Watch,
+    mut websocket: Option<&str>,
+    url: Option<&str>,
+    authorization: &str,
+    account: &str,
+) {
     let mut retry = RETRY_FIRST;
     // The states the last stream said, by type: what the next one's first event is
     // compared with.
     let mut known: HashMap<String, String> = HashMap::new();
+    let mut reconnect = false;
     loop {
         if watch.stopped() {
             return;
         }
         let opened = Instant::now();
-        match listen(watch, url, authorization, account, &mut known) {
+        let ended = if let Some(socket_url) = websocket {
+            super::websocket::listen(
+                watch,
+                socket_url,
+                authorization,
+                account,
+                &mut known,
+                reconnect,
+            )
+        } else if let Some(url) = url {
+            listen(watch, url, authorization, account, &mut known)
+        } else {
+            watch.give_up();
+            return;
+        };
+        let ended = match (ended, url) {
+            (Ended::Unavailable, Some(url)) if !watch.stopped() => {
+                listen(watch, url, authorization, account, &mut known)
+            }
+            (ended, _) => ended,
+        };
+        reconnect = true;
+        match ended {
             Ended::Refused => {
                 watch.give_up();
                 return;
             }
             Ended::Stopped => return,
-            Ended::Dropped => {}
+            Ended::Dropped | Ended::Unavailable => {}
+            Ended::Blocked => {
+                websocket = None;
+                // Try SSE immediately when an intermediary refuses the upgrade.
+                continue;
+            }
         }
         if opened.elapsed() >= LASTED {
             retry = RETRY_FIRST;

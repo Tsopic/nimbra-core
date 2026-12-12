@@ -41,6 +41,7 @@ serde_json = "1.0.154"
 sha2 = "0.11.2"
 ureq = { version = "2", features = ["json"] }
 url = "2.5.9"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 webpki-roots = "1"
 # The mail database (`mailstore`): SQLite with SQLCipher, on CommonCrypto on Apple targets
 # (no OpenSSL; never build with OPENSSL_DIR set, which would link it instead) and on

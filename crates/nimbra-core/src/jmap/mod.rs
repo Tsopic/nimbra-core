@@ -52,6 +52,7 @@ mod mapping;
 mod read;
 mod send;
 mod sync;
+mod websocket;
 mod write;
 
 #[cfg(test)]
@@ -222,6 +223,7 @@ pub(crate) struct Session {
     pub(crate) download_url: String,
     pub(crate) upload_url: String,
     pub(crate) event_source_url: Option<String>,
+    pub(crate) web_socket_url: Option<String>,
     /// The mail account (`primaryAccounts`).
     pub(crate) account_id: String,
     pub(crate) username: String,
@@ -357,8 +359,25 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
         .cloned()
         .unwrap_or(Value::Null);
     let as_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let api_url = url("apiUrl")?;
+    let web_socket_url = capabilities
+        .get("urn:ietf:params:jmap:websocket")
+        .filter(|ws| ws.get("supportsPush").and_then(Value::as_bool) == Some(true))
+        .and_then(|ws| ws.get("url")?.as_str())
+        .and_then(|raw| {
+            let ws = url::Url::parse(raw).ok()?;
+            let api = url::Url::parse(&api_url).ok()?;
+            (ws.scheme() == "wss"
+                && ws.host() == api.host()
+                && ws.port_or_known_default() == api.port_or_known_default()
+                && ws.username().is_empty()
+                && ws.password().is_none()
+                && ws.fragment().is_none())
+            .then(|| ws.to_string())
+        });
     Ok(Session {
-        api_url: url("apiUrl")?,
+        api_url,
+        web_socket_url,
         download_url: url("downloadUrl")?,
         upload_url: url("uploadUrl")?,
         event_source_url,

@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- JMAP accounts can receive mail notifications over WebSocket, with the event stream as a fallback.
+
 ## [0.1.63] - 2026-12-12
 
 ### Added

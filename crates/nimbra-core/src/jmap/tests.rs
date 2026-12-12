@@ -158,6 +158,30 @@ fn the_session_is_read_with_its_limits_and_every_url_must_be_https() {
 }
 
 #[test]
+fn websocket_push_requires_a_secure_api_peer_and_explicit_support() {
+    let mut value = json!({
+        "capabilities": {CORE: {}, MAIL: {}}, "primaryAccounts": {MAIL: "u1"},
+        "apiUrl": "https://api.test/jmap", "downloadUrl": "https://api.test/d",
+        "uploadUrl": "https://api.test/u", "eventSourceUrl": "https://api.test/events"
+    });
+    for (url, push, allowed) in [
+        ("wss://api.test/ws", true, true),
+        ("wss://api.test/ws", false, false),
+        ("ws://api.test/ws", true, false),
+        ("wss://api.test:8000/ws", true, false),
+        ("wss://elsewhere.test/ws", true, false),
+        ("wss://user@api.test/ws", true, false),
+        ("wss://api.test/ws#fragment", true, false),
+    ] {
+        value["capabilities"]["urn:ietf:params:jmap:websocket"] =
+            json!({"url": url, "supportsPush": push});
+        let session = parse_session(&value).unwrap();
+        assert_eq!(session.web_socket_url.as_deref(), allowed.then_some(url));
+        assert!(session.event_source_url.is_some());
+    }
+}
+
+#[test]
 fn template_values_are_percent_encoded() {
     assert_eq!(
         expand(
