@@ -921,14 +921,24 @@ pub struct Client {
 }
 
 struct Credentials {
-    owner: String,
+    account: String,
     server: Server,
     secret: String,
 }
 
 impl Credentials {
     fn header(&self) -> Result<String> {
-        oauth::authorization(&self.owner, &self.server, &self.secret)
+        let owner = self.server.owner(&self.account);
+        oauth::authorization(owner, &self.server, &self.secret).map_err(|error| {
+            if owner != self.account && error.is::<SignedOut>() {
+                SignedOut {
+                    account: self.account.clone(),
+                }
+                .into()
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -943,7 +953,7 @@ impl Client {
     pub fn new(account: String, email: String, server: Server, secret: String) -> Self {
         Client {
             authorization: Arc::new(Credentials {
-                owner: server.owner(&account).to_owned(),
+                account: account.clone(),
                 server: server.clone(),
                 secret,
             }),

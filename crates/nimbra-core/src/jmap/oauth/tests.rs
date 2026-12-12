@@ -212,6 +212,39 @@ fn refresh_rotates_once_and_forgotten_or_replaced_secrets_are_honored() {
 }
 
 #[test]
+#[cfg(feature = "jmap-shared")]
+fn shared_refresh_failure_signs_out_the_requesting_mailbox() {
+    use super::super::{Client, Delegation, forget_token, store_token};
+
+    crate::oauth::memory_keychain::install();
+    let fake = Fake::start(&["shared-expiry.example"]);
+    fake.reply(
+        "/auth/token",
+        Reply::json(400, &json!({"error":"invalid_grant"})),
+    );
+    let (mut server, credential) = credential("shared-expiry.example");
+    let owner = crate::mail::new_account_id().unwrap();
+    let mailbox = crate::mail::new_account_id().unwrap();
+    let secret = encode(&credential).unwrap();
+    store_token(&owner, &secret).unwrap();
+    server.shared = Some(Delegation {
+        owner: owner.clone(),
+        account_id: "team".into(),
+    });
+    let client = Client::new(mailbox.clone(), "team@example.com".into(), server, secret);
+    let error = client.session().err().unwrap();
+    forget_token(&owner);
+    assert_eq!(fake.requests(), 1);
+    assert_eq!(
+        error
+            .downcast_ref::<crate::mail::SignedOut>()
+            .unwrap()
+            .account,
+        mailbox
+    );
+}
+
+#[test]
 fn token_redirects_and_invalid_grants_are_not_followed_or_echoed() {
     let fake = Fake::start(&["oauth-errors.example", "oauth-steal.example"]);
     fake.reply(

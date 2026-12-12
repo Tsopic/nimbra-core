@@ -210,8 +210,6 @@ fn a_silent_peer_gets_pinged_then_times_out() {
 
 #[test]
 fn a_blocked_websocket_falls_back_to_the_real_sse_loop() {
-    use crate::mail::Provider as _;
-    let mail = super::super::fake::Fake::start();
     let server = fake(|mut stream| {
         use std::io::BufRead as _;
         let mut reader = std::io::BufReader::new(&mut stream);
@@ -225,15 +223,25 @@ fn a_blocked_websocket_falls_back_to_the_real_sse_loop() {
         }
         write!(stream, "HTTP/1.1 403 Blocked\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
+    check_sse_fallback("wss://socket.test/push");
+    server.join().unwrap();
+}
+
+#[test]
+fn an_unreachable_websocket_falls_back_to_the_real_sse_loop() {
+    check_sse_fallback("wss://unrouted.example.com/push");
+}
+
+fn check_sse_fallback(socket_url: &str) {
+    use crate::mail::Provider as _;
+    let mail = super::super::fake::Fake::start();
     let client = mail.client();
     client.profile().unwrap();
     {
         let mut session = client.session.lock().unwrap();
-        Arc::make_mut(session.as_mut().unwrap()).web_socket_url =
-            Some("wss://socket.test/push".into());
+        Arc::make_mut(session.as_mut().unwrap()).web_socket_url = Some(socket_url.into());
     }
     assert!(!client.wait_for_change(Duration::from_millis(100)));
-    server.join().unwrap();
     let until = Instant::now() + Duration::from_secs(3);
     while !mail
         .model()

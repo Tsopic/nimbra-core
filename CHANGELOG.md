@@ -9,6 +9,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - JMAP APIs for address books and contacts, calendars and events, Sieve scripts, vacation responses and quotas.
 - The optional `jmap-shared` feature adds `Server::shared` for desktop delegation. The default build keeps the original three-field `Server` literals. Shared display names are kept separate from sending identities.
 
+### Fixed
+- Fall back to the event stream when a WebSocket connection cannot be established, without disabling WebSocket retries.
+- Scope agenda limits to the requested calendar and report an expired shared sign-in against the mailbox that made the request.
+
 ## [0.1.63] - 2026-12-12
 
 ### Added

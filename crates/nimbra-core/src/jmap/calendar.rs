@@ -132,8 +132,25 @@ impl Client {
         before: &str,
         max_records: usize,
     ) -> Result<Vec<CalendarEvent>> {
+        self.agenda_in_calendar(None, after, before, max_records)
+    }
+
+    /// Like `agenda`, optionally restricting the query to one calendar before pagination.
+    /// Blocking (network).
+    pub fn agenda_in_calendar(
+        &self,
+        calendar_id: Option<&str>,
+        after: &str,
+        before: &str,
+        max_records: usize,
+    ) -> Result<Vec<CalendarEvent>> {
         check_bound(max_records)?;
         let (after_local, before_local) = agenda_bounds(after, before)?;
+        let mut filter = json!({"after":after_local,"before":before_local});
+        if let Some(id) = calendar_id {
+            checked(id, "calendar")?;
+            filter["inCalendar"] = json!(id);
+        }
         if max_records == 0 {
             return Ok(Vec::new());
         }
@@ -141,7 +158,7 @@ impl Client {
         paged(
             max_records,
             size,
-            json!({"filter":{"after":after_local,"before":before_local},
+            json!({"filter":filter,
                 "timeZone":"Etc/UTC", "expandRecurrences":true,
                 "sort":[{"property":"start","isAscending":true}]}),
             json!({"timeZone":"Etc/UTC", "properties":["id","baseEventId","calendarIds",

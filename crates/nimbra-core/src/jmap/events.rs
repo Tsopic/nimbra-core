@@ -118,6 +118,7 @@ pub(super) enum Ended {
     Stopped,
     /// It failed, or the server ended it: open it again.
     Dropped,
+    Unavailable,
     /// The WebSocket transport was blocked or unsupported; try SSE instead.
     Blocked,
 }
@@ -235,6 +236,12 @@ fn watch_stream(
             watch.give_up();
             return;
         };
+        let ended = match (ended, url) {
+            (Ended::Unavailable, Some(url)) if !watch.stopped() => {
+                listen(watch, url, &authorization, account, &mut known)
+            }
+            (ended, _) => ended,
+        };
         reconnect = true;
         match ended {
             Ended::Refused => {
@@ -242,7 +249,7 @@ fn watch_stream(
                 return;
             }
             Ended::Stopped => return,
-            Ended::Dropped => {}
+            Ended::Dropped | Ended::Unavailable => {}
             Ended::Blocked => {
                 websocket = None;
                 // Try SSE immediately when an intermediary refuses the upgrade.

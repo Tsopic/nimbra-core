@@ -55,6 +55,42 @@ fn agenda_uses_local_bounds_utc_zone_expansion_and_preserves_query_order() {
 }
 
 #[test]
+fn calendar_filter_precedes_the_limit_on_every_agenda_page() {
+    let fake = Fake::new(
+        CAPABILITY,
+        vec![
+            (
+                "CalendarEvent/query",
+                json!({"position":0,"queryState":"q","ids":["one"]}),
+            ),
+            ("CalendarEvent/get", json!({"list":[event("one", "First")]})),
+            (
+                "CalendarEvent/query",
+                json!({"position":1,"queryState":"q","ids":["two"]}),
+            ),
+            (
+                "CalendarEvent/get",
+                json!({"list":[event("two", "Second")]}),
+            ),
+        ],
+    );
+    let fetch = |id: &str| {
+        fake.client
+            .agenda_in_calendar(Some(id), "2026-12-12T00:00:00Z", "2026-12-13T00:00:00Z", 2)
+    };
+    assert!(fetch("").is_err());
+    assert!(fake.calls().is_empty());
+    assert_eq!(fetch("cal1").unwrap().len(), 2);
+    let calls = fake.calls();
+    for (index, limit) in [(0, 2), (2, 1)] {
+        let query = &calls[index]["methodCalls"][0][1];
+        assert_eq!(query["filter"]["inCalendar"], "cal1");
+        assert_eq!(query["limit"], limit);
+    }
+    fake.assert_done(CAPABILITY);
+}
+
+#[test]
 fn create_patch_and_delete_use_flat_jscalendar_and_check_rights_errors() {
     let fake = Fake::new(
         CAPABILITY,

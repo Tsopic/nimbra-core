@@ -138,7 +138,7 @@ fn listen_connection(
         return Ended::Blocked;
     }
     let Some(stream) = connect(&url) else {
-        return Ended::Dropped;
+        return Ended::Unavailable;
     };
     let stream = Connection {
         stream,
@@ -167,7 +167,7 @@ fn listen_connection(
                 return Ended::Refused;
             }
             Err(tungstenite::HandshakeError::Failure(Error::Io(_)))
-            | Err(tungstenite::HandshakeError::Interrupted(_)) => return Ended::Dropped,
+            | Err(tungstenite::HandshakeError::Interrupted(_)) => return Ended::Unavailable,
             Err(_) => return Ended::Blocked,
         };
     socket.get_mut().opening_until = None;
