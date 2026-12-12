@@ -184,11 +184,12 @@ impl Connection {
                         .login
                         .as_deref()
                         .is_none_or(|l| !l.is_empty() && login_ok(l));
-                (plain && logins_ok).then(|| Connection::Jmap {
+                (plain && logins_ok && server.shared.is_none()).then(|| Connection::Jmap {
                     server: crate::jmap::Server {
                         session_url: url.to_string(),
                         username: server.username.clone(),
                         login: server.login.clone(),
+                        shared: None,
                     },
                 })
             }
@@ -446,6 +447,12 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
     let accounts = settings
         .accounts
         .iter()
+        .filter(|account| {
+            account
+                .jmap
+                .as_ref()
+                .is_none_or(|server| server.shared.is_none())
+        })
         .map(|account| {
             let id = account.id.as_str();
             // A shared signature whose account was removed is every account's still: it
@@ -1007,6 +1014,7 @@ mod tests {
         jmap.jmap = Some(crate::jmap::Server {
             session_url: "https://api.fastmail.com/jmap/session".into(),
             username: "ed@fastmail.example".into(),
+            shared: None,
             login: None,
         });
         jmap.set_color(Some("#4A86E8"));

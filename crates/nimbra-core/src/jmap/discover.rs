@@ -347,6 +347,7 @@ fn check(
         session_url: url,
         username: session.username.clone(),
         login,
+        shared: None,
     };
     let client = Arc::new(Client::new(
         String::new(),

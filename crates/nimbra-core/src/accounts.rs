@@ -671,6 +671,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_credentials_require_a_matching_primary_sign_in() {
+        let mut owner = account("a1", "a@example.com");
+        let mut server = crate::jmap::Server {
+            session_url: "https://mail.example.com/jmap/session".into(),
+            login: None,
+            username: owner.email.clone(),
+            shared: None,
+        };
+        owner.jmap = Some(server.clone());
+        server.shared = Some(crate::jmap::Delegation {
+            owner: owner.id.clone(),
+            account_id: "team".into(),
+        });
+        let accounts = std::slice::from_ref(&owner);
+        assert_eq!(server.credential_owner("b2", accounts).unwrap(), "a1");
+        assert!(server.credential_owner("a1", accounts).is_err());
+        assert!(server.credential_owner("b2", &[]).is_err());
+        server.session_url = "https://other.example.com/jmap/session".into();
+        assert!(server.credential_owner("b2", accounts).is_err());
+    }
+
+    #[test]
     fn every_kind_of_account_is_told_apart() {
         let account = |servers: bool, oauth: Option<&str>, jmap: bool| AccountRef {
             nickname: String::new(),
@@ -683,6 +705,7 @@ mod tests {
             aliases: Vec::new(),
             jmap: jmap.then(|| crate::jmap::Server {
                 session_url: "https://api.fastmail.com/jmap/session".into(),
+                shared: None,
                 login: None,
                 username: "a@example.com".into(),
             }),

@@ -2461,6 +2461,7 @@ mod tests {
                 session_url: "https://api.fastmail.com/jmap/session".into(),
                 login: None,
                 username: format!("{id}@fastmail.com"),
+                shared: None,
             }),
             own: Default::default(),
         }
