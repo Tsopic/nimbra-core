@@ -53,6 +53,12 @@ pub fn queue(store: &Store, thread_id: &str, change: mail::Change) -> anyhow::Re
     Ok(())
 }
 
+/// `queue` for many changes, in one write. Blocking (disk).
+pub fn queue_all(store: &Store, changes: Vec<(String, mail::Change)>) -> anyhow::Result<()> {
+    store.update(RECORD, |outbox: &mut Outbox| outbox.changes.extend(changes))?;
+    Ok(())
+}
+
 /// Catch-ups in a row that stopped at what waited first although the server answered, and
 /// why the last one did. The app keeps one for each account, in memory: a relaunch counts
 /// afresh.
@@ -103,6 +109,32 @@ pub struct CaughtUp {
     pub kept: Vec<(String, bool, bool)>,
 }
 
+/// Changes sent together at most (`Provider::change_many`).
+pub const AT_ONCE: usize = 100;
+
+/// The queue in batches to send with `change_many`, in order: each a run of the same
+/// change, a thread at most once, `AT_ONCE` at most. A thread's later change waits for
+/// the next batch, after its earlier one.
+fn batches(changes: &[(String, mail::Change)]) -> Vec<&[(String, mail::Change)]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut threads = std::collections::HashSet::new();
+    for (n, (id, change)) in changes.iter().enumerate() {
+        let ends = n > start
+            && (n - start == AT_ONCE || *change != changes[start].1 || threads.contains(id));
+        if ends {
+            batches.push(&changes[start..n]);
+            start = n;
+            threads.clear();
+        }
+        threads.insert(id);
+    }
+    if start < changes.len() {
+        batches.push(&changes[start..]);
+    }
+    batches
+}
+
 /// Sends what waited for the connection, in order. Blocking.
 ///
 /// `stuck` is the account's count of catch-ups that stopped while the server answered
@@ -117,18 +149,21 @@ pub fn catch_up(
     // Is the server reachable again?
     client.profile()?;
     let mut done = CaughtUp::default();
-    for (id, change) in changes {
-        match client.change(id, *change) {
-            Err(error) if error.is::<mail::Offline>() => {
-                if !stuck.stopped(&done, &error) {
-                    return Ok(done);
+    for batch in batches(changes) {
+        let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+        for result in client.change_many(&ids, batch[0].1) {
+            match result {
+                Err(error) if error.is::<mail::Offline>() => {
+                    if !stuck.stopped(&done, &error) {
+                        return Ok(done);
+                    }
+                    stuck.clear();
+                    done.changes += 1;
+                    done.set_aside += 1;
                 }
-                stuck.clear();
-                done.changes += 1;
-                done.set_aside += 1;
+                // Anything else (the thread is gone, say) is dropped.
+                _ => done.changes += 1,
             }
-            // Anything else (the thread is gone, say) is dropped.
-            _ => done.changes += 1,
         }
     }
     for job in queue {
@@ -280,6 +315,36 @@ mod tests {
 
     fn change(id: &str) -> (String, mail::Change) {
         (id.to_string(), mail::Change::Archive)
+    }
+
+    #[test]
+    fn the_queue_goes_out_in_batches_of_one_change_each_thread_once_in_order() {
+        use mail::Change::{Archive, Star};
+        let mut changes: Vec<(String, mail::Change)> = (0..AT_ONCE + 5)
+            .map(|n| (format!("t{n}"), Archive))
+            .collect();
+        changes.push(("t0".into(), Star));
+        changes.push(("s".into(), Star));
+        changes.push(("s".into(), Archive));
+        changes.push(("u".into(), Archive));
+        changes.push(("u".into(), Archive));
+        let sizes: Vec<(usize, mail::Change)> = batches(&changes)
+            .iter()
+            .map(|b| (b.len(), b[0].1))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (AT_ONCE, Archive),
+                (5, Archive),
+                (2, Star),
+                (2, Archive),
+                (1, Archive)
+            ]
+        );
+        let flat: Vec<&(String, mail::Change)> = batches(&changes).into_iter().flatten().collect();
+        assert!(flat.into_iter().eq(changes.iter()), "nothing reordered");
+        assert!(batches(&[]).is_empty());
     }
 
     #[test]

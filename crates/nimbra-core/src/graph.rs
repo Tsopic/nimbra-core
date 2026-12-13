@@ -31,6 +31,11 @@ const MAX_ANSWER: u64 = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// What a mail subscription watches: new messages in the inbox.
 const INBOX_MESSAGES: &str = "me/mailFolders('inbox')/messages";
+/// What an all-folders subscription watches: new unread messages anywhere in the mailbox
+/// (what the user sent or drafted is stored read, so it is left out).
+const UNREAD_MESSAGES: &str = "me/messages?$filter=isRead eq false";
+/// The same without the filter, for a mailbox where Graph refuses it.
+const ALL_MESSAGES: &str = "me/messages";
 /// How long a subscription is asked for: Graph allows a message subscription up to 10,080
 /// minutes (under a week). The granted time is read back. A tenant that allows less
 /// (Graph's older limit, 4,230 minutes) refuses it, and is asked for `SHORTER`.
@@ -100,8 +105,8 @@ impl Bearer for MailAccess<'_> {
     }
 }
 
-/// A subscription to new mail in the inbox: Graph's id for it, and when it ends (Unix ms),
-/// as Graph granted it.
+/// A subscription to new mail (in the inbox, or anywhere: `subscribe_all`): Graph's id for
+/// it, and when it ends (Unix ms), as Graph granted it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subscription {
     pub id: String,
@@ -264,24 +269,56 @@ pub fn subscribe(
     client_state: &str,
     deadline: Option<Instant>,
 ) -> Result<Subscription> {
+    let urls = (notification_url, lifecycle_url);
+    subscribe_to(access, INBOX_MESSAGES, urls, client_state, deadline)?
+        .map_err(|(status, code)| refused(status, &code))
+}
+
+/// As `subscribe`, to new unread mail anywhere in the mailbox (every folder, Junk and
+/// Deleted Items too: the reader leaves those out). When Graph refuses the filter, to
+/// every new message in the mailbox. Blocking (network).
+pub fn subscribe_all(
+    access: &dyn Bearer,
+    notification_url: &str,
+    lifecycle_url: &str,
+    client_state: &str,
+    deadline: Option<Instant>,
+) -> Result<Subscription> {
+    let urls = (notification_url, lifecycle_url);
+    match subscribe_to(access, UNREAD_MESSAGES, urls, client_state, deadline)? {
+        Ok(subscription) => Ok(subscription),
+        Err((400, _)) => subscribe_to(access, ALL_MESSAGES, urls, client_state, deadline)?
+            .map_err(|(status, code)| refused(status, &code)),
+        Err((status, code)) => Err(refused(status, &code)),
+    }
+}
+
+/// A subscription to `resource`, or what Graph refused it with (its status and error code).
+fn subscribe_to(
+    access: &dyn Bearer,
+    resource: &str,
+    (notification_url, lifecycle_url): (&str, &str),
+    client_state: &str,
+    deadline: Option<Instant>,
+) -> Result<std::result::Result<Subscription, (u16, String)>> {
     for longest in [LONGEST, SHORTER] {
         let until = chrono::Utc::now() + longest;
         let body = serde_json::json!({
             "changeType": "created",
             "notificationUrl": notification_url,
             "lifecycleNotificationUrl": lifecycle_url,
-            "resource": INBOX_MESSAGES,
+            "resource": resource,
             "expirationDateTime": graph_time(until),
             "clientState": client_state,
         });
         match call(access, "POST", "subscriptions", Some(&body), deadline)? {
-            Answer::Body(text) => return Subscribed::read(&text),
+            Answer::Body(text) => return Subscribed::read(&text).map(Ok),
             Answer::Refused(400, _) if longest == LONGEST => continue,
-            Answer::Refused(status, code) => return Err(refused(status, &code)),
-            Answer::Gone => return Err(refused(404, "")),
+            Answer::Refused(status, code) => return Ok(Err((status, code))),
+            Answer::Gone => return Ok(Err((404, String::new()))),
         }
     }
-    Err(refused(400, ""))
+    Ok(Err((400, String::new())))
 }
 
 /// Makes a subscription last as long as Graph allows from now (`PATCH`), and reads back

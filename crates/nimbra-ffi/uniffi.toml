@@ -4,3 +4,18 @@
 module_name = "NimbraCore"
 ffi_module_name = "NimbraFFI"
 ffi_module_filename = "NimbraFFI"
+
+# How the Kotlin bindings are generated (scripts/build-android-core.sh).
+[bindings.kotlin]
+# The package the Android app imports, and the library JNA loads (libnimbra_ffi.so).
+package_name = "com.riangle.nimbra.core"
+cdylib_name = "nimbra_ffi"
+
+# Kotlin only: an exception's field can't be named `message` (it would clash with
+# Throwable.message), so those fields are `reason` there. Swift keeps `message`.
+[bindings.kotlin.rename]
+"NimbraError.Keychain.message" = "reason"
+"NimbraError.Invalid.message" = "reason"
+"NimbraError.Failed.message" = "reason"
+"SecretError.Unavailable.message" = "reason"
+"DnsError.Failed.message" = "reason"

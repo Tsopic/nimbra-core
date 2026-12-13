@@ -4,20 +4,21 @@
 # In order, stopping at the first problem:
 #   1. checks: on main, in sync with origin, clean (only CHANGELOG.md may differ), the
 #      version semver and newer than the last tag, the tag free, gh signed in, the iOS
-#      Rust targets installed
+#      and Android Rust targets and cargo-ndk installed
 #   2. CHANGELOG.md: uses its section for <version>, or turns Unreleased into it (with a
 #      fresh empty Unreleased above), or drafts it from the commits since the last tag
 #      (feat: Added, fix/perf: Fixed, a ! or BREAKING CHANGE: Breaking) for you to review;
 #      refuses a release without notes
 #   3. sets the version of both crates (and Cargo.lock), so core_version() matches the tag
 #   4. cargo fmt --check, clippy -D warnings, cargo test
-#   5. builds the XCFramework zip (scripts/build-ios-core.sh --release-zip) and stops if
-#      the regenerated Swift bindings differ from the committed ones
+#   5. builds the XCFramework zip (scripts/build-ios-core.sh --release-zip) and the Android
+#      zip (scripts/build-android-core.sh --release-zip), and stops if the regenerated Swift
+#      or Kotlin bindings differ from the committed ones
 #   6. points Package.swift's releaseURL and releaseChecksum at this release
 #   7. commits "chore(release): v<version>" (CHANGELOG.md, Package.swift, the crates'
 #      Cargo.toml and Cargo.lock), tags v<version>, pushes both
-#   8. publishes the GitHub Release with the zip and the changelog section as its notes,
-#      then downloads the zip back and checks its checksum against Package.swift
+#   8. publishes the GitHub Release with both zips and the changelog section as its notes,
+#      then downloads them back and checks their checksums
 # --dry-run does steps 1 to 6 and puts the versions and Package.swift back: nothing is
 # committed, tagged, pushed or published. docs/releasing.md has the details.
 set -euo pipefail
@@ -29,13 +30,16 @@ fail() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 REPO=nimbra-mail/core
 ASSET=NimbraFFI.xcframework.zip
 SWIFT_API=Sources/NimbraCore/NimbraCore.swift
+# The Android app's engine: the shared libraries and the Kotlin API.
+ANDROID_ASSET=NimbraCoreAndroid.zip
+KOTLIN_API=android/kotlin/com/riangle/nimbra/core/nimbra_ffi.kt
 
 VERSION=""
 DRY_RUN=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
-    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) fail "Unknown option: $arg" ;;
     *) [ -z "$VERSION" ] || fail "One version only."; VERSION="$arg" ;;
   esac
@@ -94,6 +98,11 @@ for target in aarch64-apple-ios aarch64-apple-ios-sim; do
   [[ "$installed" == *$'\n'"$target"$'\n'* ]] \
     || fail "Missing Rust target $target: rustup target add aarch64-apple-ios aarch64-apple-ios-sim"
 done
+for target in aarch64-linux-android x86_64-linux-android; do
+  [[ "$installed" == *$'\n'"$target"$'\n'* ]] \
+    || fail "Missing Rust target $target: rustup target add aarch64-linux-android x86_64-linux-android"
+done
+cargo ndk --version >/dev/null 2>&1 || fail "cargo-ndk is needed for the Android engine: cargo install cargo-ndk"
 components=$'\n'"$(rustup component list --toolchain stable --installed | sed 's/-[a-z0-9_]*-apple-darwin$//')"$'\n'
 for component in rustfmt clippy; do
   [[ "$components" == *$'\n'"$component"$'\n'* ]] \
@@ -235,6 +244,14 @@ CHECKSUM="$(sed -n 's/^Checksum: \([0-9a-f]\{64\}\)$/\1/p' "$BUILD_LOG" | tail -
 git diff --quiet HEAD -- "$SWIFT_API" || fail "The regenerated $SWIFT_API differs from the committed one.
 Commit it with the change that needed it, then release again."
 
+say "Building $ANDROID_ASSET"
+./scripts/build-android-core.sh --release-zip | tee "$WORK/android.log"
+ANDROID_CHECKSUM="$(sed -n 's/^Checksum: \([0-9a-f]\{64\}\)$/\1/p' "$WORK/android.log" | tail -1)"
+[ -n "$ANDROID_CHECKSUM" ] || fail "scripts/build-android-core.sh printed no checksum."
+[ "$(shasum -a 256 "$ANDROID_ASSET" | cut -d' ' -f1)" = "$ANDROID_CHECKSUM" ] || fail "$ANDROID_ASSET doesn't match the checksum printed for it."
+git diff --quiet HEAD -- "$KOTLIN_API" || fail "The regenerated $KOTLIN_API differs from the committed one.
+Commit it with the change that needed it, then release again."
+
 # 6. Package.swift.
 say "Package.swift"
 python3 - "$RELEASE_URL" "$CHECKSUM" <<'PY' || fail "Couldn't set releaseURL and releaseChecksum in Package.swift."
@@ -254,6 +271,7 @@ echo "releaseChecksum $CHECKSUM"
 
 if [ "$DRY_RUN" = 1 ]; then
   say "Dry run: nothing committed, tagged, pushed or published."
+  echo "$ANDROID_ASSET is ready (checksum $ANDROID_CHECKSUM)."
   echo "$ASSET is ready (checksum $CHECKSUM). CHANGELOG.md keeps its $VERSION section; the versions and Package.swift are put back."
   exit 0
 fi
@@ -269,9 +287,9 @@ git push --quiet origin "$TAG"
 
 # 8. Publish, then check what GitHub serves.
 say "Publishing the GitHub Release"
-gh release create "$TAG" "$ASSET" --repo "$REPO" --title "$TAG" --notes-file "$NOTES" --verify-tag \
+gh release create "$TAG" "$ASSET" "$ANDROID_ASSET" --repo "$REPO" --title "$TAG" --notes-file "$NOTES" --verify-tag \
   || fail "The release failed after $TAG was pushed. Publish it by hand:
-  gh release create $TAG $ASSET --repo $REPO --title $TAG --notes-file <the $VERSION section of CHANGELOG.md>"
+  gh release create $TAG $ASSET $ANDROID_ASSET --repo $REPO --title $TAG --notes-file <the $VERSION section of CHANGELOG.md>"
 
 say "Checking the published zip"
 mkdir "$WORK/download"
@@ -281,6 +299,11 @@ EXPECTED="$(sed -n 's/^let releaseChecksum = "\([0-9a-f]*\)"$/\1/p' Package.swif
 [ "$PUBLISHED" = "$EXPECTED" ] || fail "The published $ASSET ($PUBLISHED) doesn't match Package.swift ($EXPECTED).
 Don't move the tag: fix it and release the next patch version."
 echo "The published zip matches Package.swift ($EXPECTED)."
+gh release download "$TAG" --repo "$REPO" --pattern "$ANDROID_ASSET" --dir "$WORK/download"
+PUBLISHED_ANDROID="$(shasum -a 256 "$WORK/download/$ANDROID_ASSET" | cut -d' ' -f1)"
+[ "$PUBLISHED_ANDROID" = "$ANDROID_CHECKSUM" ] || fail "The published $ANDROID_ASSET ($PUBLISHED_ANDROID) isn't the one built ($ANDROID_CHECKSUM).
+Don't move the tag: fix it and release the next patch version."
+echo "The published $ANDROID_ASSET matches ($ANDROID_CHECKSUM)."
 
 say "Released $TAG"
 gh release view "$TAG" --repo "$REPO" --json url -q .url
@@ -295,4 +318,8 @@ In ios's project.yml, then run xcodegen:
     NimbraCore:
       url: https://github.com/$REPO
       exactVersion: $VERSION
+
+In android's gradle.properties:
+  nimbra.core.version=$VERSION
+  nimbra.core.sha256=$ANDROID_CHECKSUM
 EOF

@@ -1265,6 +1265,12 @@ impl Provider for Client {
         self.change_thread(id, change)
     }
 
+    /// Every thread's messages read in one request, and every patch sent in one
+    /// (`Client::relabel_threads`), as far as the server's limits allow.
+    fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        self.change_threads(ids, change)
+    }
+
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
         self.thread_draft(thread_id)
     }
@@ -1348,6 +1354,10 @@ impl Provider for Client {
 
     fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
         self.relabel_thread(id, add, remove)
+    }
+
+    fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        self.relabel_threads(ids, add, remove)
     }
 
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {

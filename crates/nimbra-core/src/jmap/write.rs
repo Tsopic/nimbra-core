@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 use super::mapping::{self, Mailboxes};
 use super::{Batch, Client, Email, MethodError, back, checked, emails_in, gone};
-use crate::mail::{Change, Label};
+use crate::mail::{Change, Errors, Label};
 
 /// What a change needs to know of each message.
 const FLAGS: &[&str] = &["id", "threadId", "mailboxIds", "keywords"];
@@ -183,6 +183,30 @@ pub(crate) fn plan(
 /// The first refusal in a `*/set` answer's `notCreated`, `notUpdated` or `notDestroyed`.
 pub(crate) fn refusal(answer: &Value, list: &str) -> Option<(String, MethodError)> {
     let (id, error) = answer.get(list)?.as_object()?.iter().next()?;
+    Some((id.clone(), method_error_of(error)))
+}
+
+/// The labels a change adds and removes.
+fn labels_of(change: Change) -> (&'static [&'static str], &'static [&'static str]) {
+    match change {
+        Change::Archive => (&[], &["INBOX"]),
+        Change::Unarchive => (&["INBOX"], &["ARCHIVE"]),
+        Change::Star => (&["STARRED"], &[]),
+        Change::Unstar => (&[], &["STARRED"]),
+        Change::MarkRead => (&[], &["UNREAD"]),
+        Change::MarkUnread => (&["UNREAD"], &[]),
+        Change::Trash => (&["TRASH"], &[]),
+        Change::Untrash => (&[], &["TRASH"]),
+        Change::Spam => (&["SPAM"], &[]),
+        Change::NotSpam => (&[], &["SPAM"]),
+    }
+}
+
+/// A message's patch, with the place of its thread in a selection (`update_many`).
+type Patch<'a> = (usize, &'a String, &'a Map<String, Value>);
+
+/// A `*/set` refusal of one object (RFC 8620 5.3, `SetError`).
+fn method_error_of(error: &Value) -> MethodError {
     let text = |name: &str| {
         error
             .get(name)
@@ -190,13 +214,66 @@ pub(crate) fn refusal(answer: &Value, list: &str) -> Option<(String, MethodError
             .map(crate::mail::sanitize)
             .unwrap_or_default()
     };
-    Some((
-        id.clone(),
-        MethodError {
-            kind: text("type"),
-            description: text("description"),
-        },
-    ))
+    MethodError {
+        kind: text("type"),
+        description: text("description"),
+    }
+}
+
+/// What `update_many` did, by the place of each thread: the first error a thread met, and
+/// how many of its messages the server no longer has.
+#[derive(Default)]
+struct Updated {
+    failed: std::collections::HashMap<usize, anyhow::Error>,
+    missing: std::collections::HashMap<usize, usize>,
+}
+
+impl Updated {
+    /// One error for every thread these patches are of (`mail::Errors`), unless it
+    /// already has one.
+    fn fail_all(&mut self, updates: &[Patch<'_>], error: anyhow::Error) {
+        let mut errors = Errors::new(error);
+        for (at, _, _) in updates {
+            if !self.failed.contains_key(at) {
+                self.failed.insert(*at, errors.next());
+            }
+        }
+    }
+
+    fn remove(&mut self, at: usize) -> Option<anyhow::Error> {
+        self.failed.remove(&at)
+    }
+
+    /// Whether the server had none of a thread's `patched` messages: it is gone.
+    fn all_missing(&self, at: usize, patched: usize) -> bool {
+        patched > 0 && self.missing.get(&at) == Some(&patched)
+    }
+}
+
+/// The places of the threads with no result yet.
+fn waiting(results: &[Option<Result<()>>]) -> impl Iterator<Item = usize> + '_ {
+    results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_none())
+        .map(|(at, _)| at)
+}
+
+/// Every thread still waiting gets the error (`mail::Errors`).
+fn fail_waiting(mut results: Vec<Option<Result<()>>>, error: anyhow::Error) -> Vec<Result<()>> {
+    let mut errors = Errors::new(error);
+    for result in results.iter_mut().filter(|r| r.is_none()) {
+        *result = Some(Err(errors.next()));
+    }
+    finished(results)
+}
+
+/// The results, every thread having one.
+fn finished(results: Vec<Option<Result<()>>>) -> Vec<Result<()>> {
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(anyhow!("The mail server did not answer."))))
+        .collect()
 }
 
 /// The name of a label checked as it is typed: its path of names ("Work/Clients"), each
@@ -268,66 +345,215 @@ impl Client {
         Ok(())
     }
 
-    /// Adds and removes labels on every message of a thread (`plan`): one request to read
-    /// it, one to change it (more past the server's limits). Blocking (network).
+    /// Adds and removes labels on every message of a thread (`relabel_threads` for one).
+    /// Blocking (network).
     pub(super) fn relabel_thread(&self, thread: &str, add: &[&str], remove: &[&str]) -> Result<()> {
-        let emails = self.thread_flags(thread)?;
+        self.relabel_threads(&[thread.to_string()], add, remove)
+            .pop()
+            .expect("one result for one thread")
+    }
+
+    /// Adds and removes labels on every message of these threads (`plan`), one result for
+    /// each, in order (`Provider::relabel_many`): one request reads every thread's
+    /// messages and one sends every message's patch (more past the server's limits:
+    /// `maxObjectsInGet` threads a read, `maxObjectsInSet` patches an `Email/set`,
+    /// `maxCallsInRequest` of those a request). A thread fails alone when it is gone or
+    /// one of its messages was refused; what fails for all (a request, the mailboxes)
+    /// fails each thread still waiting (`mail::Errors`). Blocking (network).
+    pub(super) fn relabel_threads(
+        &self,
+        ids: &[String],
+        add: &[&str],
+        remove: &[&str],
+    ) -> Vec<Result<()>> {
+        let mut results: Vec<Option<Result<()>>> = ids
+            .iter()
+            .map(|id| checked(id, "thread").err().map(Err))
+            .collect();
+        let asked: Vec<String> = waiting(&results).map(|at| ids[at].clone()).collect();
+        let mut found = match self.threads_emails(&asked, FLAGS) {
+            Ok(found) => found,
+            Err(error) => return fail_waiting(results, error),
+        };
+        let mut threads: Vec<(usize, Vec<Email>)> = Vec::new();
+        for at in waiting(&results).collect::<Vec<_>>() {
+            match found.remove(&ids[at]).filter(|emails| !emails.is_empty()) {
+                Some(emails) => threads.push((at, emails)),
+                None => results[at] = Some(Err(gone("conversation"))),
+            }
+        }
+        if threads.is_empty() {
+            return finished(results);
+        }
+        let mut mailboxes = match self.labels_known(add, remove) {
+            Ok(mailboxes) => mailboxes,
+            Err(error) => return fail_waiting(results, error),
+        };
+        let folders_only = crate::mail::Provider::folders_only(self);
+        let make = |mailboxes: &Mailboxes, emails: &[Email]| {
+            let index = self.index.lock().unwrap();
+            let origin = |id: &str| index.origin_of(id);
+            plan(emails, add, remove, mailboxes, &origin, folders_only)
+        };
+        let mut plans: Vec<(usize, Plan)> = threads
+            .iter()
+            .map(|(at, emails)| (*at, make(&mailboxes, emails)))
+            .collect();
+        let archive_asked = add.contains(&"ARCHIVE") && mailboxes.role_id("archive").is_none();
+        if archive_asked || plans.iter().any(|(_, p)| p.needs_archive) {
+            let made = self.make_archive().and_then(|()| self.fresh_mailboxes());
+            match made {
+                Ok(fresh) => {
+                    mailboxes = fresh;
+                    plans = threads
+                        .iter()
+                        .map(|(at, emails)| (*at, make(&mailboxes, emails)))
+                        .collect();
+                }
+                Err(error) => {
+                    // Only the threads that needed it fail; the others go on as planned.
+                    let mut errors = Errors::new(error);
+                    plans.retain(|(at, plan)| {
+                        if archive_asked || plan.needs_archive {
+                            results[*at] = Some(Err(errors.next()));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+        }
+        if plans.is_empty() {
+            return finished(results);
+        }
+        self.wrote();
+        let updates: Vec<Patch<'_>> = plans
+            .iter()
+            .flat_map(|(at, plan)| plan.updates.iter().map(move |(id, p)| (*at, id, p)))
+            .collect();
+        let mut outcome = self.update_many(&updates);
+        let mut index = self.index.lock().unwrap();
+        let mut kept = false;
+        for (at, plan) in plans {
+            let result = match outcome.remove(at) {
+                Some(error) => Err(error),
+                _ if outcome.all_missing(at, plan.updates.len()) => Err(gone("conversation")),
+                _ => {
+                    for (id, was) in plan.keep {
+                        index.keep_origin(&id, was);
+                    }
+                    for id in plan.taken {
+                        index.take_origin(&id);
+                    }
+                    kept = true;
+                    Ok(())
+                }
+            };
+            results[at] = Some(result);
+        }
+        drop(index);
+        if kept {
+            self.save_index();
+        }
+        finished(results)
+    }
+
+    /// The mailboxes, fetched again when a label asked for is not among them (made or
+    /// renamed since they were fetched). A label to add that is still not there is gone.
+    /// Blocking (network, when they are fetched).
+    fn labels_known(&self, add: &[&str], remove: &[&str]) -> Result<std::sync::Arc<Mailboxes>> {
         let mut mailboxes = self.mailboxes()?;
         let known = |m: &Mailboxes, label: &str| {
             matches!(label, "UNREAD" | "STARRED") || m.mailbox_of(label).is_some()
         };
         if add.iter().chain(remove).any(|l| !known(&mailboxes, l)) {
-            // Made or renamed since they were fetched.
             mailboxes = self.fresh_mailboxes()?;
         }
         if add.iter().any(|l| !known(&mailboxes, l) && *l != "ARCHIVE") {
             return Err(gone("label"));
         }
-        let folders_only = crate::mail::Provider::folders_only(self);
-        let make = |mailboxes: &Mailboxes| {
-            let index = self.index.lock().unwrap();
-            let origin = |id: &str| index.origin_of(id);
-            plan(&emails, add, remove, mailboxes, &origin, folders_only)
+        Ok(mailboxes)
+    }
+
+    /// Sends patches of many threads' messages (each with the place of its thread): one
+    /// `Email/set` per `maxObjectsInSet` patches, up to `maxCallsInRequest` of them a
+    /// request. A request that fails fails every thread it or a later one carried, and
+    /// nothing more is sent. Blocking (network).
+    fn update_many(&self, updates: &[Patch<'_>]) -> Updated {
+        let mut outcome = Updated::default();
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(error) => {
+                outcome.fail_all(updates, error);
+                return outcome;
+            }
         };
-        let mut planned = make(&mailboxes);
-        if planned.needs_archive
-            || (add.contains(&"ARCHIVE") && mailboxes.role_id("archive").is_none())
-        {
-            self.make_archive()?;
-            mailboxes = self.fresh_mailboxes()?;
-            planned = make(&mailboxes);
-        }
-        self.wrote();
-        self.update(planned.updates)?;
-        {
-            let mut index = self.index.lock().unwrap();
-            for (id, was) in planned.keep {
-                index.keep_origin(&id, was);
+        let parts: Vec<&[Patch<'_>]> = updates.chunks(session.limits.set.max(1)).collect();
+        let requests: Vec<&[&[Patch<'_>]]> = parts.chunks(session.limits.calls.max(1)).collect();
+        let mut sent = 0;
+        for request in requests {
+            let mut batch = Batch::new();
+            let calls: Vec<String> = request
+                .iter()
+                .map(|part| {
+                    let update: Map<String, Value> = part
+                        .iter()
+                        .map(|(_, id, patch)| ((*id).clone(), Value::Object((*patch).clone())))
+                        .collect();
+                    batch.add(
+                        "Email/set",
+                        json!({ "accountId": session.account_id, "update": update }),
+                    )
+                })
+                .collect();
+            let answers = match self.call(&batch) {
+                Ok(answers) => answers,
+                Err(error) => {
+                    outcome.fail_all(&updates[sent..], error);
+                    return outcome;
+                }
+            };
+            for (part, call) in request.iter().zip(&calls) {
+                sent += part.len();
+                let answer = match answers.of(call, "Email/set") {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        outcome.fail_all(part, error);
+                        continue;
+                    }
+                };
+                let owner: std::collections::HashMap<&str, usize> =
+                    part.iter().map(|(at, id, _)| (id.as_str(), *at)).collect();
+                let refused = answer.get("notUpdated").and_then(Value::as_object);
+                for (id, error) in refused.into_iter().flatten() {
+                    let Some(&at) = owner.get(id.as_str()) else {
+                        continue;
+                    };
+                    let refused = method_error_of(error);
+                    if refused.kind == "notFound" {
+                        *outcome.missing.entry(at).or_default() += 1;
+                    } else {
+                        outcome.failed.entry(at).or_insert_with(|| refused.into());
+                    }
+                }
             }
-            for id in planned.taken {
-                index.take_origin(&id);
-            }
         }
-        self.save_index();
-        Ok(())
+        outcome
     }
 
     /// Archives, trashes, stars, marks read... a thread (`Provider::change`), as labels
     /// added and removed (`relabel_thread`). Blocking (network).
     pub(super) fn change_thread(&self, id: &str, change: Change) -> Result<()> {
-        let (add, remove): (&[&str], &[&str]) = match change {
-            Change::Archive => (&[], &["INBOX"]),
-            Change::Unarchive => (&["INBOX"], &["ARCHIVE"]),
-            Change::Star => (&["STARRED"], &[]),
-            Change::Unstar => (&[], &["STARRED"]),
-            Change::MarkRead => (&[], &["UNREAD"]),
-            Change::MarkUnread => (&["UNREAD"], &[]),
-            Change::Trash => (&["TRASH"], &[]),
-            Change::Untrash => (&[], &["TRASH"]),
-            Change::Spam => (&["SPAM"], &[]),
-            Change::NotSpam => (&[], &["SPAM"]),
-        };
+        let (add, remove) = labels_of(change);
         self.relabel_thread(id, add, remove)
+    }
+
+    /// `change_thread` for many threads (`Provider::change_many`, `relabel_threads`).
+    /// Blocking (network).
+    pub(super) fn change_threads(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        let (add, remove) = labels_of(change);
+        self.relabel_threads(ids, add, remove)
     }
 
     /// Deletes every message of a thread for good (`Provider::delete_thread`). Blocking

@@ -258,7 +258,8 @@ pub struct AccountBackup {
     /// Colours picked for its labels, by label id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub label_colors: BTreeMap<String, String>,
-    /// Its labels in the order they were dragged to in the sidebar.
+    /// Its labels in the order they were dragged to in the sidebar. None (a phone keeps no
+    /// order): the importing device keeps its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sidebar_labels: Vec<String>,
 }
@@ -704,7 +705,10 @@ impl Backup {
                     settings.set_label_color(id, label, Some(color));
                 }
             }
-            set_order(settings, &labels_key(id), Some(&account.sidebar_labels));
+            // A file without an order (a phone's, which keeps none) leaves this one's.
+            if !account.sidebar_labels.is_empty() {
+                set_order(settings, &labels_key(id), Some(&account.sidebar_labels));
+            }
             if account.default {
                 settings.default_account = Some(id.clone());
             }
@@ -888,6 +892,53 @@ mod tests {
         assert_eq!(into.signatures.len(), 2);
         assert_eq!(into.label_color("b1", "Work"), Some("#aa0000"));
         assert_eq!(into.accounts[0].name, "Ana Ruiz");
+    }
+
+    #[test]
+    fn a_file_without_a_label_order_keeps_the_one_here() {
+        let mut into = set_up();
+        // A phone's file: the same accounts, no order for their labels.
+        let from = Settings {
+            accounts: vec![
+                account("p1", "ana@example.com"),
+                account("p2", "bo@example.com"),
+            ],
+            ..Settings::default()
+        };
+        round_trip(&from, &mut into);
+        assert_eq!(into.sidebar_order["labels:b1"], ["Work", "Home"]);
+    }
+
+    #[test]
+    fn a_file_with_a_label_order_replaces_the_one_here() {
+        let mut into = set_up();
+        let mut from = Settings {
+            accounts: vec![account("p2", "bo@example.com")],
+            ..Settings::default()
+        };
+        from.sidebar_order
+            .insert("labels:p2".into(), vec!["Home".into(), "Travel".into()]);
+        round_trip(&from, &mut into);
+        assert_eq!(into.sidebar_order["labels:b1"], ["Home", "Travel"]);
+    }
+
+    #[test]
+    fn an_older_file_reads_its_label_order_as_before() {
+        let mut into = set_up();
+        // Files have always left out an empty order; one with `[]` written is read as none.
+        let file = serde_json::json!({
+            "kind": KIND,
+            "format": 1,
+            "accounts": [
+                { "email": "bo@example.com", "sidebar_labels": [] },
+                { "email": "ana@example.com", "sidebar_labels": ["Inbox", "Later"] },
+            ],
+        });
+        Backup::read(file.to_string().as_bytes())
+            .unwrap()
+            .apply(&mut into);
+        assert_eq!(into.sidebar_order["labels:b1"], ["Work", "Home"]);
+        assert_eq!(into.sidebar_order["labels:"], ["Inbox", "Later"]);
     }
 
     #[test]

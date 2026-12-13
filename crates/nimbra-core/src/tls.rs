@@ -105,14 +105,27 @@ fn trust() -> Arc<Trust> {
                 bundled: WebPkiServerVerifier::builder_with_provider(roots(), provider.clone())
                     .build()
                     .expect("Mozilla's roots are valid"),
-                // None where the system has no verifier to give (no roots at all): then only
-                // Mozilla's are taken, as before.
-                system: rustls_platform_verifier::Verifier::new(provider)
-                    .ok()
-                    .map(|verifier| Arc::new(verifier) as Arc<dyn ServerCertVerifier>),
+                system: system_verifier(provider),
             })
         })
         .clone()
+}
+
+/// The system's verifier. None where the system has no verifier to give (no roots at all):
+/// then only Mozilla's are taken, as before.
+#[cfg(not(target_os = "android"))]
+fn system_verifier(provider: Arc<CryptoProvider>) -> Option<Arc<dyn ServerCertVerifier>> {
+    rustls_platform_verifier::Verifier::new(provider)
+        .ok()
+        .map(|verifier| Arc::new(verifier) as Arc<dyn ServerCertVerifier>)
+}
+
+/// None on Android, for now: its verifier asks the system over JNI, which the app would have
+/// to set up first (`rustls_platform_verifier::android::init_hosted`), and it panics when it
+/// was not. Until the app does, only Mozilla's roots are taken there.
+#[cfg(target_os = "android")]
+fn system_verifier(_provider: Arc<CryptoProvider>) -> Option<Arc<dyn ServerCertVerifier>> {
+    None
 }
 
 impl ServerCertVerifier for Trust {

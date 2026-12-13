@@ -1,6 +1,6 @@
 [package]
 name = "nimbra-core"
-version = "0.1.63"
+version = "0.1.69"
 edition = "2024"
 description = "Nimbra's mail engine, without any UI: providers (Gmail, Microsoft, IMAP and SMTP), MIME, discovery, the encrypted store, sending, contacts, signatures and preferences."
 license = "MIT"
@@ -64,3 +64,8 @@ secret-service = { version = "4", features = ["rt-async-io-crypto-rust"] }
 [dev-dependencies]
 # Already built for `imap`: the push server's own format regexes, checked against ours.
 regex = "1"
+
+# Android has neither CommonCrypto nor a system libcrypto to link: SQLCipher gets OpenSSL's
+# libcrypto built from source into the engine (`scripts/build-android-core.sh`).
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }

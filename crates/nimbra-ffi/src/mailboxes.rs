@@ -34,6 +34,7 @@ impl Engine {
                 mailbox,
                 section,
                 name: None,
+                color: None,
             })
         };
         let mut entries: Vec<MailboxEntry> = listing::split_mailboxes(own_servers)
@@ -55,6 +56,7 @@ impl Engine {
                     },
                     section: MailboxSection::Labels,
                     name: Some(label.name.clone()),
+                    color: self.label_out(&account_id, label.clone()).color,
                 }),
         );
         Ok(entries)

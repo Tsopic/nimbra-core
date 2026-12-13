@@ -78,6 +78,9 @@ pub(crate) struct Model {
     pub(crate) delegated: bool,
     pub(crate) shared_submission: bool,
     pub(crate) max_get: u64,
+    pub(crate) max_set: u64,
+    /// Messages whose updates `Email/set` refuses, with the refusal's type.
+    pub(crate) refuse_update: BTreeMap<String, String>,
     pub(crate) max_mailboxes: Option<u64>,
     /// Every API request's method calls.
     pub(crate) requests: Vec<Value>,
@@ -172,6 +175,11 @@ impl Model {
         id
     }
 
+    /// A thread's messages, oldest first.
+    pub(crate) fn thread_ids_for_test(&self, thread: &str) -> Vec<String> {
+        self.thread_ids(thread)
+    }
+
     fn thread_ids(&self, thread: &str) -> Vec<String> {
         let mut mails: Vec<&Mail> = self
             .emails
@@ -204,6 +212,7 @@ impl Fake {
         crate::fetching::route(CONTENT, port);
         let mut model = Model {
             max_get: 4096,
+            max_set: 4096,
             max_mailboxes: Some(1000),
             ..Model::default()
         };
@@ -493,7 +502,7 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
 fn session(model: &Model) -> Value {
     let mut session = json!({
         "capabilities": {
-            super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": 4096,
+            super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": model.max_set,
                 "maxConcurrentRequests": 4, "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
                 "maxSizeUpload": 50_000_000 },
             super::MAIL: {},
@@ -996,7 +1005,16 @@ fn method(
         "Email/set" => {
             let mut out = json!({ "accountId": ACCOUNT, "oldState": email_state(model), "updated": {},
                 "destroyed": [], "notUpdated": {}, "notDestroyed": {} });
-            for (id, update) in args["update"].as_object().cloned().unwrap_or_default() {
+            let updates = args["update"].as_object().cloned().unwrap_or_default();
+            if updates.len() as u64 > model.max_set {
+                let (n, v) = error("requestTooLarge");
+                return vec![(n, v)];
+            }
+            for (id, update) in updates {
+                if let Some(kind) = model.refuse_update.get(&id) {
+                    out["notUpdated"][&id] = json!({ "type": kind, "description": "Not today" });
+                    continue;
+                }
                 match model.emails.get_mut(&id) {
                     Some(mail) => {
                         patch(mail, &update);

@@ -10,7 +10,9 @@ It checks the engine, builds `NimbraFFI.xcframework.zip`, points `Package.swift`
 the GitHub Release with the zip and the changelog as its notes. Nothing is released by pushing to `main`.
 
 You need Xcode 26, rustup's stable toolchain with the iOS targets (`rustup target add aarch64-apple-ios
-aarch64-apple-ios-sim`) and the GitHub CLI, signed in (`gh auth login`).
+aarch64-apple-ios-sim`) and the Android ones (`rustup target add aarch64-linux-android x86_64-linux-android`),
+cargo-ndk (`cargo install cargo-ndk`), the Android NDK, and the GitHub CLI, signed in (`gh auth login`). A release also
+carries `NimbraCoreAndroid.zip`, the Android app's engine, and prints its checksum for the app's `gradle.properties`.
 
 ## The changelog
 
