@@ -7,6 +7,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 - A JMAP mailbox's first page, asked for again, is brought up to date with `Email/queryChanges` and `Email/changes` where the server can, reading again only the threads that changed: one request when nothing did. Older pages are anchored on the last message before them, so new mail doesn't shift or repeat them. A page whose ids the server answers malformed (repeated, or not valid ids) is an error instead of being shown. Thanks, [Tsopic](https://github.com/Tsopic).
 
+### Fixed
+- Saving or forgetting a secret no longer reads the old one from the Keychain first, which could ask the user for a separate Keychain authorization. Only Windows, which saves a long secret in parts, still reads it to clean them up. Thanks, [Tsopic](https://github.com/Tsopic).
+
 ## [0.1.71] - 2026-12-13
 
 ### Added
