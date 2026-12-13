@@ -5,6 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- Limit the live size of an account’s mail database. Drafts and pending moves stay protected. New settings retain 30 days by default and existing time windows carry over.
 - `Backfill::start_limited` stops automatic history downloads at a conversation count or the local time window. Desktop preferences support on-demand loading and independent account overrides.
 - `Provider::push_status` reports the current JMAP transport and the time of the last Email push on this stream that matched new unread inbox mail.
 - JMAP browser sign-in with PKCE and token renewal, and shared mailboxes using the owner's sign-in.

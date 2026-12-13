@@ -124,6 +124,53 @@ fn page_at(
                 fetched,
             });
         }
+        // A budget eviction can leave a gap before older, protected rows. Do
+        // not extend and immediately evict the same page on every scroll.
+        if db.budget_full()? {
+            let prefix = {
+                let name = name.clone();
+                db.read(move |db| {
+                    let Some(kept) = mailbox(db, &name)? else {
+                        return Ok(0);
+                    };
+                    let (floor, _) = super::shown_down_to(db, &kept)?;
+                    count_prefix(db, &name, floor)
+                })?
+            };
+            let remote = || -> Result<Page> {
+                let token = if prefix == 0 {
+                    None
+                } else {
+                    let Some(next) = client.page_after(view, label_id, prefix)? else {
+                        return Ok(Page {
+                            rows: stored.rows.clone(),
+                            fetched: true,
+                            ..Default::default()
+                        });
+                    };
+                    Some(next)
+                };
+                past_window(
+                    client,
+                    db,
+                    &name,
+                    view,
+                    label_id,
+                    token.as_deref(),
+                    stored.rows.clone(),
+                    count,
+                )
+            };
+            return match remote() {
+                Err(_) if !stored.rows.is_empty() => Ok(Page {
+                    more: true,
+                    rows: stored.rows,
+                    cursor: stored.cursor,
+                    fetched,
+                }),
+                other => other,
+            };
+        }
         match extend(client, db, &name, view, label_id, FETCH, initial_state) {
             Ok(Extended::More | Extended::End) => {}
             Ok(Extended::AtWindow(token)) => {
@@ -173,12 +220,18 @@ fn past_window(
     let listed: HashSet<String> = {
         let name = name.to_string();
         db.read(move |db| {
+            let Some(kept) = mailbox(db, &name)? else {
+                return Ok(HashSet::new());
+            };
+            let (floor, _) = super::shown_down_to(db, &kept)?;
             let mut statement = db.prepare_cached(
                 "SELECT t.id FROM members m JOIN threads t ON t.rowid = m.thread
-                 WHERE m.mailbox = ?1",
+                 WHERE m.mailbox = ?1 AND (m.timestamp_ms,m.thread) >= (?2,?3)",
             )?;
             let ids = statement
-                .query_map(params![name], |r| r.get::<_, String>(0))?
+                .query_map(params![name, floor.timestamp_ms, floor.thread], |r| {
+                    r.get::<_, String>(0)
+                })?
                 .collect::<rusqlite::Result<HashSet<String>>>()?;
             Ok(ids)
         })?
@@ -488,14 +541,16 @@ fn finish_check(tx: &Transaction, name: &str, edge: Option<Cursor>) -> Result<()
 fn listed_count(db: &MailStore, kept: &Mailbox) -> Result<usize> {
     let name = kept.name.clone();
     let edge = kept.edge.unwrap_or(Cursor::TOP);
-    db.read(move |db| {
-        let count: i64 = db.query_row(
-            "SELECT count(*) FROM members WHERE mailbox = ?1 AND (timestamp_ms, thread) >= (?2, ?3)",
-            params![name, edge.timestamp_ms, edge.thread],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(0) as usize)
-    })
+    db.read(move |db| count_prefix(db, &name, edge))
+}
+
+fn count_prefix(db: &rusqlite::Connection, name: &str, edge: Cursor) -> Result<usize> {
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM members WHERE mailbox = ?1 AND (timestamp_ms, thread) >= (?2, ?3)",
+        params![name, edge.timestamp_ms, edge.thread],
+        |r| r.get(0),
+    )?;
+    Ok(count.max(0) as usize)
 }
 
 // ---------------------------------------------------------------- the change feed

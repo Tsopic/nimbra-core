@@ -383,6 +383,8 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
 /// its place as the default account.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
+    settings.account_budget.remove(id);
+    settings.background_push.remove(id);
     settings.account_sync.remove(id);
     settings.account_keep_mail.remove(id);
     settings.forget_signatures(id);
