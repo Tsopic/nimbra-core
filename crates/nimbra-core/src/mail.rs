@@ -2059,6 +2059,13 @@ pub trait Provider: Send + Sync {
     fn last_sync(&self) -> Option<std::time::SystemTime> {
         None
     }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        None
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        None
+    }
     fn collaboration_generation(&self) -> u64 {
         0
     }

@@ -5,6 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- Read negotiated account features, patch mailbox permissions with a state guard and manage verified notification bridges for this installation.
 - Reuse the JMAP WebSocket for small read-only requests. Report the last successful change check and coalesce contact and calendar notifications.
 - Read supported messages with Email/get body values, open attachments on demand and cap speculative reads by raw size. Complex MIME and original exports use the original blob.
 - Use Email/queryChanges for repeat listings, anchor older pages and ask for search snippets with search results.

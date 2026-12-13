@@ -47,6 +47,8 @@ use crate::store::Store;
 
 pub mod address_book;
 pub mod calendar;
+mod capabilities;
+pub use capabilities::Capabilities;
 mod discover;
 mod events;
 mod list;
@@ -56,9 +58,10 @@ mod read;
 mod scheduler;
 mod send;
 pub mod settings;
-mod shared;
+pub mod shared;
 pub use shared::{Delegation, SharedMailbox};
 pub mod sieve;
+pub mod subscriptions;
 mod sync;
 mod websocket;
 mod write;
@@ -257,6 +260,9 @@ pub(crate) struct Session {
     pub(crate) max_mailboxes: Option<u64>,
     /// The token may send (`urn:ietf:params:jmap:submission`).
     pub(crate) can_send: bool,
+    max_delayed_send: u64,
+    future_release: bool,
+    sieve_extensions: Vec<String>,
 }
 
 impl Session {
@@ -425,7 +431,27 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
             extension_accounts.insert(capability.clone(), target.to_owned());
         }
     }
+    let submission = &account["accountCapabilities"][SUBMISSION];
+    let future_release = capabilities.contains_key(SUBMISSION)
+        && submission["submissionExtensions"]
+            .as_object()
+            .or_else(|| submission["smtpExtensions"].as_object())
+            .is_some_and(|ext| ext.keys().any(|k| k.eq_ignore_ascii_case("FUTURERELEASE")));
+    let sieve_extensions = extension_accounts
+        .get(sieve::CAPABILITY)
+        .and_then(|id| {
+            value["accounts"][id]["accountCapabilities"][sieve::CAPABILITY]["sieveExtensions"]
+                .as_array()
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
     Ok(Session {
+        future_release,
+        max_delayed_send: submission["maxDelayedSend"].as_u64().unwrap_or_default(),
+        sieve_extensions,
         api_url,
         web_socket_url,
         extension_accounts,
@@ -1016,6 +1042,8 @@ impl Client {
         )?;
         if let Some(shared) = self.server.delegation() {
             session.select_shared(&shared.account_id)?;
+            session.future_release = false;
+            session.max_delayed_send = 0;
         }
         let mut subscriptions = Vec::new();
         for (capability, types) in [
@@ -1252,10 +1280,20 @@ impl Provider for Client {
     fn push_status(&self) -> Option<crate::mail::PushStatus> {
         Some(self.watch.status())
     }
-
     /// Last successful account change check in this session.
     fn last_sync(&self) -> Option<std::time::SystemTime> {
         *self.last_sync.lock().unwrap()
+    }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        Some(self)
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        self.session
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map(Capabilities::from)
     }
     fn collaboration_generation(&self) -> u64 {
         self.watch.collaboration_generation()
@@ -1351,7 +1389,6 @@ impl Provider for Client {
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.send_draft_as_saved(id)
     }
-
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.destroy_draft(id)
     }

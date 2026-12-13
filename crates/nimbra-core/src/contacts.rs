@@ -653,6 +653,13 @@ impl<P: Provider> Provider for Learning<P> {
     fn last_sync(&self) -> Option<std::time::SystemTime> {
         self.inner.last_sync()
     }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        self.inner.as_jmap()
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        self.inner.jmap_capabilities()
+    }
     fn collaboration_generation(&self) -> u64 {
         self.inner.collaboration_generation()
     }
