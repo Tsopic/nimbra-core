@@ -1986,20 +1986,25 @@ impl SearchCount {
     };
 }
 
-/// How a JMAP connection currently waits for mail. A connected stream has sent
-/// its subscription. Only a new Email or Mailbox state for this account on this
-/// stream sets `received`, never a heartbeat or a local catch-up check.
+/// The live stream carrying JMAP state changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushTransport {
+    WebSocket,
+    EventSource,
+}
+
+/// How a JMAP connection currently waits for mail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PushStatus {
     #[default]
     Polling,
     Connecting,
     Retrying,
-    WebSocket {
-        received: bool,
-    },
-    EventSource {
-        received: bool,
+    /// The client opened a stream and sent its subscription.
+    Listening {
+        via: PushTransport,
+        /// The last push on this stream that matched new unread inbox mail.
+        last_inbox: Option<std::time::SystemTime>,
     },
 }
 

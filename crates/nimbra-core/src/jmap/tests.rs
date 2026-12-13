@@ -1514,29 +1514,46 @@ fn mail_sent_to_oneself_is_one_message_with_the_labels_of_both_copies() {
 
 #[test]
 fn state_events_wake_only_when_mail_moves() {
+    use events::StateChange::*;
     let mut known = std::collections::HashMap::new();
     let event = |email: &str, mailbox: &str| {
         json!({ "@type": "StateChange", "changed": { "u1": { "Email": email, "Mailbox": mailbox, "Thread": "x" } } })
             .to_string()
     };
     let first = events::changed_states(&event("e1", "m1"), "u1", &mut known, true);
-    assert_eq!(first, Some(false), "the first event says where things are");
+    assert_eq!(
+        first,
+        Some(Unchanged),
+        "the first event says where things are"
+    );
     assert_eq!(
         events::changed_states(&event("e1", "m1"), "u1", &mut known, false),
-        Some(false)
+        Some(Unchanged)
     );
     assert_eq!(
         events::changed_states(&event("e2", "m1"), "u1", &mut known, false),
-        Some(true)
+        Some(Email("e2".into()))
+    );
+    assert_eq!(
+        events::changed_states(&event("e2", "m2"), "u1", &mut known, false),
+        Some(Mailbox)
+    );
+    assert_eq!(
+        events::changed_states(&event("e2b", "m3"), "u1", &mut known, false),
+        Some(Email("e2b".into()))
+    );
+    assert_eq!(
+        events::changed_states(&event("e2b", "m3"), "u1", &mut known, false),
+        Some(Unchanged)
     );
     // A new stream that says something else than the last: missed while away.
     assert_eq!(
         events::changed_states(&event("e3", "m1"), "u1", &mut known, true),
-        Some(true)
+        Some(Email("e3".into()))
     );
     assert_eq!(
         events::changed_states(&event("e9", "m9"), "other", &mut known, false),
-        Some(false)
+        Some(Unchanged)
     );
     assert_eq!(
         events::changed_states("{\"@type\":\"Other\"}", "u1", &mut known, false),

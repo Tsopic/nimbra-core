@@ -1,5 +1,5 @@
 use super::*;
-use crate::mail::PushStatus;
+use crate::mail::{PushStatus, PushTransport};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tungstenite::handshake::server::{Request, Response};
@@ -20,9 +20,16 @@ fn fake(run: impl FnOnce(TcpStream) + Send + 'static) -> std::thread::JoinHandle
 }
 
 fn accept(stream: TcpStream) -> tungstenite::WebSocket<TcpStream> {
+    accept_with_token(stream, "test-secret")
+}
+
+fn accept_with_token(stream: TcpStream, token: &str) -> tungstenite::WebSocket<TcpStream> {
     let mut socket =
         tungstenite::accept_hdr(stream, |request: &Request, mut response: Response| {
-            assert_eq!(request.headers()["authorization"], "Bearer test-secret");
+            assert_eq!(
+                request.headers()["authorization"],
+                format!("Bearer {token}")
+            );
             assert_eq!(request.headers()["sec-websocket-protocol"], "jmap");
             assert_eq!(request.uri().path(), "/push");
             response
@@ -237,7 +244,7 @@ fn check_sse_fallback(socket_url: &str) {
     use crate::mail::Provider as _;
     let mail = super::super::fake::Fake::start();
     let client = mail.client();
-    client.profile().unwrap();
+    let (_, point) = client.profile().unwrap();
     {
         let mut session = client.session.lock().unwrap();
         Arc::make_mut(session.as_mut().unwrap()).web_socket_url = Some(socket_url.into());
@@ -264,8 +271,19 @@ fn check_sse_fallback(socket_url: &str) {
     assert!(client.wait_for_change(Duration::from_secs(3)));
     assert_eq!(
         client.push_status(),
-        Some(PushStatus::EventSource { received: true })
+        Some(PushStatus::Listening {
+            via: PushTransport::EventSource,
+            last_inbox: None
+        })
     );
+    assert_eq!(client.history(&point).unwrap().new_unread_inbox.len(), 1);
+    assert!(matches!(
+        client.push_status(),
+        Some(PushStatus::Listening {
+            via: PushTransport::EventSource,
+            last_inbox: Some(_)
+        })
+    ));
 }
 
 #[test]
@@ -275,7 +293,7 @@ fn push_status_tracks_only_this_stream_and_this_accounts_changes() {
     assert_eq!(watch.status(), PushStatus::Polling);
     let server = fake(move |stream| {
         let mut socket = accept(stream);
-        for (account, received) in [("other", false), ("u1", true)] {
+        for account in ["other", "u1"] {
             let state =
                 serde_json::json!({"@type":"StateChange", "changed":{(account):{"Mailbox":"m1"}}});
             socket.send(Message::text(state.to_string())).unwrap();
@@ -284,7 +302,14 @@ fn push_status_tracks_only_this_stream_and_this_accounts_changes() {
                 .send(Message::Ping(b"barrier".to_vec().into()))
                 .unwrap();
             while !matches!(socket.read().unwrap(), Message::Pong(_)) {}
-            assert_eq!(observer.status(), PushStatus::WebSocket { received });
+            observer.inbox_arrived("m1");
+            assert_eq!(
+                observer.status(),
+                PushStatus::Listening {
+                    via: PushTransport::WebSocket,
+                    last_inbox: None
+                }
+            );
         }
         socket.close(None).unwrap();
     });
@@ -296,4 +321,53 @@ fn push_status_tracks_only_this_stream_and_this_accounts_changes() {
     assert_eq!(watch.status(), PushStatus::Retrying);
     watch.stop();
     assert_eq!(watch.status(), PushStatus::Polling);
+}
+
+#[test]
+fn websocket_inbox_time_needs_an_email_push_and_matching_new_mail() {
+    use super::super::fake::{ACCOUNT, Fake, TOKEN};
+    use crate::mail::Provider as _;
+    let mail = Fake::start();
+    let client = mail.client();
+    let (_, point) = client.profile().unwrap();
+    mail.deliver(
+        "From: sender@example.test\r\nTo: me@example.test\r\nSubject: Push\r\n\r\nMail",
+        "inbox",
+        &[],
+        10,
+    );
+    let email = format!("e{}", mail.model().email_state);
+    let (release, wait) = std::sync::mpsc::channel();
+    let server = fake(move |stream| {
+        let mut socket = accept_with_token(stream, TOKEN);
+        let state =
+            serde_json::json!({"@type":"StateChange", "changed":{(ACCOUNT):{"Email":email}}});
+        socket.send(Message::text(state.to_string())).unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _ = socket.close(None);
+    });
+    {
+        let mut session = client.session.lock().unwrap();
+        Arc::make_mut(session.as_mut().unwrap()).web_socket_url =
+            Some("wss://socket.test/push".into());
+    }
+    assert!(client.wait_for_change(Duration::from_secs(3)));
+    client.watch().inbox_arrived("unrelated");
+    assert_eq!(
+        client.push_status(),
+        Some(PushStatus::Listening {
+            via: PushTransport::WebSocket,
+            last_inbox: None
+        })
+    );
+    assert_eq!(client.history(&point).unwrap().new_unread_inbox.len(), 1);
+    assert!(matches!(
+        client.push_status(),
+        Some(PushStatus::Listening {
+            via: PushTransport::WebSocket,
+            last_inbox: Some(_)
+        })
+    ));
+    release.send(()).unwrap();
+    server.join().unwrap();
 }

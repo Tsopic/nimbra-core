@@ -376,6 +376,9 @@ impl Client {
         changes.new_unread_elsewhere.retain(|t| !inbox.contains(t));
         self.save_index();
         changes.latest = since;
+        if !changes.new_unread_inbox.is_empty() {
+            self.watch.inbox_arrived(&changes.latest);
+        }
         Ok(changes)
     }
 }

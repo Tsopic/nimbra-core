@@ -187,7 +187,7 @@ fn listen_connection(
     {
         return Ended::Dropped;
     }
-    let stream = watch.connected(crate::mail::PushStatus::WebSocket { received: false });
+    let stream = watch.connected(crate::mail::PushTransport::WebSocket);
     // Without a server pushState replay token, query changes after reconnecting even
     // when the server has no new event to send. This also covers a failed first upgrade.
     if reconnect {
@@ -214,8 +214,8 @@ fn listen_connection(
                 heard = Instant::now();
                 // A WebSocket has no synthetic initial baseline: its first event may
                 // be the first delivery after the app finished syncing.
-                if changed_states(data.as_str(), account, known, false) == Some(true) {
-                    stream.changed();
+                if let Some(change) = changed_states(data.as_str(), account, known, false) {
+                    stream.changed(change);
                 }
             }
             Ok(Message::Ping(_) | Message::Pong(_)) => {

@@ -21,12 +21,12 @@
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
 use super::{Client, expand};
-use crate::mail::PushStatus;
+use crate::mail::{PushStatus, PushTransport};
 
 /// The ping the server is asked for, in seconds.
 const PING: u32 = 30;
@@ -54,6 +54,8 @@ pub(crate) struct Watch {
 struct Watching {
     started: bool,
     status: PushStatus,
+    /// Latest Email push awaiting a matching Email/changes result. Never logged.
+    pending_email: Option<(String, SystemTime)>,
     /// The thread gave up for good (the token was refused).
     off: bool,
     /// The client is gone.
@@ -73,12 +75,13 @@ impl Drop for Stream<'_> {
 }
 
 impl Stream<'_> {
-    pub(super) fn changed(&self) {
+    pub(super) fn changed(&self, change: StateChange) {
+        if change == StateChange::Unchanged {
+            return;
+        }
         let mut state = self.0.state.lock().unwrap();
-        if let PushStatus::WebSocket { received } | PushStatus::EventSource { received } =
-            &mut state.status
-        {
-            *received = true;
+        if let StateChange::Email(email) = change {
+            state.pending_email = Some((email, SystemTime::now()));
         }
         state.announced += 1;
         self.0.wake.notify_all();
@@ -96,11 +99,33 @@ impl Watch {
     }
 
     fn set_status(&self, status: PushStatus) {
-        self.state.lock().unwrap().status = status;
+        let mut state = self.state.lock().unwrap();
+        state.pending_email = None;
+        state.status = status;
     }
 
-    pub(super) fn connected(&self, status: PushStatus) -> Stream<'_> {
-        self.set_status(status);
+    /// Push says only that something changed. Attribute new mail to this stream
+    /// conservatively: the API must reach the exact state the stream announced.
+    pub(super) fn inbox_arrived(&self, latest: &str) {
+        let mut state = self.state.lock().unwrap();
+        let Some((email, at)) = &state.pending_email else {
+            return;
+        };
+        if email != latest {
+            return;
+        }
+        let at = *at;
+        state.pending_email = None;
+        if let PushStatus::Listening { last_inbox, .. } = &mut state.status {
+            *last_inbox = Some(at);
+        }
+    }
+
+    pub(super) fn connected(&self, via: PushTransport) -> Stream<'_> {
+        self.set_status(PushStatus::Listening {
+            via,
+            last_inbox: None,
+        });
         Stream(self)
     }
 
@@ -331,7 +356,7 @@ fn listen(
     };
     // Keep accepting servers that omit the media type. For those, wait for
     // an actual event before reporting an open stream.
-    let connected = || watch.connected(PushStatus::EventSource { received: false });
+    let connected = || watch.connected(PushTransport::EventSource);
     let mut stream = response
         .content_type()
         .eq_ignore_ascii_case("text/event-stream")
@@ -356,11 +381,14 @@ fn listen(
             if (event.is_empty() || event == "state")
                 && let Some(changed) = changed_states(&data, account, known, first)
             {
-                first = false;
                 let stream = stream.get_or_insert_with(connected);
-                if changed {
-                    stream.changed();
+                if first && changed != StateChange::Unchanged {
+                    // A reconnect baseline can wake catch-up but proves no delivery.
+                    watch.announce();
+                } else {
+                    stream.changed(changed);
                 }
+                first = false;
             }
             event.clear();
             data.clear();
@@ -386,6 +414,13 @@ fn listen(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StateChange {
+    Unchanged,
+    Mailbox,
+    Email(String),
+}
+
 /// Reads a state event (a `StateChange`, RFC 8620 7.1): whether the account's mail or
 /// mailboxes moved since `known`, which it updates. The first event of a stream (`first`)
 /// moves nothing unless an earlier stream said otherwise. `None` for an event that is not a
@@ -395,25 +430,24 @@ pub(crate) fn changed_states(
     account: &str,
     known: &mut HashMap<String, String>,
     first: bool,
-) -> Option<bool> {
+) -> Option<StateChange> {
     let value: Value = serde_json::from_str(data).ok()?;
     if value.get("@type").and_then(Value::as_str) != Some("StateChange") {
         return None;
     }
-    let mut changed = false;
-    if let Some(states) = value
-        .pointer(&format!("/changed/{account}"))
-        .and_then(Value::as_object)
-    {
-        for kind in TYPES {
-            let Some(state) = states.get(kind).and_then(Value::as_str) else {
-                continue;
-            };
-            let before = known.insert(kind.to_string(), state.to_string());
-            if before.as_deref() != Some(state) && (!first || before.is_some()) {
-                changed = true;
-            }
-        }
-    }
-    Some(changed)
+    let states = &value["changed"][account];
+    let mut advance = |kind: &str| {
+        let next = states.get(kind)?.as_str()?;
+        let previous = known.insert(kind.to_owned(), next.to_owned());
+        let baseline = first && previous.is_none();
+        (!baseline && previous.as_deref() != Some(next)).then_some(next)
+    };
+    // Update both cursors even when a single push announces both changes.
+    let email = advance("Email");
+    let mailbox = advance("Mailbox");
+    Some(match (email, mailbox) {
+        (Some(state), _) => StateChange::Email(state.to_owned()),
+        (None, Some(_)) => StateChange::Mailbox,
+        (None, None) => StateChange::Unchanged,
+    })
 }
