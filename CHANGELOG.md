@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- JMAP batches the initial sync point, folders and counts. Requests share the server's concurrency budget across clients for the same account, and opening a conversation can download two messages at once.
+- Clients can opt into adaptive backfill pacing with `Backfill::start_adaptive`.
+
 ## [0.1.69] - 2026-12-13
 
 ### Added

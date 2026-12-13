@@ -34,6 +34,36 @@ pub struct Page {
     pub fetched: bool,
 }
 
+/// Starts an empty store from a provider's batched sidebar and sync point.
+/// Existing mailboxes must go through `sync` so their history is never skipped.
+pub fn initial_page(
+    client: &mail::Client,
+    db: &MailStore,
+    view: View,
+    label_id: Option<&str>,
+    count: usize,
+) -> Result<Option<(crate::listing::Snapshot, Page)>> {
+    if stored_name(view, label_id).is_none()
+        || db.history()?.is_some()
+        || !db.read(mailboxes)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(snapshot) = client.listing_snapshot()? else {
+        return Ok(None);
+    };
+    let page = page_at(
+        client,
+        db,
+        view,
+        label_id,
+        None,
+        count,
+        Some(&snapshot.history_id),
+    )?;
+    Ok(Some((snapshot, page)))
+}
+
 /// A page of a mailbox: from the store, and from the server only for what is past what
 /// the store has of it (kept as it comes, with where the page after starts, so it pages on
 /// after a relaunch). Past the window, pages come from the server and are not kept. A
@@ -48,6 +78,18 @@ pub fn page(
     label_id: Option<&str>,
     cursor: Option<&str>,
     count: usize,
+) -> Result<Page> {
+    page_at(client, db, view, label_id, cursor, count, None)
+}
+
+fn page_at(
+    client: &mail::Client,
+    db: &MailStore,
+    view: View,
+    label_id: Option<&str>,
+    cursor: Option<&str>,
+    count: usize,
+    initial_state: Option<&str>,
 ) -> Result<Page> {
     let count = count.clamp(1, 500);
     let Some(name) = stored_name(view, label_id) else {
@@ -78,7 +120,7 @@ pub fn page(
                 fetched,
             });
         }
-        match extend(client, db, &name, view, label_id, FETCH) {
+        match extend(client, db, &name, view, label_id, FETCH, initial_state) {
             Ok(Extended::More | Extended::End) => {}
             Ok(Extended::AtWindow(token)) => {
                 // What the store has now (the page just kept), then the server's past it.
@@ -180,6 +222,7 @@ pub(crate) fn extend(
     view: View,
     label_id: Option<&str>,
     size: usize,
+    initial_state: Option<&str>,
 ) -> Result<Extended> {
     let (kept, cutoff) = {
         let name = name.to_string();
@@ -221,7 +264,10 @@ pub(crate) fn extend(
     };
     // The feed's point before the first list, so nothing that changes meanwhile is missed.
     let point = match (&kept, db.history()?) {
-        (None, None) => Some(client.profile()?.1),
+        (None, None) => Some(match initial_state {
+            Some(point) => point.to_owned(),
+            None => client.profile()?.1,
+        }),
         _ => None,
     };
     let (threads, next) = client.threads_page(view, label_id, size, token.as_deref())?;

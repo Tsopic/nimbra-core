@@ -613,6 +613,13 @@ impl<P: Provider> Provider for Learning<P> {
         self.contacts.add_me(&profile.0);
         Ok(profile)
     }
+    fn listing_snapshot(&self) -> Result<Option<crate::listing::Snapshot>> {
+        let snapshot = self.inner.listing_snapshot()?;
+        if let Some(snapshot) = &snapshot {
+            self.contacts.add_me(&snapshot.email);
+        }
+        Ok(snapshot)
+    }
     fn profile_photo(&self) -> Result<Photo> {
         self.inner.profile_photo()
     }

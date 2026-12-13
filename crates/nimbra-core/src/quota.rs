@@ -92,7 +92,7 @@ pub enum Priority {
 
 impl Priority {
     /// Its place among the priorities: a request gives way to any waiting at a higher one.
-    fn rank(self) -> usize {
+    pub(crate) fn rank(self) -> usize {
         match self {
             Priority::Background => 0,
             Priority::Foreground => 1,
@@ -116,6 +116,15 @@ thread_local! {
 /// The calling thread's priority.
 pub fn current() -> Priority {
     CONTEXT.with_borrow(|c| c.priority)
+}
+
+pub(crate) fn held() -> bool {
+    CONTEXT.with_borrow(|context| {
+        context
+            .hold
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    })
 }
 
 /// The calling thread's context, for worker threads to take up (`enter`).

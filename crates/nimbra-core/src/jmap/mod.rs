@@ -50,6 +50,7 @@ mod events;
 mod list;
 mod mapping;
 mod read;
+mod scheduler;
 mod send;
 mod sync;
 mod websocket;
@@ -209,6 +210,7 @@ pub fn clean_login(login: &str) -> Result<String> {
 /// What the server said it allows at once (RFC 8620 2, `urn:ietf:params:jmap:core`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
+    pub(crate) concurrent: usize,
     pub(crate) get: usize,
     pub(crate) set: usize,
     pub(crate) calls: usize,
@@ -393,6 +395,7 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
             .unwrap_or_default()
             .to_string(),
         limits: Limits {
+            concurrent: as_usize(limit(core, "maxConcurrentRequests", 1)).clamp(1, 4),
             get: as_usize(limit(core, "maxObjectsInGet", 500)).min(4096),
             set: as_usize(limit(core, "maxObjectsInSet", 500)).min(4096),
             calls: as_usize(limit(core, "maxCallsInRequest", 16)).min(64),
@@ -855,6 +858,9 @@ pub struct Client {
     /// The `Authorization` header, with the API token or password in it. Never logged,
     /// never in an error.
     authorization: String,
+    scheduler: Arc<scheduler::Scheduler>,
+    loading_session: Mutex<()>,
+    loading_mailboxes: Mutex<()>,
     session: Mutex<Option<Arc<Session>>>,
     /// The mailboxes, as last fetched (`mapping::Mailboxes`).
     mailboxes: Mutex<Option<Arc<mapping::Mailboxes>>>,
@@ -881,6 +887,9 @@ impl Client {
     /// `secret` is the account's API token, or its password when `server.login` is set.
     pub fn new(account: String, email: String, server: Server, secret: String) -> Self {
         Client {
+            scheduler: scheduler::Scheduler::for_owner(&account),
+            loading_session: Mutex::new(()),
+            loading_mailboxes: Mutex::new(()),
             account,
             email,
             authorization: server.authorization(&secret),
@@ -899,6 +908,10 @@ impl Client {
 
     /// The session, fetched the first time (and again after the server said it changed).
     pub(crate) fn session(&self) -> Result<Arc<Session>> {
+        if let Some(session) = self.session.lock().unwrap().clone() {
+            return Ok(session);
+        }
+        let _loading = self.loading_session.lock().unwrap();
         if let Some(session) = self.session.lock().unwrap().clone() {
             return Ok(session);
         }
@@ -934,6 +947,7 @@ impl Client {
         if body.len() > session.limits.request_bytes {
             bail!("That request is larger than the mail server takes.");
         }
+        let permit = self.scheduler.acquire(session.limits.concurrent)?;
         let answer = crate::http::direct()
             .post(&session.api_url)
             .timeout(TIMEOUT)
@@ -943,6 +957,7 @@ impl Client {
             .send_bytes(&body);
         let response = answer.map_err(|error| failed(error, &self.account))?;
         let body = read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?;
+        drop(permit);
         let value: Value = serde_json::from_slice(&body)
             .context("reading the mail server's answer")
             .context(MayHaveArrived)?;
@@ -952,7 +967,13 @@ impl Client {
             .is_some_and(|state| state != session.state)
         {
             // Asked again before the next request: its URLs or limits may have changed.
-            *self.session.lock().unwrap() = None;
+            let mut cached = self.session.lock().unwrap();
+            if cached
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                *cached = None;
+            }
         }
         let answers = value
             .get("methodResponses")
@@ -991,6 +1012,7 @@ impl Client {
                 ("type", kind),
             ],
         );
+        let _permit = self.scheduler.acquire(session.limits.concurrent)?;
         let answer = crate::http::direct()
             .get(&url)
             .timeout(UPLOAD_TIMEOUT)
@@ -1042,6 +1064,10 @@ impl Client {
 impl Provider for Client {
     fn profile(&self) -> Result<(String, String)> {
         Ok((self.email.clone(), self.email_state()?))
+    }
+
+    fn listing_snapshot(&self) -> Result<Option<crate::listing::Snapshot>> {
+        self.snapshot().map(Some)
     }
 
     fn send_as(&self) -> Result<Vec<crate::settings::Alias>> {

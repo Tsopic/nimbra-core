@@ -136,6 +136,12 @@ fn the_session_is_read_with_its_limits_and_every_url_must_be_https() {
     assert_eq!(session.account_id, "u1");
     assert_eq!(session.limits.get, 100);
     assert_eq!(session.limits.calls, 7);
+    assert_eq!(session.limits.concurrent, 1);
+    for (advertised, cap) in [(0, 1), (2, 2), (4, 4), (32, 4)] {
+        let mut value = good.clone();
+        value["capabilities"][CORE]["maxConcurrentRequests"] = json!(advertised);
+        assert_eq!(parse_session(&value).unwrap().limits.concurrent, cap);
+    }
     assert_eq!(session.max_mailboxes, Some(1));
     assert!(!session.can_send);
     assert!(session.event_source_url.is_none());
@@ -1807,4 +1813,147 @@ fn the_feed_names_new_unread_mail_filed_in_the_users_own_mailboxes() {
     let changes = client.history(&point).unwrap();
     assert_eq!(changes.new_unread_inbox, [inbox_too]);
     assert_eq!(changes.new_unread_elsewhere, [filed]);
+}
+
+#[test]
+fn cold_inbox_batches_the_sidebar_and_sync_point() {
+    use crate::{
+        listing,
+        mailstore::{self, MailStore, Window},
+    };
+    let fake = Fake::start();
+    three_threads(&fake);
+    fake.model().api_delay = Duration::from_millis(40);
+    let old = MailStore::temp();
+    let db = MailStore::temp();
+    for store in [&old, &db] {
+        store.set_window(Window::Everything).unwrap();
+    }
+    // Replay the original desktop listing against exactly the same server.
+    let before = crate::contacts::wrap(fake.client(), ME);
+    let started = Instant::now();
+    let (email, point) = before.profile().unwrap();
+    let labels = before.labels().unwrap();
+    let ids = listing::count_ids(labels.iter().map(|l| l.id.as_str()));
+    mailstore::sync(&*before, &old, &ids).unwrap();
+    let original = mailstore::page(&*before, &old, View::Inbox, None, None, listing::PAGE).unwrap();
+    let counts = before.counts(&ids);
+    let baseline = started.elapsed();
+    let previous = fake.requests().len();
+    assert_eq!(previous, 5);
+
+    let client = crate::contacts::wrap(fake.client(), ME);
+    let started = Instant::now();
+    let (snapshot, page) = mailstore::initial_page(&*client, &db, View::Inbox, None, listing::PAGE)
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let requests = fake.requests();
+    let calls = &requests[previous..];
+    eprintln!(
+        "Cold inbox at 40 ms per API request: {previous} in {baseline:?} -> {} in {elapsed:?}",
+        calls.len()
+    );
+    assert_eq!(calls.len(), 2);
+    assert_eq!(names(&calls[0]), ["Email/get", "Mailbox/get"]);
+    assert_eq!(
+        names(&calls[1]),
+        ["Email/query", "Email/get", "Thread/get", "Email/get"]
+    );
+    assert_eq!(snapshot.email, email);
+    assert_eq!(snapshot.history_id, point);
+    assert_eq!(snapshot.counts, counts);
+    assert_eq!(db.history().unwrap(), Some(point));
+    assert_eq!(page.rows.len(), 3);
+    assert_eq!(
+        page.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        original.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    assert!(
+        mailstore::initial_page(&*client, &db, View::Inbox, None, 50)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.requests().len(), requests.len());
+    for store in [old, db] {
+        store.close();
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn first_listing_without_a_store_takes_two_requests() {
+    let fake = Fake::start();
+    three_threads(&fake);
+    let page =
+        crate::listing::first_page(&fake.client(), View::Inbox, None, 50, true, &[], true).unwrap();
+    assert_eq!(page.threads.len(), 3);
+    assert!(page.labels.is_some());
+    assert_eq!(page.counts["INBOX"].0, 2);
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn failed_first_page_does_not_checkpoint_and_arrivals_during_retry_are_synced() {
+    use crate::mailstore::{self, MailStore, Window};
+    let fake = Fake::start();
+    let client = fake.client();
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let initial = || mailstore::initial_page(&client, &db, View::Inbox, None, 50);
+    fake.model().after_request = Some(|model| model.trouble = Some(Trouble::Status(403)));
+    assert!(initial().is_err());
+    assert!(db.history().unwrap().is_none());
+
+    fake.model().after_request = Some(|model| {
+        let raw = message(
+            "arrived@x.test",
+            "Ana <ana@x.test>",
+            ME,
+            "Hello",
+            "",
+            "Here",
+        );
+        model.add(raw.as_bytes(), &[model.role("inbox")], &[], 12_345);
+    });
+    let (snapshot, page) = initial().unwrap().unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(db.history().unwrap(), Some(snapshot.history_id));
+    assert_eq!(snapshot.counts["INBOX"].0, 0);
+    let ids = ["INBOX".to_string()];
+    let synced = mailstore::sync(&client, &db, &ids).unwrap();
+    assert_eq!(synced.counts.unwrap()["INBOX"].0, 1);
+    assert_eq!(synced.new_unread_inbox, [page.rows[0].id.clone().unwrap()]);
+    let unchanged = mailstore::sync(&client, &db, &ids).unwrap();
+    assert!(unchanged.new_unread_inbox.is_empty());
+    assert!(unchanged.counts.is_none());
+    db.close();
+    std::fs::remove_dir_all(db.path().parent().unwrap()).unwrap();
+}
+
+#[test]
+fn concurrent_cold_reads_share_discovery_and_folders() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let routes = crate::fetching::routes();
+    let ready = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                crate::fetching::set_routes(routes.clone());
+                ready.wait();
+                client.session().unwrap();
+                client.mailboxes().unwrap();
+            });
+        }
+    });
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(
+        fake.model()
+            .asked
+            .iter()
+            .filter(|(_, _, path)| path == "/jmap/session")
+            .count(),
+        1
+    );
 }
