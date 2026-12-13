@@ -1005,6 +1005,57 @@ fn bytes_on_disk(db: &MailStore) -> u64 {
 }
 
 #[test]
+fn short_windows_trim_local_history_and_reclaim_space_when_idle() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    let now = now_ms();
+    for (id, age) in [("today", 0), ("recent", 2), ("older", 10), ("old", 40)] {
+        fake.add(Fake::thread(id, &["INBOX"], now - age * DAY));
+    }
+    fake.add(Fake::thread("draft", &["DRAFT"], now - 60 * DAY));
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Drafts, None, None, 10).unwrap();
+    db.keep_thread("old", fake.thread("old").unwrap()).unwrap();
+    db.keep_thread("draft", fake.thread("draft").unwrap())
+        .unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE contents SET html = ?1 WHERE thread IN
+             (SELECT rowid FROM threads WHERE labels LIKE '%INBOX%')",
+            params!["x".repeat(4 * 1024 * 1024)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let filled = bytes_on_disk(&db);
+    assert!(filled > 4 * 1024 * 1024);
+    for (window, days, threads) in [
+        (Window::ThirtyDays, 30, 4),
+        (Window::SevenDays, 7, 3),
+        (Window::OneDay, 1, 2),
+    ] {
+        assert_eq!(window.cutoff_ms(now), Some(now - days * DAY));
+        db.set_window_soon(window);
+        assert_eq!(db.counts().unwrap(), (threads, 1));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bytes_on_disk(&db) >= filled / 4 {
+        assert!(
+            Instant::now() < deadline,
+            "cache never shrank after the writer went idle"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(db.thread("draft").unwrap().unwrap().loaded);
+    assert!(db.thread("today").unwrap().is_some());
+    assert_eq!(ids(&db.search("Body", 10).unwrap()), ["draft"]);
+    let online = page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert_eq!(ids(&online.rows), ["today", "recent", "older", "old"]);
+    assert_eq!(db.counts().unwrap(), (2, 1));
+    remove_db(&db);
+}
+
+#[test]
 fn clearing_gives_the_space_back() {
     let db = MailStore::temp();
     db.write(|tx| {

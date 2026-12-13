@@ -1349,6 +1349,9 @@ struct Placed {
 struct FileOut<'a> {
     #[serde(flatten)]
     settings: &'a Settings,
+    // Older builds reject the entire file on an unknown keep_mail value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short_retention: Option<crate::mailstore::Window>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     jmap_accounts: Vec<Placed>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1359,6 +1362,8 @@ struct FileOut<'a> {
 struct FileIn {
     #[serde(flatten)]
     settings: Settings,
+    #[serde(default)]
+    short_retention: Option<crate::mailstore::Window>,
     #[serde(default)]
     jmap_accounts: Vec<Placed>,
     #[cfg(feature = "jmap-shared")]
@@ -1387,8 +1392,16 @@ fn to_file(settings: &Settings) -> Result<Vec<u8>> {
         at += 1;
         account.jmap.is_none()
     });
+    use crate::mailstore::Window;
+    let short_retention = match plain.keep_mail {
+        Window::OneDay | Window::SevenDays | Window::ThirtyDays => {
+            Some(std::mem::replace(&mut plain.keep_mail, Window::ThreeMonths))
+        }
+        _ => None,
+    };
     Ok(serde_json::to_vec_pretty(&FileOut {
         settings: &plain,
+        short_retention,
         jmap_accounts,
         jmap_shared_accounts,
     })?)
@@ -1399,10 +1412,14 @@ fn to_file(settings: &Settings) -> Result<Vec<u8>> {
 fn from_file(bytes: &[u8]) -> Option<Settings> {
     let FileIn {
         mut settings,
+        short_retention,
         mut jmap_accounts,
         #[cfg(feature = "jmap-shared")]
         jmap_shared_accounts,
     } = serde_json::from_slice(bytes).ok()?;
+    if let Some(window) = short_retention {
+        settings.keep_mail = window;
+    }
     #[cfg(feature = "jmap-shared")]
     jmap_accounts.extend(jmap_shared_accounts.into_iter().filter(|placed| {
         placed
@@ -1570,6 +1587,24 @@ mod tests {
 
     fn order(settings: &Settings) -> Vec<&str> {
         settings.accounts.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    #[test]
+    fn short_retention_keeps_the_file_readable_by_older_builds() {
+        use crate::mailstore::Window;
+        for window in [Window::OneDay, Window::SevenDays, Window::ThirtyDays] {
+            let mut s = Settings {
+                keep_mail: window,
+                ..Settings::default()
+            };
+            s.account_keep_mail.insert("busy".into(), Window::OneDay);
+            let bytes = to_file(&s).unwrap();
+            let legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(legacy["keep_mail"], "ThreeMonths");
+            let restored = from_file(&bytes).unwrap();
+            assert_eq!(restored.keep_mail, window);
+            assert_eq!(restored.keep_mail_for("busy"), Window::OneDay);
+        }
     }
 
     #[test]

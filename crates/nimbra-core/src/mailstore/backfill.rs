@@ -23,6 +23,9 @@ use crate::mail::{self, View};
 /// (`MailStore::window`, `set_window`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Window {
+    OneDay,
+    SevenDays,
+    ThirtyDays,
     ThreeMonths,
     SixMonths,
     #[default]
@@ -34,7 +37,10 @@ pub enum Window {
 
 impl Window {
     /// Every choice, shortest first, for the Settings row.
-    pub const ALL: [Window; 6] = [
+    pub const ALL: [Window; 9] = [
+        Window::OneDay,
+        Window::SevenDays,
+        Window::ThirtyDays,
         Window::ThreeMonths,
         Window::SixMonths,
         Window::OneYear,
@@ -46,6 +52,9 @@ impl Window {
     /// How many days it keeps, `None` for everything.
     pub fn days(self) -> Option<i64> {
         Some(match self {
+            Window::OneDay => 1,
+            Window::SevenDays => 7,
+            Window::ThirtyDays => 30,
             Window::ThreeMonths => 91,
             Window::SixMonths => 182,
             Window::OneYear => 365,

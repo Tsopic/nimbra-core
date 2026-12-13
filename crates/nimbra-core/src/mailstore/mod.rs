@@ -191,6 +191,7 @@ impl MailStore {
             .spawn(move || {
                 ON_WRITER.set(true);
                 let mut connection = connection;
+                let mut retry_compact = Instant::now();
                 loop {
                     match jobs.recv_timeout(QUIET) {
                         Ok(job) => {
@@ -203,6 +204,13 @@ impl MailStore {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if idle.swap(false, Ordering::SeqCst) {
+                                // Let the user finish browsing or changing the window
+                                // before rebuilding a substantially smaller database.
+                                if Instant::now() >= retry_compact
+                                    && reclaim_space(&connection).is_err()
+                                {
+                                    retry_compact = Instant::now() + Duration::from_secs(3600);
+                                }
                                 release_memory(&connection, &idle_readers);
                             }
                         }
@@ -798,6 +806,22 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
         connection.pragma_update(None, "query_only", true)?;
     }
     Ok(connection)
+}
+
+/// SQLite normally reuses pages. Return disk space to the OS after a large
+/// trim, off the sync path. Rewriting the whole encrypted database for a few
+/// expired messages would cost more than keeping the pages for tomorrow.
+fn reclaim_space(connection: &Connection) -> rusqlite::Result<()> {
+    let free: i64 = connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    // 256 pages is 1 MiB with SQLCipher's default page size.
+    if free < 256 {
+        return Ok(());
+    }
+    let pages: i64 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    if free * 4 >= pages {
+        compact(connection)?;
+    }
+    Ok(())
 }
 
 /// Rebuilds the file without its free pages, then folds the write-ahead log in and

@@ -17,6 +17,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `mail::retry_later`: whether an error says the request was not made and is worth making again later by itself (`Offline`, `RateLimited` or `Busy`).
 
 ### Changed
+- **Breaking** for exhaustive Rust matches on `mailstore::Window`. Retention now includes 1, 7 and 30 days. Idle databases reclaim disk space after large trims. Older desktop builds read a short default as three months.
 - A JMAP request the server is too busy to take (`mail::Busy`) is retried like offline work instead of failing: `apply` and `applyMany` queue the change (`Queued`), `outbox::catch_up` keeps it and a server's rate limit queued for the next pass (stopping there, never counted towards `Stuck`, never dropped), and a send waits (`Stage::Held`, `outbox::Failed::Offline`, `SendOutcome.waitingForConnection`) instead of being refused, since nothing left. Other calls report it as `NimbraError.busy`.
 - JMAP batches the initial sync point, folders and counts. API requests share the server's `maxConcurrentRequests` (at most 4) across clients for the same account, with a slot kept for what the user is waiting on, and opening a conversation can download two messages at once. Downloads take no request slot, so a large attachment no longer holds up lists and syncs; a request that waits 30 s for a slot fails with "The mail server is busy; try again in a moment.", not as `Offline`, and older mail (backfill) waits it out without showing an error. Thanks, [Tsopic](https://github.com/Tsopic).
 
