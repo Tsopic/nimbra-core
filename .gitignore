@@ -5,6 +5,10 @@
 /NimbraFFI.xcframework/
 /NimbraFFI.xcframework.zip
 
+# Built by scripts/build-android-core.sh: the shared libraries (and the zip for a release).
+/android/jniLibs/
+/NimbraCoreAndroid.zip
+
 # Swift Package Manager and Xcode
 .build/
 .swiftpm/

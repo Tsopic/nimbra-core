@@ -11,9 +11,9 @@ use base64::Engine as _;
 use mail_parser::{Addr, Address, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
 
 use crate::mail::{
-    self, Attachment, Draft, INLINE_IMAGE_BUDGET, MAX_BODY_CHARS, MAX_HTML_BYTES, Message, Person,
-    ReplyTo, clean_header, inline_image, is_address, is_message_id, paragraphs, prefix,
-    safe_file_name, split_quote, unsubscribe_link,
+    self, Attachment, Draft, INLINE_IMAGE_BUDGET, MAX_BODY_CHARS, MAX_HTML_BYTES,
+    MAX_READ_HTML_BYTES, Message, Person, ReplyTo, clean_header, inline_image, is_address,
+    is_message_id, paragraphs, prefix, safe_file_name, split_quote, unsubscribe_link,
 };
 
 type Parsed<'a> = mail_parser::Message<'a>;
@@ -225,7 +225,7 @@ pub fn snippet(partial_raw: &[u8]) -> String {
     }
     html.map(|html| {
         // A tag cut in half would show as text.
-        let html = prefix(&html, MAX_HTML_BYTES);
+        let html = prefix(&html, MAX_READ_HTML_BYTES);
         let html = match html.rfind('<') {
             Some(at) if !html.get(at..).unwrap_or_default().contains('>') => {
                 html.get(..at).unwrap_or_default()
@@ -635,14 +635,14 @@ fn first_plain<'a>(parsed: &'a Parsed) -> Option<&'a str> {
 }
 
 fn html_to_text(html: &str) -> String {
-    html2text::from_read(prefix(html, MAX_HTML_BYTES).as_bytes(), 10_000).unwrap_or_default()
+    html2text::from_read(prefix(html, MAX_READ_HTML_BYTES).as_bytes(), 10_000).unwrap_or_default()
 }
 
 /// The message as styled blocks: the HTML alternative when it has one (it carries
 /// the formatting), otherwise the plain text.
 fn body_blocks(parsed: &Parsed) -> Vec<crate::rich::Block> {
     if let Some(html) = first_html(parsed) {
-        let blocks = crate::rich::from_html(prefix(html, MAX_HTML_BYTES));
+        let blocks = crate::rich::from_html(prefix(html, MAX_READ_HTML_BYTES));
         if !blocks.is_empty() {
             return blocks;
         }
@@ -767,9 +767,8 @@ fn inline_images(html: &mut String, parsed: &Parsed) {
             PartType::Binary(bytes) | PartType::InlineBinary(bytes) => bytes.as_ref(),
             _ => continue,
         };
-        if !inline_image(html, &cid, &mime, bytes, &mut budget) {
-            break;
-        }
+        // One image too large for what is left skips it, not the smaller ones after it.
+        let _ = inline_image(html, &cid, &mime, bytes, &mut budget);
     }
 }
 
@@ -1060,6 +1059,55 @@ mod tests {
             "{} bytes",
             html.len()
         );
+    }
+
+    #[test]
+    fn a_report_of_several_megabytes_is_shown_as_html() {
+        let row = "<tr><td style=\"padding:4px\">cell</td></tr>";
+        let body = row.repeat(3 * 1024 * 1024 / row.len());
+        let raw = crlf(&format!(
+            "From: ana@example.com\n\
+             Content-Type: text/html; charset=utf-8\n\
+             \n\
+             <table>{body}</table><p>end</p>\n"
+        ));
+        let m = message(&raw, "uid-1", &crate::mail::Receiver::Nobody).unwrap();
+        assert!(m.html.unwrap().contains("<p>end</p>"));
+        assert!(!m.blocks.is_empty(), "the start is still read natively");
+    }
+
+    #[test]
+    fn an_image_too_large_to_inline_does_not_stop_the_ones_after_it() {
+        let large =
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; INLINE_IMAGE_BUDGET]);
+        let raw = crlf(&format!(
+            "From: ana@example.com\n\
+             Content-Type: multipart/related; boundary=\"rel\"\n\
+             \n\
+             --rel\n\
+             Content-Type: text/html; charset=utf-8\n\
+             \n\
+             <img src=\"cid:large\"><img src=\"cid:icon\">\n\
+             --rel\n\
+             Content-Type: image/png\n\
+             Content-ID: <large>\n\
+             Content-Transfer-Encoding: base64\n\
+             \n\
+             {large}\n\
+             --rel\n\
+             Content-Type: image/png\n\
+             Content-ID: <icon>\n\
+             Content-Transfer-Encoding: base64\n\
+             \n\
+             cG5n\n\
+             --rel--\n"
+        ));
+        let html = message(&raw, "uid-1", &crate::mail::Receiver::Nobody)
+            .unwrap()
+            .html
+            .unwrap();
+        assert!(html.contains("cid:large"));
+        assert!(html.contains("data:image/png;base64,cG5n"));
     }
 
     #[test]

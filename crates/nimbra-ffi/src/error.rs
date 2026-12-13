@@ -54,6 +54,20 @@ pub enum NimbraError {
     Invalid { message: String },
     /// Anything else, in words that can be shown.
     Failed { message: String },
+    /// Setting up an account with its own servers (`add_imap_account`,
+    /// `update_imap_password`): the incoming (IMAP, `incoming` true) or outgoing (SMTP)
+    /// server `host` showed a certificate that checks out but is for other names (`names`,
+    /// as the certificate has them: a host name that is the user's own alias for a hosting
+    /// company's server). Nothing was sent to it. `suggested` is the first name to reach
+    /// that server by whose certificate checks out (as the Mac offers it), or `None` when
+    /// none answers: offer it, and with a yes put it in that server's `host` and call the
+    /// same method again. The certificate is checked again under that name, as any other.
+    CertificateName {
+        incoming: bool,
+        host: String,
+        names: Vec<String>,
+        suggested: Option<String>,
+    },
 }
 
 /// Whose servers want an app password (`NimbraError::NeedsAppPassword`).
@@ -107,6 +121,14 @@ impl std::fmt::Display for NimbraError {
             NimbraError::Unsupported => f.write_str("This account cannot do that."),
             NimbraError::UnknownDevice => f.write_str(&push::UnknownDevice.to_string()),
             NimbraError::DeviceRejected => f.write_str(&push::DeviceRejected.to_string()),
+            NimbraError::CertificateName { host, names, .. } => write!(
+                f,
+                "{}",
+                nimbra_core::tls::CertificateProblem::OtherName {
+                    host: host.clone(),
+                    names: names.clone(),
+                }
+            ),
             NimbraError::Keychain { message }
             | NimbraError::Invalid { message }
             | NimbraError::Failed { message } => f.write_str(message),

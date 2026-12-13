@@ -33,10 +33,23 @@ pub struct Block {
 pub enum Kind {
     Paragraph,
     Heading(u8),
-    Item { marker: String, depth: u8 },
+    Item {
+        marker: String,
+        depth: u8,
+    },
     Code,
     Rule,
-    Image { src: String, alt: String },
+    /// A picture, with the size its HTML gave it (`width` and `height`, as attributes or
+    /// in its style), in CSS pixels: a signature's icons are drawn small, as the mail
+    /// meant. `None` when not given. Blocks kept before sizes were read have none.
+    Image {
+        src: String,
+        alt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -150,6 +163,8 @@ enum Leave {
     List,
     Item,
     Block,
+    /// A `<div>`, and where its text starts (`Builder::leave`).
+    Div(usize),
     Forward,
 }
 
@@ -293,7 +308,17 @@ impl Builder {
     }
 
     fn block(&mut self, name: &str) -> Leave {
-        self.flush();
+        if name == "div" {
+            // A line of its own: under the text before it, in the same block; after an
+            // empty line (a `<br>` between two `<div>`s), a block of its own.
+            if self.text.ends_with("\n\n") {
+                self.flush();
+            } else if !self.text.is_empty() && !self.text.ends_with('\n') {
+                self.text.push('\n');
+            }
+        } else {
+            self.flush();
+        }
         match name {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.heading = Some(name.as_bytes()[1] - b'0');
@@ -312,6 +337,11 @@ impl Builder {
                 self.lists.push((name == "ol").then_some(1));
                 Leave::List
             }
+            // Editors write one `<div>` a line (Gmail, Outlook, Nimbra's own composer), and
+            // a browser shows those lines one under the other, with no room between: a
+            // line goes on in the same block, after a line break. A `<div>` with nothing
+            // but a line break in it is the empty line between paragraphs (`leave`).
+            "div" => Leave::Div(self.text.len()),
             "li" => {
                 self.marker = Some(match self.lists.last_mut() {
                     Some(Some(number)) => {
@@ -351,6 +381,19 @@ impl Builder {
                 self.marker = None;
             }
             Leave::Block => self.flush(),
+            Leave::Div(start) => {
+                if self
+                    .text
+                    .get(start..)
+                    .is_none_or(|line| line.trim().is_empty())
+                {
+                    // An empty line (or a `<div>` that held only blocks): the paragraph
+                    // ends here.
+                    self.flush();
+                } else if !self.text.ends_with('\n') {
+                    self.text.push('\n');
+                }
+            }
             Leave::Forward => self.forwards -= 1,
         }
     }
@@ -370,6 +413,7 @@ impl Builder {
         if tiny("width") || tiny("height") {
             return;
         }
+        let style = value.attr("style").unwrap_or("");
         self.flush();
         self.blocks.push(Block {
             quote: self.quote,
@@ -377,6 +421,8 @@ impl Builder {
                 Kind::Image {
                     src: src.to_string(),
                     alt: clean(value.attr("alt").unwrap_or("")),
+                    width: style_pixels(style, "width").or_else(|| pixels(value.attr("width"))),
+                    height: style_pixels(style, "height").or_else(|| pixels(value.attr("height"))),
                 },
                 String::new(),
             )
@@ -449,6 +495,29 @@ impl Builder {
             spans,
         });
     }
+}
+
+/// A size in CSS pixels, as an attribute gives it ("24" or "24px"); not a percentage, not
+/// zero, and at most a screen's width.
+fn pixels(value: Option<&str>) -> Option<u32> {
+    let value = value?.trim();
+    let number = value.strip_suffix("px").unwrap_or(value).trim();
+    let pixels = number.parse::<f32>().ok()?;
+    (1. ..=4096.)
+        .contains(&pixels)
+        .then(|| pixels.round() as u32)
+}
+
+/// `property` (width or height) in a `style` attribute, in pixels: "width: 24px".
+fn style_pixels(style: &str, property: &str) -> Option<u32> {
+    style.split(';').find_map(|declaration| {
+        let (name, value) = declaration.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case(property) {
+            return None;
+        }
+        let value = value.trim().trim_end_matches("!important").trim();
+        value.ends_with("px").then(|| pixels(Some(value))).flatten()
+    })
 }
 
 /// An element's text and elements, queued so the first comes off the stack first.
@@ -831,9 +900,80 @@ mod tests {
             blocks[0].kind,
             Kind::Image {
                 src: "https://cdn.example.com/hero.png".into(),
-                alt: "Hero image".into()
+                alt: "Hero image".into(),
+                width: None,
+                height: None,
             }
         );
+    }
+
+    #[test]
+    fn an_image_keeps_the_size_its_html_gave_it() {
+        let blocks = from_html(
+            "<img src='https://cdn.example.com/x.png' width='24' height='24px'>\
+             <img src='https://cdn.example.com/in.png' style='width: 20px; height:20px !important'>\
+             <img src='https://cdn.example.com/both.png' width='300' style='width:32px'>\
+             <img src='https://cdn.example.com/wide.png' width='100%'>",
+        );
+        let sizes: Vec<_> = blocks
+            .iter()
+            .map(|b| match b.kind {
+                Kind::Image { width, height, .. } => (width, height),
+                _ => panic!("not an image"),
+            })
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (Some(24), Some(24)),
+                (Some(20), Some(20)),
+                // The style wins, as in a browser.
+                (Some(32), None),
+                // A percentage isn't a size the reader can use.
+                (None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_image_kept_before_sizes_were_read_still_loads() {
+        let kept = r#"{"kind":{"Image":{"src":"https://a.example/x.png","alt":""}},"quote":0,"text":"","spans":[]}"#;
+        let block: Block = serde_json::from_str(kept).expect("an older block");
+        assert!(matches!(
+            block.kind,
+            Kind::Image {
+                width: None,
+                height: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn lines_written_one_div_each_stay_together() {
+        // What a composer writes: a line a `<div>`, an empty `<div>` between paragraphs.
+        let blocks = from_html(
+            "<div dir='ltr'><div>A list:</div><div>- one</div><div>- two</div>\
+             <div><br></div><div>Next paragraph</div></div>",
+        );
+        let texts: Vec<_> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, ["A list:\n- one\n- two", "Next paragraph"]);
+    }
+
+    #[test]
+    fn paragraphs_stay_apart_and_divs_around_blocks_add_no_lines() {
+        let blocks = from_html(
+            "<div><p>First</p><p>Second</p></div><div><ul><li>Item</li></ul></div><div>After</div>",
+        );
+        let texts: Vec<_> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, ["First", "Second", "Item", "After"]);
+    }
+
+    #[test]
+    fn text_to_html_reads_back_as_it_was_written() {
+        let blocks = from_html(&text_to_html("Hi Ana,\n\nThanks.\nPaying today.\n\nLuan"));
+        let texts: Vec<_> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, ["Hi Ana,", "Thanks.\nPaying today.", "Luan"]);
     }
 
     #[test]

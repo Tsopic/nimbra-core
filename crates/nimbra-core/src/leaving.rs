@@ -73,19 +73,69 @@ impl Step {
     }
 
     fn run_with(&self, make: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        let before = locked(&self.before).take();
-        // That one will be made again later, and this one has to follow it.
-        let result = match before.map(|step| step.wait()) {
-            Some(End::Offline) => Err(mail::Offline.into()),
-            _ => make(),
+        Self::run_all_with(std::slice::from_ref(self), |_| vec![make()])
+            .pop()
+            .expect("one result for one step")
+    }
+
+    /// `run` for the steps of a selection (one change, one account, each thread once),
+    /// made together with `change_many`: a few requests for hundreds of threads. Each
+    /// still waits for its thread's change before it. One result for each, in order.
+    /// Blocking.
+    pub fn run_all(steps: &[Arc<Step>], client: &mail::Client) -> Vec<anyhow::Result<()>> {
+        let Some(change) = steps.first().map(|step| step.change) else {
+            return Vec::new();
         };
-        *locked(&self.end) = Some(match &result {
-            Ok(()) => End::Through,
-            Err(error) if error.is::<mail::Offline>() => End::Offline,
-            Err(_) => End::Failed,
-        });
-        self.ended.notify_all();
-        result
+        debug_assert!(steps.iter().all(|step| step.change == change));
+        Self::run_all_with(steps, |ids| client.change_many(ids, change))
+    }
+
+    fn run_all_with<S: std::borrow::Borrow<Step>>(
+        steps: &[S],
+        make: impl FnOnce(&[String]) -> Vec<anyhow::Result<()>>,
+    ) -> Vec<anyhow::Result<()>> {
+        // Those whose change before them could not go out wait with it: that one will be
+        // made again later, and these have to follow it.
+        let follows: Vec<bool> = steps
+            .iter()
+            .map(|step| {
+                let before = locked(&step.borrow().before).take();
+                matches!(before.map(|step| step.wait()), Some(End::Offline))
+            })
+            .collect();
+        let ids: Vec<String> = steps
+            .iter()
+            .zip(&follows)
+            .filter(|(_, follows)| !**follows)
+            .map(|(step, _)| step.borrow().id.clone())
+            .collect();
+        let mut made = if ids.is_empty() {
+            Vec::new()
+        } else {
+            make(&ids)
+        }
+        .into_iter();
+        let results: Vec<anyhow::Result<()>> = follows
+            .iter()
+            .map(|follows| {
+                if *follows {
+                    Err(mail::Offline.into())
+                } else {
+                    made.next()
+                        .unwrap_or_else(|| Err(anyhow::anyhow!("no answer for this change")))
+                }
+            })
+            .collect();
+        for (step, result) in steps.iter().zip(&results) {
+            let step = step.borrow();
+            *locked(&step.end) = Some(match result {
+                Ok(()) => End::Through,
+                Err(error) if error.is::<mail::Offline>() => End::Offline,
+                Err(_) => End::Failed,
+            });
+            step.ended.notify_all();
+        }
+        results
     }
 
     fn wait(&self) -> End {
@@ -344,6 +394,32 @@ mod tests {
         let settled = steps.settle("", "t");
         assert!(Arc::ptr_eq(&settled[0].0, &done) && Arc::ptr_eq(&settled[1].0, &undo));
         assert!(settled.iter().all(|(_, end)| *end == End::Offline));
+    }
+
+    #[test]
+    fn a_selection_goes_together_and_each_still_follows_its_threads_change_before_it() {
+        let mut steps = Steps::default();
+        let new = |steps: &mut Steps, id: &str, change| {
+            steps.start(String::new(), id.to_string(), change)
+        };
+        // "a" was starred, offline: its Done has to wait for that star, later.
+        let star = new(&mut steps, "a", mail::Change::Star);
+        assert!(star.run_with(|| Err(mail::Offline.into())).is_err());
+        let picked: Vec<Arc<Step>> = ["a", "b", "c"]
+            .iter()
+            .map(|id| new(&mut steps, id, mail::Change::Archive))
+            .collect();
+        let results = Step::run_all_with(&picked, |ids| {
+            assert_eq!(ids, ["b", "c"], "a waits for its star");
+            vec![Ok(()), Err(anyhow::anyhow!("gone"))]
+        });
+        assert!(results[0].as_ref().unwrap_err().is::<mail::Offline>());
+        assert!(results[1].is_ok() && results[2].is_err());
+        let ends: Vec<Option<End>> = picked.iter().map(|step| step.end()).collect();
+        assert_eq!(
+            ends,
+            [Some(End::Offline), Some(End::Through), Some(End::Failed)]
+        );
     }
 
     #[test]

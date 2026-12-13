@@ -8,6 +8,9 @@
 //! - `enable_gmail`, `enable_graph` (and `renew_*`, `disable_*`): the provider is asked to
 //!   tell the push server about new mail (Gmail: `users.watch` to Nimbra's Pub/Sub topic;
 //!   Graph: a subscription to the inbox), then the server is told which device to push to.
+//!   With every folder (`Folders::All`), Gmail's watch covers the whole mailbox but Sent,
+//!   Drafts, Spam and Trash, as the server asks, and Graph gets a second subscription, to
+//!   the whole mailbox, whose pushes are silent wakes (`"p":"f"`).
 //!   The server proves the account is this sign-in's with the account's access token, which
 //!   it uses once and drops. Tokens go to the provider and the push server only, over
 //!   https, and never to the app.
@@ -122,17 +125,45 @@ pub enum Provider {
     Graph,
 }
 
+/// Which new mail an account's push is for: the inbox's, or also what is filed in the
+/// user's own folders and labels (the Mac's "Notify about: All folders").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Folders {
+    #[default]
+    Inbox,
+    All,
+}
+
+impl Folders {
+    /// The push server's `folders` for a registration: absent for the inbox (its default,
+    /// and all an older server knows), `"all"` for every folder.
+    fn insert_into(self, body: &mut serde_json::Value) {
+        if self == Folders::All {
+            body["folders"] = "all".into();
+        }
+    }
+}
+
 /// An account's push, as the app keeps it to renew it before `expires_at_ms` and to
 /// disable it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub provider: Provider,
-    /// When the provider stops (Unix ms): renew before then.
+    /// When the provider stops (Unix ms): renew before then. With two Graph subscriptions,
+    /// the earlier end.
     pub expires_at_ms: i64,
     /// Gmail: the history id the watch started at.
     pub cursor: Option<String>,
-    /// Graph: the subscription's id.
+    /// Graph: the inbox subscription's id.
     pub subscription_id: Option<String>,
+    /// What the push covers now. Gmail: what the address's one watch covers, as the push
+    /// server asked (every folder when any device registered for the address wants it).
+    /// Graph: every folder while there is a `folders_subscription_id`. It can be less than
+    /// asked when the all-folders subscription could not be made: the next renewal tries
+    /// again.
+    pub folders: Folders,
+    /// Graph, with every folder: the second subscription's id (to the whole mailbox).
+    pub folders_subscription_id: Option<String>,
 }
 
 /// The push server's base address, when it is one this engine talks to: https, an
@@ -391,8 +422,9 @@ impl Device {
         }
     }
 
-    fn add_account(&self, body: serde_json::Value, deadline: Option<Instant>) -> Result<()> {
-        self.send("POST", "/v1/accounts", &body, deadline).map(drop)
+    /// Registers an account: the server's answer (Gmail: what the watch must cover).
+    fn add_account(&self, body: serde_json::Value, deadline: Option<Instant>) -> Result<String> {
+        self.send("POST", "/v1/accounts", &body, deadline)
     }
 
     /// Forgets one account's registration: how many devices the server still pushes that
@@ -411,20 +443,46 @@ impl Device {
 
 // ------------------------------------------------------------------ gmail
 
-/// Pushes the Gmail account `email`'s new inbox mail to this device: Gmail watches the
-/// inbox for `topic` (Nimbra's Pub/Sub topic), and the server is told to push the address's
-/// changes here with `hint`. Calling it again renews it. `existing`, the registration the
-/// app kept for it (if any), is forgotten at the server first (best effort; Gmail's watch is
+/// What the push server says an address's Gmail watch must cover: its 200
+/// `{"watch": "inbox" | "all"}`. An older server's 204 (no body) is the inbox.
+fn gmail_watch(reply: &str) -> Folders {
+    #[derive(Deserialize)]
+    struct Reply {
+        watch: Option<String>,
+    }
+    match serde_json::from_str::<Reply>(reply.trim()) {
+        Ok(Reply { watch: Some(watch) }) if watch == "all" => Folders::All,
+        _ => Folders::Inbox,
+    }
+}
+
+/// Gmail's watch of the mailbox for `topic`, covering `folders`.
+fn gmail_watch_for(client: &gmail::Client, topic: &str, folders: Folders) -> Result<(String, i64)> {
+    match folders {
+        Folders::Inbox => client.watch(topic),
+        Folders::All => client.watch_all(topic),
+    }
+}
+
+/// Pushes the Gmail account `email`'s new mail to this device: Gmail watches the mailbox
+/// for `topic` (Nimbra's Pub/Sub topic), and the server is told to push the address's
+/// changes here with `hint`, for `folders` (the inbox, or every folder). Gmail keeps one
+/// watch per address, shared by every device registered for it: the server answers what
+/// it must cover, and the watch is made for that (again, when it differs from `folders`).
+/// Calling it again renews it, and changes `folders`. `existing`, the registration the app
+/// kept for it (if any), is forgotten at the server first (best effort; Gmail's watch is
 /// per mailbox and is made again here, so it is not stopped). The token the server proves
 /// the address with is one good only for the address (`gmail::Client::push_token`).
 /// `NeedsSignIn` when the sign-in has not the account's address (made before the app asked
-/// for push). Blocking (network: Google, 100 quota units, then the push server).
+/// for push). Blocking (network: Google, 100 quota units, or 200 when the watch is made
+/// again, then the push server).
 pub fn enable_gmail(
     device: &Device,
     client: &gmail::Client,
     email: &str,
     topic: &str,
     hint: &str,
+    folders: Folders,
     existing: Option<&Registration>,
 ) -> Result<Registration> {
     if !is_hint(hint) {
@@ -441,23 +499,29 @@ pub fn enable_gmail(
             "email": email,
         }));
     }
-    let (history_id, expires_at_ms) = client.watch(topic)?;
+    // Watched first for what this device asks (most often what the server answers), as
+    // the server takes the watch's end.
+    let (mut history_id, mut expires_at_ms) = gmail_watch_for(client, topic, folders)?;
     let token = client.push_token()?;
-    device.add_account(
-        serde_json::json!({
-            "provider": "gmail",
-            "email": email,
-            "accessToken": token,
-            "hint": hint,
-            "expiresAt": server_expiry(expires_at_ms)?,
-        }),
-        None,
-    )?;
+    let mut body = serde_json::json!({
+        "provider": "gmail",
+        "email": email,
+        "accessToken": token,
+        "hint": hint,
+        "expiresAt": server_expiry(expires_at_ms)?,
+    });
+    folders.insert_into(&mut body);
+    let watch = gmail_watch(&device.add_account(body, None)?);
+    if watch != folders {
+        (history_id, expires_at_ms) = gmail_watch_for(client, topic, watch)?;
+    }
     Ok(Registration {
         provider: Provider::Gmail,
         expires_at_ms,
         cursor: Some(history_id),
         subscription_id: None,
+        folders: watch,
+        folders_subscription_id: None,
     })
 }
 
@@ -564,19 +628,24 @@ fn retire_graph(device: &Device, access: &MailAccess<'_>, account: &str, subscri
     drop_state(account, subscription_id);
 }
 
-/// Pushes the Microsoft account's new inbox mail to this device: Graph is subscribed to it,
-/// telling the push server (with a new random `clientState`), and the server is told to push
-/// it here with `hint`. The `clientState` is kept in the Keychain (for that subscription)
-/// only once both took it: when either fails, nothing is kept and the subscription is ended.
-/// `existing`, the registration the app kept for it (if any), is ended first (at the server
-/// and at Graph, best effort), so no old subscription stays alive. `NeedsSignIn` when the
-/// sign-in may not read mail in Graph (made before the app asked for push). Blocking
-/// (network: Microsoft, then the push server).
+/// Pushes the Microsoft account's new mail to this device: Graph is subscribed to the
+/// inbox, telling the push server (with a new random `clientState`), and the server is told
+/// to push it here with `hint`. With every folder (`folders`), a second subscription, to the
+/// whole mailbox, is made and registered the same way; the server wakes the app silently
+/// for it (`"p":"f"`), as it cannot tell which folder a message is in. Each `clientState` is
+/// kept in the Keychain (for its subscription) only once both took it: when either fails,
+/// nothing is kept and the subscription is ended. When only the all-folders one fails, the
+/// inbox's push stands and the registration says it covers the inbox (`folders`).
+/// `existing`, the registration the app kept for it (if any), is ended first (both
+/// subscriptions, at the server and at Graph, best effort), so no old subscription stays
+/// alive. `NeedsSignIn` when the sign-in may not read mail in Graph (made before the app
+/// asked for push). Blocking (network: Microsoft, then the push server).
 pub fn enable_graph(
     device: &Device,
     tokens: &microsoft::Tokens,
     account: &str,
     hint: &str,
+    folders: Folders,
     existing: Option<&Registration>,
 ) -> Result<Registration> {
     if !is_hint(hint) {
@@ -585,35 +654,71 @@ pub fn enable_graph(
     // Before anything is changed: the account id names a Keychain item.
     state_entry(account)?;
     let access = MailAccess(tokens);
-    if let Some(old) = existing.and_then(|e| e.subscription_id.as_deref()) {
-        retire_graph(device, &access, account, old);
+    if let Some(existing) = existing {
+        let ids = [&existing.subscription_id, &existing.folders_subscription_id];
+        for old in ids.into_iter().flatten() {
+            retire_graph(device, &access, account, old);
+        }
     }
+    let inbox = new_graph(device, &access, account, hint, Folders::Inbox)?;
+    let every = match folders {
+        Folders::All => new_graph(device, &access, account, hint, Folders::All)
+            .ok()
+            .map(|subscription| (subscription.id, subscription.expires_at_ms)),
+        Folders::Inbox => None,
+    };
+    Ok(graph_registration(inbox, every))
+}
+
+/// A Graph registration of the inbox subscription and, with every folder, the other one
+/// (its id and end).
+fn graph_registration(inbox: graph::Subscription, every: Option<(String, i64)>) -> Registration {
+    let expires_at_ms = every.as_ref().map_or(inbox.expires_at_ms, |(_, ends)| {
+        inbox.expires_at_ms.min(*ends)
+    });
+    Registration {
+        provider: Provider::Graph,
+        expires_at_ms,
+        cursor: None,
+        subscription_id: Some(inbox.id),
+        folders: if every.is_some() {
+            Folders::All
+        } else {
+            Folders::Inbox
+        },
+        folders_subscription_id: every.map(|(id, _)| id),
+    }
+}
+
+/// A new subscription (to the inbox, or with every folder to the whole mailbox) registered
+/// at the server with a new random `clientState`, kept once both took it. When either
+/// fails, nothing is kept and the subscription is ended.
+fn new_graph(
+    device: &Device,
+    access: &MailAccess<'_>,
+    account: &str,
+    hint: &str,
+    folders: Folders,
+) -> Result<graph::Subscription> {
     let state = gmail::random_token()?;
     let (notifications, lifecycle) = device.graph_urls();
-    let subscription = graph::subscribe(
-        &access,
-        &notifications,
-        &lifecycle,
-        &state,
-        tokens.deadline(),
-    )?;
-    let registered = register_graph(device, &access, &subscription, &state, hint)
+    let deadline = access.0.deadline();
+    let subscription = match folders {
+        Folders::Inbox => graph::subscribe(access, &notifications, &lifecycle, &state, deadline),
+        Folders::All => graph::subscribe_all(access, &notifications, &lifecycle, &state, deadline),
+    }?;
+    let registered = register_graph(device, access, &subscription, &state, hint, folders)
         .and_then(|()| keep_state(account, &subscription.id, &state));
     if let Err(error) = registered {
         let _ = device.remove_account(serde_json::json!({
             "provider": "graph",
             "subscriptionId": subscription.id,
         }));
-        let _ = graph::unsubscribe(&access, &subscription.id, tokens.deadline());
+        let _ = graph::unsubscribe(access, &subscription.id, deadline);
         drop_state(account, &subscription.id);
         return Err(error);
     }
-    Ok(Registration {
-        provider: Provider::Graph,
-        expires_at_ms: subscription.expires_at_ms,
-        cursor: None,
-        subscription_id: Some(subscription.id),
-    })
+    Ok(subscription)
 }
 
 fn register_graph(
@@ -622,6 +727,7 @@ fn register_graph(
     subscription: &graph::Subscription,
     state: &str,
     hint: &str,
+    folders: Folders,
 ) -> Result<()> {
     if !is_uuid(&subscription.id) {
         bail!("Microsoft Graph answered with an unexpected subscription id");
@@ -633,55 +739,93 @@ fn register_graph(
     // The server's proof reads the subscription with it: the same `Mail.Read` token the
     // subscription was made with (Graph has no narrower one that can read a subscription).
     let token = access.token()?.ok_or(NeedsSignIn)?;
-    device.add_account(
-        serde_json::json!({
-            "provider": "graph",
-            "subscriptionId": subscription.id,
-            "clientState": state,
-            "accessToken": token,
-            "hint": hint,
-            "expiresAt": expires_at,
-        }),
-        None,
-    )
+    let mut body = serde_json::json!({
+        "provider": "graph",
+        "subscriptionId": subscription.id,
+        "clientState": state,
+        "accessToken": token,
+        "hint": hint,
+        "expiresAt": expires_at,
+    });
+    folders.insert_into(&mut body);
+    device.add_account(body, None).map(drop)
 }
 
-/// Makes the account's Graph subscription (`subscription_id`) last as long as Graph allows,
-/// and tells the server, with that subscription's own `clientState`. One that is gone (or
-/// whose `clientState` is not kept) is ended and made anew, as `enable_graph`. Blocking
+/// Makes the subscription `id` last as long as Graph allows, and tells the server, with
+/// that subscription's own `clientState`. `None` when it is gone at Graph or its
+/// `clientState` is not kept.
+fn renew_one(
+    device: &Device,
+    access: &MailAccess<'_>,
+    account: &str,
+    hint: &str,
+    folders: Folders,
+    id: &str,
+) -> Result<Option<graph::Subscription>> {
+    let Some(state) = stored_state(account, id)? else {
+        return Ok(None);
+    };
+    let Some(subscription) = graph::renew(access, id, access.0.deadline())? else {
+        return Ok(None);
+    };
+    register_graph(device, access, &subscription, &state, hint, folders)?;
+    Ok(Some(subscription))
+}
+
+/// Makes the account's Graph subscriptions (`kept`'s) last as long as Graph allows, and
+/// tells the server, each with its own `clientState`, for `folders`: the all-folders
+/// subscription is made when every folder is asked for and there is none, and ended (at the
+/// server, then at Graph) when only the inbox is. An inbox subscription that is gone (or
+/// whose `clientState` is not kept) is ended and everything made anew, as `enable_graph`;
+/// an all-folders one is made anew alone. An all-folders one that could not be renewed for
+/// now (offline, rate limited) stays as it was, its old end the registration's. Blocking
 /// (network: Microsoft, then the push server).
 pub fn renew_graph(
     device: &Device,
     tokens: &microsoft::Tokens,
     account: &str,
     hint: &str,
-    subscription_id: &str,
+    folders: Folders,
+    kept: &Registration,
 ) -> Result<Registration> {
     if !is_hint(hint) {
         bail!("The push hint is not one.");
     }
     let access = MailAccess(tokens);
-    let renewed = match stored_state(account, subscription_id)? {
-        Some(state) => graph::renew(&access, subscription_id, tokens.deadline())?
-            .map(|subscription| (subscription, state)),
+    let inbox = match kept.subscription_id.as_deref() {
+        Some(id) => renew_one(device, &access, account, hint, Folders::Inbox, id)?,
         None => None,
     };
-    let Some((subscription, state)) = renewed else {
-        let old = Registration {
-            provider: Provider::Graph,
-            expires_at_ms: 0,
-            cursor: None,
-            subscription_id: Some(subscription_id.to_string()),
-        };
-        return enable_graph(device, tokens, account, hint, Some(&old));
+    let Some(inbox) = inbox else {
+        return enable_graph(device, tokens, account, hint, folders, Some(kept));
     };
-    register_graph(device, &access, &subscription, &state, hint)?;
-    Ok(Registration {
-        provider: Provider::Graph,
-        expires_at_ms: subscription.expires_at_ms,
-        cursor: None,
-        subscription_id: Some(subscription.id),
-    })
+    let made = |access: &MailAccess<'_>| {
+        new_graph(device, access, account, hint, Folders::All)
+            .ok()
+            .map(|subscription| (subscription.id, subscription.expires_at_ms))
+    };
+    let every = match (folders, kept.folders_subscription_id.as_deref()) {
+        (Folders::All, Some(id)) => {
+            match renew_one(device, &access, account, hint, Folders::All, id) {
+                Ok(Some(subscription)) => Some((subscription.id, subscription.expires_at_ms)),
+                Err(error) if error.is::<Offline>() || error.is::<RateLimited>() => {
+                    Some((id.to_string(), kept.expires_at_ms))
+                }
+                // Gone, or refused: ended, and made anew.
+                Ok(None) | Err(_) => {
+                    retire_graph(device, &access, account, id);
+                    made(&access)
+                }
+            }
+        }
+        (Folders::All, None) => made(&access),
+        (Folders::Inbox, Some(id)) => {
+            retire_graph(device, &access, account, id);
+            None
+        }
+        (Folders::Inbox, None) => None,
+    };
+    Ok(graph_registration(inbox, every))
 }
 
 /// Stops pushing the Microsoft account to this device: the server forgets the
@@ -1300,8 +1444,16 @@ mod tests {
         server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
         let topic = "projects/777813382709/topics/gmail-push";
         let client = gmail_client("a1");
-        let registration =
-            enable_gmail(&device(), &client, "ana@gmail.com", topic, "h1", None).unwrap();
+        let registration = enable_gmail(
+            &device(),
+            &client,
+            "ana@gmail.com",
+            topic,
+            "h1",
+            Folders::Inbox,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             registration,
             Registration {
@@ -1309,6 +1461,8 @@ mod tests {
                 expires_at_ms: expiration,
                 cursor: Some("4242".into()),
                 subscription_id: None,
+                folders: Folders::Inbox,
+                folders_subscription_id: None,
             }
         );
         let log = server.log();
@@ -1363,6 +1517,7 @@ mod tests {
                 "ana@gmail.com",
                 topic,
                 "ana@gmail",
+                Folders::Inbox,
                 None
             )
             .is_err()
@@ -1374,6 +1529,7 @@ mod tests {
                 "ana@gmail.com",
                 "gmail-push",
                 "h1",
+                Folders::Inbox,
                 None
             )
             .is_err()
@@ -1403,6 +1559,7 @@ mod tests {
             "ana@gmail.com",
             topic,
             "h1",
+            Folders::Inbox,
             None,
         )
         .unwrap();
@@ -1429,8 +1586,26 @@ mod tests {
         server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
         let client = gmail_client("a6");
         let topic = "projects/p/topics/gmail-push";
-        let old = enable_gmail(&device(), &client, "ana@gmail.com", topic, "h1", None).unwrap();
-        enable_gmail(&device(), &client, "ana@gmail.com", topic, "h2", Some(&old)).unwrap();
+        let old = enable_gmail(
+            &device(),
+            &client,
+            "ana@gmail.com",
+            topic,
+            "h1",
+            Folders::Inbox,
+            None,
+        )
+        .unwrap();
+        enable_gmail(
+            &device(),
+            &client,
+            "ana@gmail.com",
+            topic,
+            "h2",
+            Folders::Inbox,
+            Some(&old),
+        )
+        .unwrap();
         let log = server.log();
         let order: Vec<(&str, &str)> = log
             .iter()
@@ -1461,6 +1636,7 @@ mod tests {
             "ana@gmail.com",
             "projects/p/topics/gmail-push",
             "h1",
+            Folders::Inbox,
             None,
         )
         .unwrap_err();
@@ -1520,6 +1696,27 @@ mod tests {
 
     const SUB: &str = "7a3b1c2d-1111-4222-8333-944455556666";
 
+    impl Registration {
+        fn with_end(self, expires_at_ms: i64) -> Self {
+            Registration {
+                expires_at_ms,
+                ..self
+            }
+        }
+    }
+
+    /// A Graph registration the app kept, of the inbox subscription `id` alone.
+    fn kept(id: &str) -> Registration {
+        Registration {
+            provider: Provider::Graph,
+            expires_at_ms: 0,
+            cursor: None,
+            subscription_id: Some(id.into()),
+            folders: Folders::Inbox,
+            folders_subscription_id: None,
+        }
+    }
+
     #[test]
     fn graph_push_subscribes_to_the_inbox_with_a_kept_random_client_state() {
         let server = server();
@@ -1527,7 +1724,8 @@ mod tests {
         server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
         graph_subscriptions(&server, SUB, 7);
         let tokens = tokens("b1");
-        let registration = enable_graph(&device(), &tokens, "b1", "h2", None).unwrap();
+        let registration =
+            enable_graph(&device(), &tokens, "b1", "h2", Folders::Inbox, None).unwrap();
         assert_eq!(registration.provider, Provider::Graph);
         assert_eq!(registration.subscription_id.as_deref(), Some(SUB));
         let now = chrono::Utc::now().timestamp_millis();
@@ -1565,7 +1763,7 @@ mod tests {
                    "expiresAt": registration.expires_at_ms})
         );
         // A second subscription has another client state.
-        enable_graph(&device(), &tokens, "b1", "h2", None).unwrap();
+        enable_graph(&device(), &tokens, "b1", "h2", Folders::Inbox, None).unwrap();
         let again = calls(&server.log(), "POST", "/v1.0/subscriptions")[1].json();
         assert_ne!(again["clientState"].as_str().unwrap(), state);
     }
@@ -1582,7 +1780,7 @@ mod tests {
         server.reply(MS_TOKEN, ms_token());
         server.reply("push.nimbra.me/v1/accounts", Reply::status(403));
         graph_subscriptions(&server, SUB, 3);
-        assert!(enable_graph(&device(), &tokens("b2"), "b2", "h", None).is_err());
+        assert!(enable_graph(&device(), &tokens("b2"), "b2", "h", Folders::Inbox, None).is_err());
         assert_eq!(
             calls(&server.log(), "DELETE", "/v1.0/subscriptions/").len(),
             1
@@ -1594,7 +1792,7 @@ mod tests {
             (asked.method == "POST" && asked.path == "/v1.0/subscriptions")
                 .then(|| Reply::json(400, &json!({"error": {"code": "InvalidRequest"}})))
         });
-        assert!(enable_graph(&device(), &tokens("b2"), "b2", "h", None).is_err());
+        assert!(enable_graph(&device(), &tokens("b2"), "b2", "h", Folders::Inbox, None).is_err());
         assert!(stored_states("b2").unwrap().is_empty());
     }
 
@@ -1605,10 +1803,11 @@ mod tests {
         server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
         graph_subscriptions(&server, SUB, 3);
         let tokens = tokens("b3");
-        enable_graph(&device(), &tokens, "b3", "h3", None).unwrap();
+        enable_graph(&device(), &tokens, "b3", "h3", Folders::Inbox, None).unwrap();
         let state = stored_state("b3", SUB).unwrap().unwrap();
         // Renewed in place: PATCH with a new expiry, and the server told the granted one.
-        let renewed = renew_graph(&device(), &tokens, "b3", "h3", SUB).unwrap();
+        let renewed =
+            renew_graph(&device(), &tokens, "b3", "h3", Folders::Inbox, &kept(SUB)).unwrap();
         assert_eq!(renewed.subscription_id.as_deref(), Some(SUB));
         let log = server.log();
         let patch = calls(&log, "PATCH", "/v1.0/subscriptions/")[0];
@@ -1619,7 +1818,7 @@ mod tests {
         assert_eq!(registered["expiresAt"], renewed.expires_at_ms);
         // Gone at Graph: subscribed again.
         let gone = "0a3b1c2d-1111-4222-8333-944455556666";
-        renew_graph(&device(), &tokens, "b3", "h3", gone).unwrap();
+        renew_graph(&device(), &tokens, "b3", "h3", Folders::Inbox, &kept(gone)).unwrap();
         assert_eq!(calls(&server.log(), "POST", "/v1.0/subscriptions").len(), 2);
         // Disabled: the server forgets it, Graph ends it, and its key is forgotten.
         server.reply(
@@ -1676,8 +1875,9 @@ mod tests {
         server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
         graph_new_subscriptions(&server, &[SUB, SUB2]);
         let tokens = tokens("b5");
-        let old = enable_graph(&device(), &tokens, "b5", "h", None).unwrap();
-        let again = enable_graph(&device(), &tokens, "b5", "h", Some(&old)).unwrap();
+        let old = enable_graph(&device(), &tokens, "b5", "h", Folders::Inbox, None).unwrap();
+        let again =
+            enable_graph(&device(), &tokens, "b5", "h", Folders::Inbox, Some(&old)).unwrap();
         assert_eq!(again.subscription_id.as_deref(), Some(SUB2));
         let log = server.log();
         // The old one is gone at the server and at Graph before the new one is made.
@@ -1715,11 +1915,11 @@ mod tests {
         server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
         graph_new_subscriptions(&server, &[SUB, SUB2]);
         let tokens = tokens("b6");
-        enable_graph(&device(), &tokens, "b6", "h", None).unwrap();
+        enable_graph(&device(), &tokens, "b6", "h", Folders::Inbox, None).unwrap();
         let first = stored_state("b6", SUB).unwrap().unwrap();
         // A second subscription (another enable, without the first's registration):
         // each keeps its own state.
-        enable_graph(&device(), &tokens, "b6", "h", None).unwrap();
+        enable_graph(&device(), &tokens, "b6", "h", Folders::Inbox, None).unwrap();
         let second = stored_state("b6", SUB2).unwrap().unwrap();
         assert_ne!(first, second);
         assert_eq!(
@@ -1727,7 +1927,7 @@ mod tests {
             Some(first.as_str())
         );
         // Renewing the first tells the server the first's state, not the newest one.
-        renew_graph(&device(), &tokens, "b6", "h", SUB).unwrap();
+        renew_graph(&device(), &tokens, "b6", "h", Folders::Inbox, &kept(SUB)).unwrap();
         let registered = calls(&server.log(), "POST", "/v1/accounts")
             .last()
             .unwrap()
@@ -1736,10 +1936,413 @@ mod tests {
         assert_eq!(registered["clientState"].as_str(), Some(first.as_str()));
         // A renewal the server refuses leaves the subscription's state as it was.
         server.reply("push.nimbra.me/v1/accounts", Reply::status(403));
-        assert!(renew_graph(&device(), &tokens, "b6", "h", SUB2).is_err());
+        assert!(renew_graph(&device(), &tokens, "b6", "h", Folders::Inbox, &kept(SUB2)).is_err());
         assert_eq!(
             stored_state("b6", SUB2).unwrap().as_deref(),
             Some(second.as_str())
+        );
+    }
+
+    /// Gmail answering each watch with `history` ids in turn, and the push server each
+    /// Gmail registration with `reply`.
+    fn gmail_watches(server: &Server, history: &'static [&'static str], reply: Reply) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let reply = std::sync::Mutex::new(reply);
+        server.handle(
+            move |asked| match (asked.method.as_str(), asked.path.as_str()) {
+                ("POST", "/gmail/v1/users/me/watch") => {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let expiration = chrono::Utc::now().timestamp_millis() + 7 * 86_400_000;
+                    Some(Reply::json(
+                        200,
+                        &json!({"historyId": history[at], "expiration": expiration.to_string()}),
+                    ))
+                }
+                ("POST", "/v1/accounts") => {
+                    let reply = reply.lock().unwrap();
+                    Some(Reply {
+                        status: reply.status,
+                        headers: reply.headers.clone(),
+                        body: reply.body.clone(),
+                    })
+                }
+                _ => None,
+            },
+        );
+    }
+
+    const INBOX_WATCH: &[&str] = &["INBOX"];
+    const ALL_WATCH: &[&str] = &["SENT", "DRAFT", "SPAM", "TRASH"];
+
+    /// The label ids and behaviour of each watch asked for, in order.
+    fn watched(server: &Server) -> Vec<(Vec<String>, String)> {
+        calls(&server.log(), "POST", "/gmail/v1/users/me/watch")
+            .iter()
+            .map(|asked| {
+                let body = asked.json();
+                let labels = body["labelIds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|l| l.as_str().unwrap().to_string())
+                    .collect();
+                (labels, body["labelFilterBehavior"].as_str().unwrap().into())
+            })
+            .collect()
+    }
+
+    fn watch_of(labels: &[&str], behaviour: &str) -> (Vec<String>, String) {
+        (
+            labels.iter().map(|l| l.to_string()).collect(),
+            behaviour.into(),
+        )
+    }
+
+    #[test]
+    fn gmail_push_for_every_folder_watches_all_but_sent_drafts_spam_and_trash() {
+        let server = server();
+        server.reply(GOOGLE_TOKEN, google_token(EMAIL_GRANTED));
+        gmail_watches(&server, &["10"], Reply::json(200, &json!({"watch": "all"})));
+        let topic = "projects/p/topics/gmail-push";
+        let registration = enable_gmail(
+            &device(),
+            &gmail_client("a7"),
+            "ana@gmail.com",
+            topic,
+            "h1",
+            Folders::All,
+            None,
+        )
+        .unwrap();
+        assert_eq!(registration.folders, Folders::All);
+        assert_eq!(registration.cursor.as_deref(), Some("10"));
+        assert_eq!(watched(&server), [watch_of(ALL_WATCH, "exclude")]);
+        let registered = calls(&server.log(), "POST", "/v1/accounts")[0].json();
+        assert_eq!(registered["folders"], "all");
+        assert_eq!(
+            calls(&server.log(), "POST", "/gmail/v1/users/me/watch")[0].json()["topicName"],
+            topic
+        );
+    }
+
+    #[test]
+    fn the_gmail_watch_is_made_for_what_the_server_answers() {
+        // Inbox asked, but another device wants every folder: the watch covers them all.
+        let server = server();
+        server.reply(GOOGLE_TOKEN, google_token(EMAIL_GRANTED));
+        gmail_watches(
+            &server,
+            &["10", "11"],
+            Reply::json(200, &json!({"watch": "all"})),
+        );
+        let topic = "projects/p/topics/gmail-push";
+        let client = gmail_client("a8");
+        let registration = enable_gmail(
+            &device(),
+            &client,
+            "ana@gmail.com",
+            topic,
+            "h1",
+            Folders::Inbox,
+            None,
+        )
+        .unwrap();
+        assert_eq!(registration.folders, Folders::All);
+        assert_eq!(registration.cursor.as_deref(), Some("11"));
+        assert_eq!(
+            watched(&server),
+            [
+                watch_of(INBOX_WATCH, "include"),
+                watch_of(ALL_WATCH, "exclude")
+            ]
+        );
+        // The inbox asked for has no `folders` (the server's default).
+        let registered = calls(&server.log(), "POST", "/v1/accounts")[0].json();
+        assert!(registered.get("folders").is_none());
+
+        // Every folder asked, from an older server that answers 204: the inbox.
+        let server = self::server();
+        server.reply(GOOGLE_TOKEN, google_token(EMAIL_GRANTED));
+        gmail_watches(&server, &["20", "21"], Reply::status(204));
+        let registration = enable_gmail(
+            &device(),
+            &client,
+            "ana@gmail.com",
+            topic,
+            "h1",
+            Folders::All,
+            None,
+        )
+        .unwrap();
+        assert_eq!(registration.folders, Folders::Inbox);
+        assert_eq!(
+            watched(&server),
+            [
+                watch_of(ALL_WATCH, "exclude"),
+                watch_of(INBOX_WATCH, "include")
+            ]
+        );
+    }
+
+    #[test]
+    fn what_the_server_answers_a_gmail_registration_is_read_leniently() {
+        assert_eq!(gmail_watch(""), Folders::Inbox);
+        assert_eq!(gmail_watch("{\"watch\":\"inbox\"}"), Folders::Inbox);
+        assert_eq!(gmail_watch("{\"watch\":\"all\"}"), Folders::All);
+        assert_eq!(gmail_watch("{\"watch\":\"else\"}"), Folders::Inbox);
+        assert_eq!(gmail_watch("not json"), Folders::Inbox);
+    }
+
+    const SUB3: &str = "9c3b1c2d-1111-4222-8333-944455556666";
+
+    /// What each subscription asked of Graph watched, in order.
+    fn subscribed_resources(server: &Server) -> Vec<String> {
+        calls(&server.log(), "POST", "/v1.0/subscriptions")
+            .iter()
+            .map(|a| a.json()["resource"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn graph_push_for_every_folder_adds_a_subscription_to_the_whole_mailbox() {
+        let server = server();
+        server.reply(MS_TOKEN, ms_token());
+        server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
+        graph_new_subscriptions(&server, &[SUB, SUB2]);
+        let tokens = tokens("b7");
+        let registration =
+            enable_graph(&device(), &tokens, "b7", "h7", Folders::All, None).unwrap();
+        assert_eq!(registration.subscription_id.as_deref(), Some(SUB));
+        assert_eq!(registration.folders_subscription_id.as_deref(), Some(SUB2));
+        assert_eq!(registration.folders, Folders::All);
+        assert_eq!(
+            subscribed_resources(&server),
+            [
+                "me/mailFolders('inbox')/messages",
+                "me/messages?$filter=isRead eq false"
+            ]
+        );
+        let log = server.log();
+        let registered = calls(&log, "POST", "/v1/accounts");
+        assert_eq!(registered.len(), 2);
+        assert!(registered[0].json().get("folders").is_none());
+        let every = registered[1].json();
+        assert_eq!(every["subscriptionId"], SUB2);
+        assert_eq!(every["folders"], "all");
+        assert_eq!(every["hint"], "h7");
+        // Each with its own client state, both kept.
+        let states = stored_states("b7").unwrap();
+        assert_eq!(states.len(), 2);
+        assert_ne!(states[SUB], states[SUB2]);
+        assert_eq!(every["clientState"].as_str(), Some(states[SUB2].as_str()));
+    }
+
+    #[test]
+    fn graph_refusing_the_unread_filter_subscribes_to_every_new_message() {
+        let server = server();
+        server.reply(MS_TOKEN, ms_token());
+        server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        server.handle(move |asked| {
+            if asked.method != "POST" || asked.path != "/v1.0/subscriptions" {
+                return None;
+            }
+            if asked.json()["resource"]
+                .as_str()
+                .unwrap()
+                .contains("$filter")
+            {
+                return Some(Reply::json(
+                    400,
+                    &json!({"error": {"code": "ExtensionError"}}),
+                ));
+            }
+            let id = [SUB, SUB2][next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)];
+            Some(Reply::json(
+                201,
+                &json!({"id": id, "expirationDateTime": later(6)}),
+            ))
+        });
+        let registration =
+            enable_graph(&device(), &tokens("b8"), "b8", "h", Folders::All, None).unwrap();
+        assert_eq!(registration.folders_subscription_id.as_deref(), Some(SUB2));
+        assert_eq!(
+            subscribed_resources(&server),
+            [
+                "me/mailFolders('inbox')/messages",
+                // Asked for as long as Graph allows, then for less, then without the filter.
+                "me/messages?$filter=isRead eq false",
+                "me/messages?$filter=isRead eq false",
+                "me/messages"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_all_folders_subscription_that_fails_leaves_the_inbox_push_standing() {
+        let server = server();
+        server.reply(MS_TOKEN, ms_token());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        server.handle(
+            move |asked| match (asked.method.as_str(), asked.path.as_str()) {
+                ("POST", "/v1.0/subscriptions") => {
+                    let id = [SUB, SUB2][next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)];
+                    Some(Reply::json(
+                        201,
+                        &json!({"id": id, "expirationDateTime": later(6)}),
+                    ))
+                }
+                ("DELETE", path) if path.starts_with("/v1.0/subscriptions/") => {
+                    Some(Reply::status(204))
+                }
+                // The server refuses the all-folders one's proof.
+                ("POST", "/v1/accounts") if asked.json().get("folders").is_some() => {
+                    Some(Reply::status(403))
+                }
+                ("POST", "/v1/accounts") => Some(Reply::status(204)),
+                ("DELETE", "/v1/accounts") => Some(Reply::json(200, &json!({"remaining": 0}))),
+                _ => None,
+            },
+        );
+        let registration =
+            enable_graph(&device(), &tokens("b9"), "b9", "h", Folders::All, None).unwrap();
+        assert_eq!(registration.subscription_id.as_deref(), Some(SUB));
+        assert_eq!(registration.folders, Folders::Inbox);
+        assert_eq!(registration.folders_subscription_id, None);
+        // The refused one is ended at Graph, and its state never kept.
+        let ended: Vec<String> = calls(&server.log(), "DELETE", "/v1.0/subscriptions/")
+            .iter()
+            .map(|a| a.path.clone())
+            .collect();
+        assert_eq!(ended, [format!("/v1.0/subscriptions/{SUB2}")]);
+        let states = stored_states("b9").unwrap();
+        assert_eq!(states.keys().collect::<Vec<_>>(), [SUB]);
+    }
+
+    #[test]
+    fn renewing_graph_adds_renews_or_ends_the_all_folders_subscription() {
+        let server = server();
+        server.reply(MS_TOKEN, ms_token());
+        server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
+        graph_new_subscriptions(&server, &[SUB, SUB2, SUB3]);
+        let tokens = tokens("ba");
+        let inbox = enable_graph(&device(), &tokens, "ba", "h", Folders::Inbox, None).unwrap();
+        assert_eq!(inbox.folders, Folders::Inbox);
+
+        // Every folder turned on: the inbox one renewed, the other made.
+        let all = renew_graph(&device(), &tokens, "ba", "h", Folders::All, &inbox).unwrap();
+        assert_eq!(all.subscription_id.as_deref(), Some(SUB));
+        assert_eq!(all.folders_subscription_id.as_deref(), Some(SUB2));
+        assert_eq!(all.folders, Folders::All);
+        assert_eq!(calls(&server.log(), "POST", "/v1.0/subscriptions").len(), 2);
+
+        // Renewed: both in place, each told to the server with its own state.
+        let before = server.log().len();
+        let renewed = renew_graph(&device(), &tokens, "ba", "h", Folders::All, &all).unwrap();
+        assert_eq!(renewed, all.clone().with_end(renewed.expires_at_ms));
+        let log = server.log();
+        let patched: Vec<&str> = log[before..]
+            .iter()
+            .filter(|a| a.method == "PATCH")
+            .map(|a| a.path.as_str())
+            .collect();
+        assert_eq!(
+            patched,
+            [
+                format!("/v1.0/subscriptions/{SUB}"),
+                format!("/v1.0/subscriptions/{SUB2}")
+            ]
+        );
+        let told: Vec<serde_json::Value> = log[before..]
+            .iter()
+            .filter(|a| a.method == "POST" && a.path == "/v1/accounts")
+            .map(|a| a.json())
+            .collect();
+        let states = stored_states("ba").unwrap();
+        assert_eq!(told[1]["subscriptionId"], SUB2);
+        assert_eq!(told[1]["folders"], "all");
+        assert_eq!(told[1]["clientState"].as_str(), Some(states[SUB2].as_str()));
+        assert!(told[0].get("folders").is_none());
+
+        // The all-folders one gone at Graph: made anew alone.
+        let gone = Registration {
+            folders_subscription_id: Some("0a3b1c2d-1111-4222-8333-944455556666".into()),
+            ..renewed.clone()
+        };
+        let anew = renew_graph(&device(), &tokens, "ba", "h", Folders::All, &gone).unwrap();
+        assert_eq!(anew.subscription_id.as_deref(), Some(SUB));
+        assert_eq!(anew.folders_subscription_id.as_deref(), Some(SUB3));
+
+        // Back to the inbox: the all-folders one is forgotten at the server, then ended.
+        let before = server.log().len();
+        let back = renew_graph(&device(), &tokens, "ba", "h", Folders::Inbox, &anew).unwrap();
+        assert_eq!(back.folders, Folders::Inbox);
+        assert_eq!(back.folders_subscription_id, None);
+        let log = server.log();
+        let removed = calls(&log[before..], "DELETE", "/v1/accounts");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(
+            removed[0].json(),
+            json!({"provider": "graph", "subscriptionId": SUB3})
+        );
+        assert_eq!(
+            calls(&log[before..], "DELETE", "/v1.0/subscriptions/")[0].path,
+            format!("/v1.0/subscriptions/{SUB3}")
+        );
+        let states = stored_states("ba").unwrap();
+        assert!(states.contains_key(SUB) && !states.contains_key(SUB3));
+    }
+
+    #[test]
+    fn an_all_folders_subscription_graph_cannot_renew_for_now_is_kept_as_it_was() {
+        let server = server();
+        server.reply(MS_TOKEN, ms_token());
+        server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
+        graph_new_subscriptions(&server, &[SUB, SUB2]);
+        let tokens = tokens("bc");
+        let all = enable_graph(&device(), &tokens, "bc", "h", Folders::All, None).unwrap();
+        let kept = all
+            .clone()
+            .with_end(chrono::Utc::now().timestamp_millis() + 3_600_000);
+        server.handle(|asked| match (asked.method.as_str(), asked.path.as_str()) {
+            ("PATCH", path) if path.ends_with(SUB2) => Some(Reply::status(500)),
+            ("PATCH", path) => {
+                let id = path.strip_prefix("/v1.0/subscriptions/")?;
+                Some(Reply::json(
+                    200,
+                    &json!({"id": id, "expirationDateTime": later(6)}),
+                ))
+            }
+            _ => None,
+        });
+        let renewed = renew_graph(&device(), &tokens, "bc", "h", Folders::All, &kept).unwrap();
+        assert_eq!(renewed.folders_subscription_id.as_deref(), Some(SUB2));
+        assert_eq!(renewed.folders, Folders::All);
+        // Its old end stands, so it is renewed again by then.
+        assert_eq!(renewed.expires_at_ms, kept.expires_at_ms);
+        assert!(calls(&server.log(), "DELETE", "/v1.0/subscriptions/").is_empty());
+        assert!(stored_states("bc").unwrap().contains_key(SUB2));
+    }
+
+    #[test]
+    fn re_enabling_graph_ends_both_old_subscriptions() {
+        let server = server();
+        server.reply(MS_TOKEN, ms_token());
+        server.reply("push.nimbra.me/v1/accounts", Reply::status(204));
+        graph_new_subscriptions(&server, &[SUB, SUB2, SUB3]);
+        let tokens = tokens("bb");
+        let old = enable_graph(&device(), &tokens, "bb", "h", Folders::All, None).unwrap();
+        let again =
+            enable_graph(&device(), &tokens, "bb", "h", Folders::Inbox, Some(&old)).unwrap();
+        assert_eq!(again.subscription_id.as_deref(), Some(SUB3));
+        let removed: Vec<serde_json::Value> = calls(&server.log(), "DELETE", "/v1/accounts")
+            .iter()
+            .map(|a| a.json()["subscriptionId"].clone())
+            .collect();
+        assert_eq!(removed, [json!(SUB), json!(SUB2)]);
+        assert_eq!(
+            stored_states("bb").unwrap().keys().collect::<Vec<_>>(),
+            [SUB3]
         );
     }
 
@@ -1750,7 +2353,8 @@ mod tests {
             MS_TOKEN,
             Reply::json(400, &json!({"error": "consent_required"})),
         );
-        let error = enable_graph(&device(), &tokens("b4"), "b4", "h", None).unwrap_err();
+        let error =
+            enable_graph(&device(), &tokens("b4"), "b4", "h", Folders::Inbox, None).unwrap_err();
         assert!(error.is::<NeedsSignIn>(), "{error:#}");
         assert!(calls(&server.log(), "POST", "/v1.0/subscriptions").is_empty());
         assert!(calls(&server.log(), "POST", "/v1/accounts").is_empty());

@@ -1,6 +1,7 @@
 //! Gmail's batch requests: several API calls in one HTTP request, as `multipart/mixed`
 //! (https://developers.google.com/gmail/api/guides/batch). Only building the request and
-//! reading the answer are here; sending it is `gmail::Client::summaries`.
+//! reading the answer are here; sending it is `gmail::Client::batch_calls`, for rows
+//! (`summaries`, GET calls) and for changes (`change_many`, `relabel_many`, POST calls).
 //!
 //! Security notes:
 //! - The answer's boundary is taken from its `Content-Type` only, and only if it is a
@@ -12,6 +13,8 @@
 //!   caller falls back to asking one by one.
 //! - The answer is read up to `MAX_REPLY_BYTES`; the caller stops reading there.
 //! - Nothing here holds or prints the sign-in: the access token is on the outer request.
+//! - A call's path and JSON body are on lines of their own: neither may hold a line break
+//!   (serialized JSON never does), so neither can end its part or add a header.
 
 use anyhow::{Result, bail};
 
@@ -32,15 +35,51 @@ pub(crate) struct Reply {
     pub body: String,
 }
 
-/// The body of a batch request of GET calls, each a path with its query on
-/// `gmail.googleapis.com` (`/gmail/v1/users/me/...`). Call `i` is `<item{i}>`.
-pub(crate) fn body(boundary: &str, paths: &[String]) -> Vec<u8> {
+/// One call in a batch: a GET, or a POST with a JSON body, to a path with its query on
+/// `gmail.googleapis.com` (`/gmail/v1/users/me/...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Call {
+    path: String,
+    /// The POST's body, serialized; `None` for a GET.
+    json: Option<String>,
+}
+
+impl Call {
+    /// A GET of `path`.
+    pub(crate) fn get(path: String) -> Self {
+        Call { path, json: None }
+    }
+
+    /// A POST of `body` to `path`. Gmail refuses a POST without a body (HTTP 411), so
+    /// there always is one, `{}` at least.
+    pub(crate) fn post(path: String, body: &serde_json::Value) -> Self {
+        Call {
+            path,
+            json: Some(body.to_string()),
+        }
+    }
+}
+
+/// The body of a batch request of these calls. Call `i` is `<item{i}>`.
+pub(crate) fn body(boundary: &str, calls: &[Call]) -> Vec<u8> {
     let mut body = String::new();
-    for (i, path) in paths.iter().enumerate() {
+    for (i, call) in calls.iter().enumerate() {
+        let path = &call.path;
         debug_assert!(path.starts_with('/') && !path.contains(['\r', '\n', ' ']));
         body.push_str(&format!(
-            "--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <item{i}>\r\n\r\nGET {path}\r\n\r\n"
+            "--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <item{i}>\r\n\r\n"
         ));
+        match &call.json {
+            None => body.push_str(&format!("GET {path}\r\n\r\n")),
+            Some(json) => {
+                debug_assert!(!json.contains(['\r', '\n']));
+                body.push_str(&format!(
+                    "POST {path}\r\nContent-Type: application/json; charset=UTF-8\r\n\
+                     Content-Length: {}\r\n\r\n{json}\r\n",
+                    json.len()
+                ));
+            }
+        }
     }
     body.push_str(&format!("--{boundary}--\r\n"));
     body.into_bytes()
@@ -220,11 +259,11 @@ mod tests {
 
     #[test]
     fn a_batch_request_names_each_call() {
-        let paths = [
-            "/gmail/v1/users/me/threads/a1?format=metadata".to_string(),
-            "/gmail/v1/users/me/threads/b2?format=metadata".to_string(),
+        let calls = [
+            Call::get("/gmail/v1/users/me/threads/a1?format=metadata".to_string()),
+            Call::get("/gmail/v1/users/me/threads/b2?format=metadata".to_string()),
         ];
-        let body = String::from_utf8(body("nimbra-x", &paths)).unwrap();
+        let body = String::from_utf8(body("nimbra-x", &calls)).unwrap();
         assert_eq!(
             body,
             "--nimbra-x\r\nContent-Type: application/http\r\nContent-ID: <item0>\r\n\r\n\
@@ -239,6 +278,45 @@ mod tests {
         );
         // What it builds, it reads back as a boundary.
         assert_eq!(boundary_of(&content_type("nimbra-x")).unwrap(), "nimbra-x");
+    }
+
+    #[test]
+    fn a_post_call_carries_its_json_body_with_its_length() {
+        let calls = [
+            Call::post(
+                "/gmail/v1/users/me/threads/a1/modify".to_string(),
+                &serde_json::json!({ "addLabelIds": [], "removeLabelIds": ["INBOX"] }),
+            ),
+            Call::post(
+                "/gmail/v1/users/me/threads/b2/trash".to_string(),
+                &serde_json::json!({}),
+            ),
+        ];
+        let body = String::from_utf8(body("nimbra-x", &calls)).unwrap();
+        let modify = r#"{"addLabelIds":[],"removeLabelIds":["INBOX"]}"#;
+        assert_eq!(
+            body,
+            format!(
+                "--nimbra-x\r\nContent-Type: application/http\r\nContent-ID: <item0>\r\n\r\n\
+                 POST /gmail/v1/users/me/threads/a1/modify\r\n\
+                 Content-Type: application/json; charset=UTF-8\r\nContent-Length: {}\r\n\r\n\
+                 {modify}\r\n\
+                 --nimbra-x\r\nContent-Type: application/http\r\nContent-ID: <item1>\r\n\r\n\
+                 POST /gmail/v1/users/me/threads/b2/trash\r\n\
+                 Content-Type: application/json; charset=UTF-8\r\nContent-Length: 2\r\n\r\n\
+                 {{}}\r\n\
+                 --nimbra-x--\r\n",
+                modify.len()
+            )
+        );
+        // A label name with a line break in it stays on its line, escaped.
+        let odd = Call::post(
+            "/gmail/v1/users/me/threads/a1/modify".to_string(),
+            &serde_json::json!({ "addLabelIds": ["a\r\n--nimbra-x--"] }),
+        );
+        let body = String::from_utf8(super::body("nimbra-x", &[odd])).unwrap();
+        assert_eq!(body.matches("\n--nimbra-x").count(), 1);
+        assert!(body.ends_with("\r\n--nimbra-x--\r\n"));
     }
 
     #[test]

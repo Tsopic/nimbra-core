@@ -42,6 +42,28 @@ of it. Only the iOS app uses push: the Mac app's sign-ins ask for what they alwa
     (`PATCH`) with that subscription's own `clientState`, or ends it and makes a new one when it
     is gone or its `clientState` is not kept. Disabling forgets it at the server, then deletes it
     at Graph. Removing the account forgets every `clientState` it had.
+  - **Every folder.** While `Preferences.notifyAllFolders` is on, the account is registered with
+    `folders: "all"`, so new mail filed in the user's own folders and labels is pushed too. After
+    changing it, call `renewPush` for each pushed account.
+    - Gmail keeps one watch per address, shared by every device registered for it, so the
+      server's answer to `POST /v1/accounts` (`{"watch": "inbox" | "all"}`; an older server's
+      204 is the inbox) says what it must cover. The watch is made first for what this device
+      asks (the server takes its expiry), and again when the answer differs: `"all"` is labels
+      `SENT`, `DRAFT`, `SPAM`, `TRASH`, `exclude` (`Client::watch_all`), `"inbox"` the inbox's.
+      Pushes are the usual Gmail ones; `checkForChanges` finds what is new outside the inbox
+      (`newUnreadElsewhere`). Disabling does not narrow the watch for the devices left: their
+      next renewal does.
+    - Microsoft gets a second subscription beside the inbox's, to
+      `me/messages?$filter=isRead eq false` (or `me/messages` when Graph refuses the filter),
+      with its own `clientState`, registered with `folders: "all"`. The server cannot tell which
+      folder a message is in, so its pushes are silent wakes (`"p":"f"`): the app calls
+      `checkForChanges` and notifies only `newUnreadElsewhere` (the inbox's came as alerts).
+      Renewing renews it, makes it when it is missing or gone, or, back to the inbox, forgets it
+      at the server and deletes it at Graph; one that could not be renewed for now (offline,
+      rate limited) stays, with its old end the registration's. When it cannot be made, the inbox
+      push stands and the registration says so (`allFolders` false). `disablePush` ends both.
+    - `PushRegistration.allFolders` says what is covered now; `foldersSubscriptionId` is the
+      second subscription. Keep both with the rest of the registration.
   - An account with its own IMAP servers answers `Unsupported`.
   - The server's 403 (it could not confirm with Google or Microsoft that the account is this
     sign-in's) is a plain `Failed` that says so: trying the same again does not help. Its 502

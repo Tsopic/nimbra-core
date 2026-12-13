@@ -53,15 +53,20 @@ impl Client {
         Ok(emails)
     }
 
-    /// Each thread's row, in the order given: `None` for a thread the server no longer
-    /// has. Blocking (network: a request per part the server's limits allow).
-    pub(super) fn rows_of(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
-        for id in ids {
-            checked(id, "thread")?;
+    /// Each thread's messages by thread id (ids already `checked`), as the thread lists
+    /// them; a thread the server no longer has is not there, or has none. Learns their
+    /// threads. Blocking (network: a request per part the server's limits allow, two when
+    /// the threads have more messages than one `Email/get` takes).
+    pub(super) fn threads_emails(
+        &self,
+        ids: &[String],
+        properties: &[&str],
+    ) -> Result<HashMap<String, Vec<Email>>> {
+        let mut found: HashMap<String, Vec<Email>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(found);
         }
         let session = self.session()?;
-        let mailboxes = self.mailboxes()?;
-        let mut found: HashMap<String, Vec<Email>> = HashMap::new();
         for part in ids.chunks(session.limits.get.max(1)) {
             let mut batch = Batch::new();
             let threads = batch.add(
@@ -72,17 +77,20 @@ impl Client {
                 "Email/get",
                 json!({ "accountId": session.account_id,
                     "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
-                    "properties": ROW }),
+                    "properties": properties }),
             );
             let answers = self.call(&batch)?;
             let listed = answers.of(&threads, "Thread/get")?;
             let emails = match answers.of(&emails, "Email/get") {
                 Ok(answer) => emails_in(answer),
                 Err(error) if refused_for(&error, "requestTooLarge") => {
-                    self.emails(&thread_emails(listed), ROW)?
+                    self.emails(&thread_emails(listed), properties)?
                 }
                 Err(error) => return Err(error),
             };
+            self.learn(&emails);
+            // Each message goes with the thread that lists it.
+            let mut owner: HashMap<String, String> = HashMap::new();
             for thread in listed
                 .get("list")
                 .and_then(Value::as_array)
@@ -91,16 +99,28 @@ impl Client {
             {
                 if let Some(id) = thread.get("id").and_then(Value::as_str) {
                     found.entry(id.to_string()).or_default();
+                    for email in ids_in(thread, "emailIds") {
+                        owner.insert(email, id.to_string());
+                    }
                 }
             }
-            self.learn(&emails);
             for email in emails {
-                found
-                    .entry(email.thread_id.clone())
-                    .or_default()
-                    .push(email);
+                if let Some(list) = owner.get(&email.id).and_then(|t| found.get_mut(t)) {
+                    list.push(email);
+                }
             }
         }
+        Ok(found)
+    }
+
+    /// Each thread's row, in the order given: `None` for a thread the server no longer
+    /// has. Blocking (network: a request per part the server's limits allow).
+    pub(super) fn rows_of(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
+        for id in ids {
+            checked(id, "thread")?;
+        }
+        let mailboxes = self.mailboxes()?;
+        let found = self.threads_emails(ids, ROW)?;
         let receiver = self.receiver();
         Ok(ids
             .iter()

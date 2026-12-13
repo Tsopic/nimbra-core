@@ -327,10 +327,19 @@ impl Mailboxes {
                 and(Vec::new(), &out)
             }
             View::AllMail => and(Vec::new(), &away),
-            View::Search => match search_filter(label_id.unwrap_or_default())? {
-                Some(words) => and(vec![words], &away),
-                None => None,
-            },
+            // `in:anywhere` looks in Spam and Trash too.
+            View::Search => {
+                let query = label_id.unwrap_or_default();
+                let left_out = if crate::mail::searches_anywhere(query) {
+                    self.hidden()
+                } else {
+                    away
+                };
+                match search_filter(query)? {
+                    Some(words) => and(vec![words], &left_out),
+                    None => None,
+                }
+            }
             View::Updates
             | View::Promotions
             | View::Social

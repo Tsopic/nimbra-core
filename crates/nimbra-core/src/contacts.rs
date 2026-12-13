@@ -711,6 +711,9 @@ impl<P: Provider> Provider for Learning<P> {
     fn change(&self, id: &str, change: Change) -> Result<()> {
         self.inner.change(id, change)
     }
+    fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        self.inner.change_many(ids, change)
+    }
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
         self.inner.draft_for_thread(thread_id)
     }
@@ -775,6 +778,18 @@ impl<P: Provider> Provider for Learning<P> {
     fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
         self.inner.relabel(id, add, remove)
     }
+    fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        self.inner.relabel_many(ids, add, remove)
+    }
+    fn inbox_threads_with(&self, label_id: &str, limit: usize) -> Result<Vec<Summary>> {
+        self.inner.inbox_threads_with(label_id, limit)
+    }
+    fn keeps_label_colors(&self) -> bool {
+        self.inner.keeps_label_colors()
+    }
+    fn set_label_color(&self, id: &str, color: Option<&str>) -> Result<()> {
+        self.inner.set_label_color(id, color)
+    }
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
         self.inner.counts(label_ids)
     }
@@ -794,6 +809,41 @@ impl<P: Provider> Provider for Learning<P> {
 
 #[cfg(test)]
 mod tests {
+    /// Every method of `Provider` goes through `Learning` to the connection it wraps. One
+    /// it left to the trait's default answered for every kind of account the same way:
+    /// a selection went one thread at a time, and Gmail's label colours never showed.
+    #[test]
+    fn learning_passes_every_provider_method_on() {
+        let methods = |source: &str, start: &str, end: &str| -> Vec<String> {
+            let from = source.find(start).expect("start");
+            let to = from + source[from..].find(end).expect("end");
+            source[from..to]
+                .lines()
+                .filter_map(|line| line.strip_prefix("    fn "))
+                .map(|rest| rest.split(['(', '<']).next().unwrap().to_string())
+                .collect()
+        };
+        let trait_methods = methods(
+            include_str!("mail.rs"),
+            "pub trait Provider: Send + Sync {",
+            "\npub type Client = dyn Provider;",
+        );
+        let passed_on = methods(
+            include_str!("contacts.rs"),
+            "impl<P: Provider> Provider for Learning<P> {",
+            "\n}\n",
+        );
+        assert!(trait_methods.len() > 40, "the trait was read");
+        let missing: Vec<&String> = trait_methods
+            .iter()
+            .filter(|m| !passed_on.contains(m))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "Learning leaves these to the default: {missing:?}"
+        );
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

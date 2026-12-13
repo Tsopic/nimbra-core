@@ -904,7 +904,7 @@ impl Settings {
 
     /// Whether a message from `address`, of this `authenticity`, shows its remote images:
     /// every message's do with `load_images` on, else those of senders in `images_from`
-    /// that passed DMARC (`remote_images::trusted`).
+    /// (`remote_images::trusted`: never for mail that failed DMARC).
     pub fn loads_images_from(
         &self,
         address: &str,
@@ -2571,7 +2571,7 @@ mod tests {
 
     #[test]
     fn senders_whose_images_always_load() {
-        use crate::mail::Authenticity::{Fail, Pass};
+        use crate::mail::Authenticity::{Fail, Pass, Unknown};
         let mut settings = Settings {
             load_images: false,
             ..Settings::default()
@@ -2592,9 +2592,12 @@ mod tests {
         assert_eq!(settings.images_from, ["news@shop.com"]);
         assert!(settings.loads_images_from("news@shop.com", Pass));
         assert!(!settings.loads_images_from("news@shop.com", Fail));
+        // An address counts for mail that couldn't be checked too; a domain doesn't.
+        assert!(settings.loads_images_from("news@shop.com", Unknown));
         assert!(!settings.loads_images_from("deals@shop.com", Pass));
         settings.always_load_images("x@work.org", true);
         assert!(settings.loads_images_from("anyone@work.org", Pass));
+        assert!(!settings.loads_images_from("anyone@work.org", Unknown));
         settings.forget_images_from("WORK.org");
         assert_eq!(settings.images_from, ["news@shop.com"]);
         settings.always_load_images("x@shop.com", true);

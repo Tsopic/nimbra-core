@@ -359,6 +359,43 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
+/// One failure, given to each thread of a batch it ended (`Provider::change_many`): the
+/// first gets the error itself, the others the same message, still marked `Offline` or
+/// `RateLimited` where it was, which is what callers look for.
+pub(crate) struct Errors {
+    first: Option<anyhow::Error>,
+    message: String,
+    offline: bool,
+    limited: bool,
+}
+
+impl Errors {
+    /// The error itself goes to the first thread asked for.
+    pub(crate) fn new(error: anyhow::Error) -> Self {
+        Self {
+            message: format!("{error:#}"),
+            offline: error.chain().any(|c| c.is::<Offline>()),
+            limited: error.chain().any(|c| c.is::<RateLimited>()),
+            first: Some(error),
+        }
+    }
+
+    /// The next thread's error.
+    pub(crate) fn next(&mut self) -> anyhow::Error {
+        if let Some(error) = self.first.take() {
+            return error;
+        }
+        let again = anyhow::anyhow!("{}", self.message);
+        if self.offline {
+            again.context(Offline)
+        } else if self.limited {
+            again.context(RateLimited)
+        } else {
+            again
+        }
+    }
+}
+
 /// An error the server answered with: Gmail's API, or one the engine tells the same way
 /// for any account (`gone`, for what is not on the server any more).
 #[derive(Debug)]
@@ -1294,10 +1331,14 @@ fn is_format(c: char) -> bool {
     )
 }
 
-/// Larger HTML bodies stay in the native reader only, and only this much of one is read.
-pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// The largest HTML body shown in the web view: reports with big tables, inline CSS and
+/// SVG run to several megabytes. Larger ones stay in the native reader only.
+pub const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
+/// How much of an HTML body is read natively (text, styled blocks, previews): the web view
+/// shows the rest.
+pub const MAX_READ_HTML_BYTES: usize = 2 * 1024 * 1024;
 /// How much embedded images (`cid:` links) may add to a message's HTML.
-pub const INLINE_IMAGE_BUDGET: usize = 6 * 1024 * 1024;
+pub const INLINE_IMAGE_BUDGET: usize = 24 * 1024 * 1024;
 
 /// At most `max` bytes of `text`, cut at a character boundary.
 pub fn prefix(text: &str, max: usize) -> &str {
@@ -1475,6 +1516,17 @@ pub(crate) fn with_address(word: &str) -> Option<Result<&str>> {
         searchable_address(value.trim_matches('"'))
             .ok_or_else(|| anyhow!("Search with: for one email address.")),
     )
+}
+
+/// Gmail's word for a search that looks everywhere, Trash and Spam too.
+pub const ANYWHERE: &str = "in:anywhere";
+
+/// Whether a search looks in Trash and Spam too: it has Gmail's `in:anywhere` (any case).
+/// Gmail reads the word itself; IMAP and JMAP search their Trash and Junk for it.
+pub fn searches_anywhere(query: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|word| word.eq_ignore_ascii_case(ANYWHERE))
 }
 
 /// A search for Gmail (its API or X-GM-RAW): the words as typed, each `with:` word outside
@@ -2029,6 +2081,13 @@ pub trait Provider: Send + Sync {
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>>;
     /// Archives, trashes, stars, marks read… a thread.
     fn change(&self, id: &str, change: Change) -> Result<()>;
+    /// `change` for many threads at once: one result for each id, in order, each thread
+    /// named once. Servers that can send it in a few requests (IMAP's UID sets) do; the
+    /// others go one thread at a time. Callers send a few hundred at most, so a batch that
+    /// fails costs little to send again. Blocking (network).
+    fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        ids.iter().map(|id| self.change(id, change)).collect()
+    }
     /// The draft in a thread (Drafts lists threads). Fails with [`DraftGone`] when the
     /// account's Drafts has none for it.
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft>;
@@ -2126,6 +2185,10 @@ pub trait Provider: Send + Sync {
     fn remove_label(&self, id: &str, label_id: &str) -> Result<()>;
     /// Adds and removes labels in one change (a move: add the label, leave the inbox).
     fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()>;
+    /// `relabel` for many threads at once, as `change_many`. Blocking (network).
+    fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        ids.iter().map(|id| self.relabel(id, add, remove)).collect()
+    }
     /// Unread and total threads for these label ids (for the sidebar).
     fn counts(&self, label_ids: &[String]) -> std::collections::HashMap<String, (u32, u32)>;
     /// Unread conversations in the user's own folders or labels that are not also in the
@@ -2446,6 +2509,17 @@ mod references_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_anywhere_is_one_word_in_any_case() {
+        assert!(searches_anywhere("x11 in:anywhere"));
+        assert!(searches_anywhere("IN:Anywhere"));
+        assert!(!searches_anywhere("x11"));
+        assert!(!searches_anywhere("in:trash x11"));
+        assert!(!searches_anywhere("\"in:anywhere-else\""));
+        // Gmail reads it itself: it goes as typed.
+        assert_eq!(gmail_query("x11 in:anywhere").unwrap(), "x11 in:anywhere");
+    }
 
     #[test]
     fn pictures_in_the_html_go_as_inline_parts_and_read_back() {

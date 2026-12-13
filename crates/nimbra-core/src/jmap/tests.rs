@@ -450,6 +450,21 @@ fn mailboxes_are_filters_and_searches_leave_out_spam_trash_and_hidden() {
         .unwrap();
     assert_eq!(search["operator"], "AND");
     assert_eq!(search["conditions"][0], json!({ "from": "ana" }));
+    assert_eq!(
+        search["conditions"][1],
+        json!({ "operator": "NOT", "conditions": [
+            { "inMailbox": "sch" }, { "inMailbox": "j" }, { "inMailbox": "t" }] })
+    );
+    // `in:anywhere` looks in Spam and Trash too; the hidden ones stay out.
+    let anywhere = mailboxes
+        .filter(View::Search, Some("from:ana IN:anywhere"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(anywhere["conditions"][0], json!({ "from": "ana" }));
+    assert_eq!(
+        anywhere["conditions"][1],
+        json!({ "operator": "NOT", "conditions": [{ "inMailbox": "sch" }] })
+    );
 }
 
 #[test]
@@ -919,6 +934,135 @@ fn trash_and_spam_remember_where_mail_was_and_put_it_back() {
     let lost = fake.model().emails[&lost].thread.clone();
     client.change(&lost, Change::Untrash).unwrap();
     assert_eq!(mailboxes_of(&fake, &lost), [["Inbox"]]);
+}
+
+/// The method calls of the requests made since `before` of them.
+fn requests_since(fake: &Fake, before: usize) -> Vec<Vec<String>> {
+    fake.requests()[before..].iter().map(names).collect()
+}
+
+#[test]
+fn a_selection_is_read_in_one_request_and_changed_in_one_more() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    let client = fake.client();
+    let work = client.create_label("Work").unwrap();
+    client.add_label(&ana, &work.id).unwrap();
+    let all = vec![ana.clone(), ben.clone(), cleo.clone()];
+    let before = fake.requests().len();
+    let results = client.change_many(&all, Change::Trash);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(
+        requests_since(&fake, before),
+        [vec!["Thread/get", "Email/get"], vec!["Email/set"]]
+    );
+    let set = &fake.requests()[before + 1][0][1]["update"];
+    assert_eq!(
+        set.as_object().unwrap().len(),
+        4,
+        "every message of the three"
+    );
+    for thread in &all {
+        assert!(mailboxes_of(&fake, thread).iter().all(|m| m == &["Trash"]));
+    }
+    // Where each was is remembered, as one at a time.
+    let results = client.change_many(&all, Change::Untrash);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    for mut boxes in mailboxes_of(&fake, &ana) {
+        boxes.sort();
+        assert_eq!(boxes, ["Inbox", "Work"]);
+    }
+    assert_eq!(mailboxes_of(&fake, &ben), [["Inbox"]]);
+    // A move to a label, for many.
+    let before = fake.requests().len();
+    let moved = client.relabel_many(&all[1..], &[work.id.as_str()], &["INBOX"]);
+    assert!(moved.iter().all(Result::is_ok), "{moved:?}");
+    assert_eq!(requests_since(&fake, before).len(), 2);
+    assert_eq!(mailboxes_of(&fake, &ben), [["Work"]]);
+    assert_eq!(mailboxes_of(&fake, &cleo), [["Work"]]);
+    // Nothing to change: nothing sent past the read.
+    let before = fake.requests().len();
+    let again = client.relabel_many(&all[1..], &[work.id.as_str()], &["INBOX"]);
+    assert!(again.iter().all(Result::is_ok));
+    assert_eq!(
+        requests_since(&fake, before),
+        [vec!["Thread/get", "Email/get"]]
+    );
+}
+
+#[test]
+fn each_thread_of_a_selection_fails_alone() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    let client = fake.client();
+    {
+        let mut model = fake.model();
+        let ana_first = model.thread_ids_for_test(&ana)[0].clone();
+        model
+            .refuse_update
+            .insert(ana_first, "forbidden".to_string());
+        // Ben's message goes between the read and the change.
+        let ben_only = model.thread_ids_for_test(&ben)[0].clone();
+        model.refuse_update.insert(ben_only, "notFound".to_string());
+    }
+    let ids = vec![
+        ana.clone(),
+        "Tnothere".to_string(),
+        ben.clone(),
+        "not an id!".to_string(),
+        cleo.clone(),
+    ];
+    let results = client.change_many(&ids, Change::Star);
+    assert_eq!(results.len(), ids.len());
+    let text = |at: usize| format!("{:#}", results[at].as_ref().unwrap_err());
+    assert_eq!(text(0), "The mail server refused that: Not today.");
+    // The same words as for one thread alone.
+    let alone = client.change(&ana, Change::Star).unwrap_err();
+    assert_eq!(format!("{alone:#}"), text(0));
+    assert!(crate::mail::is_gone(results[1].as_ref().unwrap_err()));
+    assert!(crate::mail::is_gone(results[2].as_ref().unwrap_err()));
+    assert_eq!(text(3), "unexpected thread id");
+    assert!(results[4].is_ok());
+    assert!(keywords_of(&fake, &cleo)[0].contains(&"$flagged".to_string()));
+}
+
+#[test]
+fn a_selection_past_the_servers_limits_goes_in_parts_and_a_failed_request_fails_each() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    fake.model().max_set = 1;
+    let client = fake.client();
+    let all = vec![ana.clone(), ben.clone(), cleo.clone()];
+    client.labels().unwrap();
+    let before = fake.requests().len();
+    let results = client.change_many(&all, Change::MarkUnread);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    // Cleo's is the only one read: one patch.
+    assert_eq!(
+        requests_since(&fake, before),
+        [vec!["Thread/get", "Email/get"], vec!["Email/set"]]
+    );
+    let results = client.change_many(&all, Change::MarkRead);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(
+        requests_since(&fake, before)[3],
+        ["Email/set", "Email/set", "Email/set", "Email/set"]
+    );
+    for thread in &all {
+        assert!(
+            keywords_of(&fake, thread)
+                .iter()
+                .all(|k| k.contains(&"$seen".to_string()))
+        );
+    }
+    fake.model().trouble = Some(Trouble::Status(429));
+    let results = client.change_many(&all, Change::Archive);
+    assert_eq!(results.len(), 3);
+    for result in &results {
+        let error = result.as_ref().unwrap_err();
+        assert!(error.is::<crate::mail::RateLimited>(), "{error:#}");
+    }
+    assert!(mailboxes_of(&fake, &ben).iter().all(|m| m == &["Inbox"]));
 }
 
 #[test]

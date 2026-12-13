@@ -18,9 +18,10 @@ with a key kept there, and nothing secret is logged or put into an error.
 | Path | What |
 | --- | --- |
 | `crates/nimbra-core` | The engine: the mail model and the `Provider` interface (`mail.rs`), the providers (Gmail, Microsoft, IMAP and SMTP), the encrypted store and the mailboxes kept in it, sending, snooze, signatures, suggestions and Apple Contacts (handed over by the app), and the shared preferences. Its `lib.rs` lists every module with what it does. |
-| `crates/nimbra-ffi` | The engine for Swift, through [UniFFI](https://mozilla.github.io/uniffi-rs): one `Engine` object, a `SecretStore` the app implements, and a few free functions. |
+| `crates/nimbra-ffi` | The engine for Swift and Kotlin, through [UniFFI](https://mozilla.github.io/uniffi-rs): one `Engine` object, a `SecretStore` the app implements, and a few free functions. |
 | `Package.swift`, `Sources/NimbraCore` | The Swift package iOS uses: the generated Swift API (kept in git, never edited by hand) over `NimbraFFI.xcframework`. |
 | `scripts/build-ios-core.sh` | Builds the XCFramework (iPhone and Apple silicon simulator) and generates the Swift API. |
+| `scripts/build-android-core.sh`, `android/kotlin` | Builds the shared libraries for Android (arm64-v8a, x86_64) and generates the Kotlin API (kept in git, never edited by hand). |
 | `scripts/release` | Releases a version: checks, the XCFramework zip, `Package.swift`, the tag and the GitHub Release. |
 | `docs/testing.md` | The live IMAP and SMTP tests against local servers. |
 | `docs/swift.md` | The engine in Swift: setting it up in the app, and every call by area. |
@@ -57,6 +58,9 @@ they have always been (`~/Library/Application Support/Nimbra`).
 
 **iOS** ([ios](https://github.com/nimbra-mail/ios)) depends on the Swift package by this repo's URL and an exact version; SwiftPM takes the release's prebuilt XCFramework, so the app builds without Rust. [The engine in Swift](docs/swift.md) has the setup and every call, by area.
 
+**Android** ([android](https://github.com/nimbra-mail/android)) downloads the release's `NimbraCoreAndroid.zip` (the
+shared libraries and the Kotlin API) at a pinned version and checksum, so it too builds without Rust.
+
 ## Building for iOS
 
 Needs Xcode and rustup with the iOS targets:
@@ -69,6 +73,20 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim   # once
 This writes `NimbraFFI.xcframework` (not in git) and `Sources/NimbraCore/NimbraCore.swift` (in git, so a change to
 the API shows in review: commit it with the Rust change). `Package.swift` uses the local XCFramework when it is
 there.
+
+## Building for Android
+
+Needs the Android NDK (Android Studio's SDK Manager, or `ANDROID_NDK_HOME`), cargo-ndk and rustup with the Android
+targets:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android   # once
+cargo install cargo-ndk                                        # once
+./scripts/build-android-core.sh
+```
+
+This writes `android/jniLibs` (not in git) and `android/kotlin/com/riangle/nimbra/core/nimbra_ffi.kt` (in git: commit
+it with the Rust change, as the Swift API). The Android app's `scripts/local-core.sh on` builds against it.
 
 ## Releasing
 

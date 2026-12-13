@@ -65,17 +65,29 @@ pub enum PushProvider {
     Graph,
 }
 
-/// An account's push, as the app keeps it: renew it (`renew_push`) before
+/// An account's push, as the app keeps it (every field): renew it (`renew_push`) before
 /// `expires_at_ms`, and hand it to `disable_push`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PushRegistration {
     pub provider: PushProvider,
-    /// When the provider stops telling the server (Unix ms): within a week.
+    /// When the provider stops telling the server (Unix ms): within a week. With two
+    /// Microsoft subscriptions, the earlier end.
     pub expires_at_ms: i64,
     /// Gmail: the history id the watch started at (a cursor for `check_for_changes`).
     pub cursor: Option<String>,
-    /// Microsoft: Graph's subscription id.
+    /// Microsoft: Graph's subscription id (the inbox's).
     pub subscription_id: Option<String>,
+    /// Whether the push covers every folder now, not only the inbox. Gmail: what the
+    /// address's one watch covers, as the push server asked (every folder when any device
+    /// registered for the address wants it). Microsoft: while there is a
+    /// `folders_subscription_id`. False although Preferences notify about all folders when
+    /// that subscription could not be made: the next `renew_push` tries again.
+    #[uniffi(default = false)]
+    pub all_folders: bool,
+    /// Microsoft, with every folder: the second Graph subscription's id (to the whole
+    /// mailbox, whose pushes are silent wakes, `"p":"f"`).
+    #[uniffi(default = None)]
+    pub folders_subscription_id: Option<String>,
 }
 
 impl From<push::Registration> for PushRegistration {
@@ -88,6 +100,8 @@ impl From<push::Registration> for PushRegistration {
             expires_at_ms: registration.expires_at_ms,
             cursor: registration.cursor,
             subscription_id: registration.subscription_id,
+            all_folders: registration.folders == push::Folders::All,
+            folders_subscription_id: registration.folders_subscription_id,
         }
     }
 }
@@ -134,6 +148,12 @@ impl From<&PushRegistration> for push::Registration {
             expires_at_ms: registration.expires_at_ms,
             cursor: registration.cursor.clone(),
             subscription_id: registration.subscription_id.clone(),
+            folders: if registration.all_folders {
+                push::Folders::All
+            } else {
+                push::Folders::Inbox
+            },
+            folders_subscription_id: registration.folders_subscription_id.clone(),
         }
     }
 }
@@ -231,10 +251,15 @@ impl Engine {
     /// Pushes the account's new inbox mail to this device: Gmail watches the inbox for the
     /// target's topic, or Microsoft Graph is subscribed to it, and the push server is told
     /// which device to push to (proving the account with an access token, which it drops:
-    /// for Gmail one good only for the address, for Microsoft the `Mail.Read` one). Pass the
-    /// registration kept for the account as `existing`, if there is one: it is ended first
-    /// (at the server, and a Graph subscription at Graph, best effort), so no old one stays
-    /// alive. Keep what it answers. `NeedsConsent` when the sign-in was made before the app
+    /// for Gmail one good only for the address, for Microsoft the `Mail.Read` one). While
+    /// Preferences notify about all folders (`notify_all_folders`), new mail filed in the
+    /// user's own folders and labels is pushed too: Gmail's watch covers the whole mailbox
+    /// but Sent, Drafts, Spam and Trash, and Microsoft gets a second subscription, to the
+    /// whole mailbox, whose pushes are silent wakes (`"p":"f"`). After changing that
+    /// preference, call `renew_push` for each pushed account. Pass the registration kept
+    /// for the account as `existing`, if there is one: it is ended first (at the server,
+    /// and Graph subscriptions at Graph, best effort), so no old one stays alive. Keep what
+    /// it answers. `NeedsConsent` when the sign-in was made before the app
     /// asked for push (sign in again), `Unsupported` for an account with its own IMAP
     /// servers, `UnknownDevice` when the device is not registered (`register_push_device`),
     /// `DeviceRejected` when its key was refused (make a new device id and secret).
@@ -249,9 +274,11 @@ impl Engine {
     }
 
     /// Renews an account's push before it ends (`registration.expires_at_ms`, or when a
-    /// renew push comes in): the Gmail watch is made again, the Graph subscription made to
-    /// last longer (or anew when it is gone), and the server told. Keep what it answers.
-    /// Network (Google or Microsoft, then the push server).
+    /// renew push comes in), and after Preferences' `notify_all_folders` changed: the Gmail
+    /// watch is made again for what the push server asks, the Graph subscriptions made to
+    /// last longer (or anew when gone), the all-folders one made or ended as the preference
+    /// says, and the server told. Keep what it answers. Network (Google or Microsoft, then
+    /// the push server).
     pub fn renew_push(
         &self,
         account_id: String,
@@ -264,8 +291,8 @@ impl Engine {
     /// Stops pushing the account to this device: call it before `remove_account` and when
     /// the user turns its notifications off. The server forgets it first (that needs no
     /// sign-in); then Gmail stops watching when no device is left for the address, or the
-    /// Graph subscription is ended, when the account can still be reached. Network (the
-    /// push server, then Google or Microsoft).
+    /// Graph subscriptions (the inbox's and the all-folders one) are ended, when the account
+    /// can still be reached. Network (the push server, then Google or Microsoft).
     pub fn disable_push(
         &self,
         account_id: String,
@@ -293,6 +320,9 @@ impl Engine {
                     .microsoft()
                     .ok()
                     .and_then(|config| microsoft_tokens(config, &account.id).ok());
+                if let Some(every) = registration.folders_subscription_id.as_deref() {
+                    push::disable_graph(&device, tokens.as_ref(), &account.id, every)?;
+                }
                 push::disable_graph(&device, tokens.as_ref(), &account.id, id)?;
             }
         }
@@ -316,6 +346,11 @@ impl Engine {
         let device = device(&target.server)?;
         let named = |error: anyhow::Error| NimbraError::from(error).for_account(&account.id);
         let kept: Option<push::Registration> = kept.map(Into::into);
+        let folders = if self.preferences().notify_all_folders {
+            push::Folders::All
+        } else {
+            push::Folders::Inbox
+        };
         let registration = match kind_of(&account) {
             AccountKind::Gmail => {
                 let client = gmail_client(self.google()?, &account.id)?;
@@ -327,6 +362,7 @@ impl Engine {
                     &account.email,
                     &target.gmail_topic,
                     &target.hint,
+                    folders,
                     existing,
                 )
                 .map_err(named)?
@@ -336,14 +372,10 @@ impl Engine {
                 let existing = kept
                     .as_ref()
                     .filter(|kept| kept.provider == push::Provider::Graph);
-                let renewing = existing
-                    .filter(|_| renew)
-                    .and_then(|kept| kept.subscription_id.as_deref());
-                match renewing {
-                    Some(id) => push::renew_graph(&device, &tokens, &account.id, &target.hint, id),
-                    None => {
-                        push::enable_graph(&device, &tokens, &account.id, &target.hint, existing)
-                    }
+                let (id, hint) = (&account.id, &target.hint);
+                match existing.filter(|_| renew) {
+                    Some(kept) => push::renew_graph(&device, &tokens, id, hint, folders, kept),
+                    None => push::enable_graph(&device, &tokens, id, hint, folders, existing),
                 }
                 .map_err(named)?
             }
@@ -601,6 +633,31 @@ mod tests {
         };
         assert_eq!(message, push::ProofFailed.to_string());
         assert!(!message.to_lowercase().contains("try again"));
+    }
+
+    #[test]
+    fn a_registration_keeps_its_folders_across_the_bridge() {
+        let kept = PushRegistration {
+            provider: PushProvider::Graph,
+            expires_at_ms: 42,
+            cursor: None,
+            subscription_id: Some("s1".into()),
+            all_folders: true,
+            folders_subscription_id: Some("s2".into()),
+        };
+        let core: push::Registration = (&kept).into();
+        assert_eq!(core.folders, push::Folders::All);
+        assert_eq!(core.folders_subscription_id.as_deref(), Some("s2"));
+        assert_eq!(PushRegistration::from(core), kept);
+        let inbox = PushRegistration {
+            all_folders: false,
+            folders_subscription_id: None,
+            ..kept
+        };
+        assert_eq!(
+            push::Registration::from(&inbox).folders,
+            push::Folders::Inbox
+        );
     }
 
     #[test]

@@ -71,6 +71,15 @@ pub struct Account {
     /// signatures yet (`import_gmail_signature` with the account's address).
     #[uniffi(default = false)]
     pub gmail_signature: bool,
+    /// What the user calls the account ("Work"), shown instead of its address where
+    /// accounts are listed; empty shows the address. Never sent: mail goes out with the
+    /// account's name. Set with `set_account_nickname`.
+    #[uniffi(default = "")]
+    pub nickname: String,
+    /// The account's colour (`#rrggbb`, one of `color_palette()`), which tints what is
+    /// selected while it is shown; `None` for the app's own. Set with `set_account_color`.
+    #[uniffi(default = None)]
+    pub color: Option<String>,
 }
 
 /// Another address an account sends from. Mail from it carries it (and its name) in From;
@@ -247,6 +256,19 @@ pub enum Mailbox {
 pub struct Label {
     pub id: String,
     pub name: String,
+    /// Its colour (`#rrggbb`), as the Mac shows it: picked on this device, else as the
+    /// server keeps it (Gmail's labels). `None` for none. Set with `set_label_color`.
+    #[uniffi(default = None)]
+    pub color: Option<String>,
+}
+
+/// One colour an account or a label can be given (`color_palette`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PaletteColor {
+    /// Its name in English, for accessibility ("Red").
+    pub name: String,
+    /// `#rrggbb`, in lower case.
+    pub hex: String,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -321,6 +343,10 @@ pub struct MailboxEntry {
     pub section: MailboxSection,
     /// A label's name; `None` for the mailboxes every account has.
     pub name: Option<String>,
+    /// A label's colour, as `Label::color`; `None` for none and for the mailboxes every
+    /// account has.
+    #[uniffi(default = None)]
+    pub color: Option<String>,
 }
 
 /// Every account's mailbox (All inboxes: every account's inbox), newest first.
@@ -352,6 +378,12 @@ pub struct SyncResult {
     pub notify: bool,
     /// The cursor given was too old: list the mailboxes afresh.
     pub expired: bool,
+    /// Threads that got a new unread message in one of the user's own folders or labels
+    /// and not in the inbox, without blocked senders': only while Preferences notify about
+    /// all folders (`notify_all_folders`), else empty. Not in the inbox or All inboxes;
+    /// `named` and `more_new` count them with the inbox's.
+    #[uniffi(default = [])]
+    pub new_unread_elsewhere: Vec<String>,
 }
 
 // ------------------------------------------------------------------ reading
@@ -457,6 +489,31 @@ pub struct MailMessage {
     /// would show, all do.
     #[uniffi(default = None)]
     pub bin: Option<MessageBin>,
+    /// Not read yet: no copy of it that arrived is (the account's own Sent or Drafts copy
+    /// never is), so a conversation opens on its unread messages, as on the Mac. From
+    /// `cached_thread`, as last read: an older message as it was then, the latest as its
+    /// row says (the row is unread and it is not the account's own copy).
+    #[uniffi(default = false)]
+    pub unread: bool,
+}
+
+/// Whether a draft being edited is still there (`Engine::draft_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DraftState {
+    /// Still in Drafts.
+    Saved,
+    /// Gone from Drafts: discarded or trashed elsewhere.
+    Deleted,
+    /// Gone from Drafts, and a message was sent in its thread since its last save.
+    SentElsewhere,
+}
+
+/// What one account takes on this device (`Engine::storage`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AccountStorage {
+    pub account_id: String,
+    /// Bytes on disk.
+    pub bytes: u64,
 }
 
 /// Where a message is set aside (`MailMessage::bin`).
@@ -681,6 +738,18 @@ pub enum ActionOutcome {
     Queued,
 }
 
+/// What became of one thread of an action on many (`Engine::apply_many`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ThreadOutcome {
+    Done,
+    /// Offline: it waits on the device and is made once the server can be reached.
+    Queued,
+    /// Not made, and not waiting: the thread is gone, say. Why, to show.
+    Failed {
+        reason: String,
+    },
+}
+
 /// What became of a message handed to the server (`OutgoingSend::deliver`).
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum SendOutcome {
@@ -830,6 +899,18 @@ pub struct Preferences {
     pub text_size: TextSize,
     /// Picture lookups ask 1.1.1.1 over HTTPS.
     pub secure_dns: bool,
+    /// The app icon's count also counts unread mail in the user's own folders and labels,
+    /// not only the inboxes' (`badge_count`, kept up with `count_unread_elsewhere`).
+    #[uniffi(default = false)]
+    pub badge_all_folders: bool,
+    /// New mail in the user's own folders and labels notifies too, not only the inboxes'
+    /// (`SyncResult::new_unread_elsewhere`).
+    #[uniffi(default = false)]
+    pub notify_all_folders: bool,
+    /// The reader (the native view) shows the images in mail. Off, it leaves every image
+    /// out and fetches none, for plain reading.
+    #[uniffi(default = true)]
+    pub reader_images: bool,
 }
 
 /// The size of mail text in the reader, from smallest to largest. The Mac draws them at
@@ -1245,6 +1326,7 @@ impl MailMessage {
             authenticity: header.authenticity.into(),
             own_copy: header.own_copy,
             bin: header.bin.map(Into::into),
+            unread: false,
         }
     }
 }
@@ -1268,6 +1350,13 @@ impl From<&listing::Row> for MailThread {
                 };
                 let mut message = MailMessage::kept(&e.header, &sender, snippet, &e.blocks);
                 message.html = e.html.clone();
+                // An older message keeps whether it was unread (it opens expanded); the
+                // latest is kept with the row, whose unread is the thread's.
+                message.unread = if e.header == row.header {
+                    row.unread && !e.header.own_copy
+                } else {
+                    e.expanded
+                };
                 message
             })
             .collect();
@@ -1279,10 +1368,13 @@ impl From<&listing::Row> for MailThread {
 }
 
 impl From<mail::Label> for Label {
+    /// The label as its server keeps it; `Engine` puts a colour picked on the device over
+    /// it (`Engine::label_out`).
     fn from(label: mail::Label) -> Self {
         Label {
             id: label.id,
             name: label.name,
+            color: label.color,
         }
     }
 }
@@ -1333,7 +1425,7 @@ impl From<&rich::Block> for TextBlock {
                 },
                 rich::Kind::Code => BlockKind::Code,
                 rich::Kind::Rule => BlockKind::Rule,
-                rich::Kind::Image { src, alt } => BlockKind::Image {
+                rich::Kind::Image { src, alt, .. } => BlockKind::Image {
                     src: src.clone(),
                     alt: alt.clone(),
                 },
@@ -1393,6 +1485,7 @@ impl From<&mail::Message> for MailMessage {
             authenticity: message.authenticity.into(),
             own_copy: message.own_copy,
             bin: message.bin.map(Into::into),
+            unread: message.unread,
         }
     }
 }
@@ -1599,6 +1692,9 @@ impl From<&settings::Settings> for Preferences {
             quote_replies: settings.quote_replies,
             done_after_answer: settings.done_after_answer,
             badge: settings.dock_badge,
+            badge_all_folders: settings.badge_count == settings::BadgeCount::AllFolders,
+            notify_all_folders: settings.notify_about == settings::NotifyAbout::AllFolders,
+            reader_images: settings.reader_images,
             notification_sound: settings.notify_sound,
             newest_first: settings.newest_first,
             subject_own_line: settings.subject_own_line,
@@ -1622,6 +1718,17 @@ impl Preferences {
         settings.quote_replies = self.quote_replies;
         settings.done_after_answer = self.done_after_answer;
         settings.dock_badge = self.badge;
+        settings.badge_count = if self.badge_all_folders {
+            settings::BadgeCount::AllFolders
+        } else {
+            settings::BadgeCount::Inbox
+        };
+        settings.notify_about = if self.notify_all_folders {
+            settings::NotifyAbout::AllFolders
+        } else {
+            settings::NotifyAbout::Inbox
+        };
+        settings.reader_images = self.reader_images;
         settings.notify_sound = self.notification_sound;
         settings.newest_first = self.newest_first;
         settings.subject_own_line = self.subject_own_line;
@@ -1689,6 +1796,31 @@ impl From<MarkReadChoice> for settings::MarkRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_says_which_of_its_messages_are_unread_also_as_kept() {
+        use nimbra_core::mail::Provider as _;
+        let fake = nimbra_core::testing::Fake::new("me@example.com");
+        fake.add(nimbra_core::testing::Fake::thread("a", &["INBOX"], 1));
+        fake.add(nimbra_core::testing::Fake::thread("b", &["INBOX"], 2));
+        let mut older = fake.thread("a").unwrap().remove(0);
+        older.unread = true;
+        let latest = fake.thread("b").unwrap().remove(0);
+        assert!(MailMessage::from(&older).unread);
+        assert!(!MailMessage::from(&latest).unread);
+        let mut row = listing::Row {
+            id: Some("t".into()),
+            ..Default::default()
+        };
+        row.fill(vec![older, latest]);
+        let kept = MailThread::from(&row);
+        let unread: Vec<bool> = kept.messages.iter().map(|m| m.unread).collect();
+        assert_eq!(unread, [true, false]);
+        // The latest is as unread as its row.
+        row.unread = true;
+        let kept = MailThread::from(&row);
+        assert!(kept.messages[1].unread);
+    }
 
     #[test]
     fn preferences_kept_before_the_new_ones_read_as_their_defaults() {
