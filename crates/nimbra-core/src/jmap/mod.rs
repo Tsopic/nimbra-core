@@ -1223,6 +1223,10 @@ impl Provider for Client {
         self.wait(timeout)
     }
 
+    fn push_status(&self) -> Option<crate::mail::PushStatus> {
+        Some(self.watch.status())
+    }
+
     fn threads_page(
         &self,
         view: View,

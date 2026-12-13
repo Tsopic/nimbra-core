@@ -1,4 +1,5 @@
 use super::*;
+use crate::mail::PushStatus;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tungstenite::handshake::server::{Request, Response};
@@ -261,4 +262,38 @@ fn check_sse_fallback(socket_url: &str) {
         10,
     );
     assert!(client.wait_for_change(Duration::from_secs(3)));
+    assert_eq!(
+        client.push_status(),
+        Some(PushStatus::EventSource { received: true })
+    );
+}
+
+#[test]
+fn push_status_tracks_only_this_stream_and_this_accounts_changes() {
+    let watch = Arc::new(Watch::default());
+    let observer = watch.clone();
+    assert_eq!(watch.status(), PushStatus::Polling);
+    let server = fake(move |stream| {
+        let mut socket = accept(stream);
+        for (account, received) in [("other", false), ("u1", true)] {
+            let state =
+                serde_json::json!({"@type":"StateChange", "changed":{(account):{"Mailbox":"m1"}}});
+            socket.send(Message::text(state.to_string())).unwrap();
+            // The pong is a barrier: the client has processed all earlier frames.
+            socket
+                .send(Message::Ping(b"barrier".to_vec().into()))
+                .unwrap();
+            while !matches!(socket.read().unwrap(), Message::Pong(_)) {}
+            assert_eq!(observer.status(), PushStatus::WebSocket { received });
+        }
+        socket.close(None).unwrap();
+    });
+    assert_eq!(
+        listen_fake(&watch, &mut HashMap::new(), true),
+        Ended::Dropped
+    );
+    server.join().unwrap();
+    assert_eq!(watch.status(), PushStatus::Retrying);
+    watch.stop();
+    assert_eq!(watch.status(), PushStatus::Polling);
 }

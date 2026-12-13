@@ -646,6 +646,9 @@ impl<P: Provider> Provider for Learning<P> {
     fn wait_for_change(&self, timeout: Duration) -> bool {
         self.inner.wait_for_change(timeout)
     }
+    fn push_status(&self) -> Option<mail::PushStatus> {
+        self.inner.push_status()
+    }
     fn threads_page(
         &self,
         view: View,

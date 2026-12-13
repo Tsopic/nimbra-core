@@ -1986,6 +1986,23 @@ impl SearchCount {
     };
 }
 
+/// How a JMAP connection currently waits for mail. A connected stream has sent
+/// its subscription. Only a new Email or Mailbox state for this account on this
+/// stream sets `received`, never a heartbeat or a local catch-up check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PushStatus {
+    #[default]
+    Polling,
+    Connecting,
+    Retrying,
+    WebSocket {
+        received: bool,
+    },
+    EventSource {
+        received: bool,
+    },
+}
+
 /// A connection to one account's mail, whichever provider it is with. Blocking: the app
 /// calls it from background threads. Ids (threads, messages, drafts, labels) are the
 /// provider's, and only ever handed back to the connection that gave them.
@@ -2028,6 +2045,10 @@ pub trait Provider: Send + Sync {
     /// has no way to be told (Gmail), so the caller waits as it would have.
     fn wait_for_change(&self, _timeout: std::time::Duration) -> bool {
         false
+    }
+    /// Current push transport, when reported. This snapshot starts no work.
+    fn push_status(&self) -> Option<PushStatus> {
+        None
     }
     /// Whether new mail in the user's own folders is wanted as soon as it comes
     /// (`Changes::new_unread_elsewhere`, for notifications), not only when the provider

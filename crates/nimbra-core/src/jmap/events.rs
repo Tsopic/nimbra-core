@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::{Client, expand};
+use crate::mail::PushStatus;
 
 /// The ping the server is asked for, in seconds.
 const PING: u32 = 30;
@@ -52,6 +53,7 @@ pub(crate) struct Watch {
 #[derive(Default)]
 struct Watching {
     started: bool,
+    status: PushStatus,
     /// The thread gave up for good (the token was refused).
     off: bool,
     /// The client is gone.
@@ -61,7 +63,47 @@ struct Watching {
     seen: u64,
 }
 
+/// Drop on every exit path, including malformed frames and timeouts.
+pub(super) struct Stream<'a>(&'a Watch);
+
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        self.0.set_status(PushStatus::Retrying);
+    }
+}
+
+impl Stream<'_> {
+    pub(super) fn changed(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        if let PushStatus::WebSocket { received } | PushStatus::EventSource { received } =
+            &mut state.status
+        {
+            *received = true;
+        }
+        state.announced += 1;
+        self.0.wake.notify_all();
+    }
+}
+
 impl Watch {
+    pub(super) fn status(&self) -> PushStatus {
+        let state = self.state.lock().unwrap();
+        if state.off || state.stop {
+            PushStatus::Polling
+        } else {
+            state.status
+        }
+    }
+
+    fn set_status(&self, status: PushStatus) {
+        self.state.lock().unwrap().status = status;
+    }
+
+    pub(super) fn connected(&self, status: PushStatus) -> Stream<'_> {
+        self.set_status(status);
+        Stream(self)
+    }
+
     pub(super) fn announce(&self) {
         self.state.lock().unwrap().announced += 1;
         self.wake.notify_all();
@@ -84,6 +126,7 @@ impl Watch {
 
     /// Waits for `wait`, or less if stopped meanwhile. False when stopped.
     fn pause(&self, wait: Duration) -> bool {
+        self.set_status(PushStatus::Retrying);
         let state = self.state.lock().unwrap();
         let (state, _) = self
             .wake
@@ -141,6 +184,7 @@ impl Client {
         }
         if !state.started {
             state.started = true;
+            state.status = PushStatus::Connecting;
             let ping = PING.to_string();
             let url = session.event_source_url.as_ref().map(|template| {
                 expand(
@@ -213,6 +257,7 @@ fn watch_stream(
         if watch.stopped() {
             return;
         }
+        watch.set_status(PushStatus::Connecting);
         let opened = Instant::now();
         let Ok(authorization) = credentials.header() else {
             if !watch.pause(retry) {
@@ -284,6 +329,13 @@ fn listen(
         Err(ureq::Error::Status(401 | 403, _)) => return Ended::Refused,
         Err(_) => return Ended::Dropped,
     };
+    // Keep accepting servers that omit the media type. For those, wait for
+    // an actual event before reporting an open stream.
+    let connected = || watch.connected(PushStatus::EventSource { received: false });
+    let mut stream = response
+        .content_type()
+        .eq_ignore_ascii_case("text/event-stream")
+        .then(connected);
     let mut reader = BufReader::new(response.into_reader());
     let mut first = true;
     let mut event = String::new();
@@ -305,8 +357,9 @@ fn listen(
                 && let Some(changed) = changed_states(&data, account, known, first)
             {
                 first = false;
+                let stream = stream.get_or_insert_with(connected);
                 if changed {
-                    watch.announce();
+                    stream.changed();
                 }
             }
             event.clear();
