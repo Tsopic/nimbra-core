@@ -14,6 +14,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - The optional `jmap-shared` feature adds `Server::shared` for desktop delegation. The default build keeps the original three-field `Server` literals. Shared display names are kept separate from sending identities.
 
 ### Fixed
+- Avoid an extra Keychain read when saving or removing whole credentials. Add `Store::try_names` so clients can stop a protocol switch if pending work cannot be checked.
 - Scope agenda limits to the requested calendar and report an expired shared sign-in against the mailbox that made the request.
 
 ## [0.1.69] - 2026-12-13

@@ -55,9 +55,13 @@ fn part(service: &str, user: &str, at: usize) -> keyring::Result<keyring::Entry>
 }
 
 /// How many parts the secret saved as `user` is in (0 when it is whole or there is none).
-fn parts_of(entry: &keyring::Entry) -> usize {
-    entry
-        .get_password()
+fn parts_of(split: bool, read: impl FnOnce() -> keyring::Result<String>) -> usize {
+    // Only Windows writes multiple parts. Reading the old password just to
+    // count them can trigger a separate macOS Keychain authorization prompt.
+    if !split {
+        return 0;
+    }
+    read()
         .ok()
         .and_then(|saved| saved.strip_prefix(PARTS)?.parse().ok())
         .unwrap_or(0)
@@ -67,11 +71,14 @@ fn parts_of(entry: &keyring::Entry) -> usize {
 pub(crate) fn save(service: &str, user: &str, secret: &str) -> keyring::Result<()> {
     prepare();
     let entry = keyring::Entry::new(service, user)?;
-    let before = parts_of(&entry);
+    if !splits() {
+        return entry.set_password(secret);
+    }
+    let before = parts_of(true, || entry.get_password());
     let mut parts: Vec<String> = vec![String::new()];
     for c in secret.chars() {
         let last = parts.last_mut().expect("one part at least");
-        if splits() && last.encode_utf16().count() + c.len_utf16() > PART {
+        if last.encode_utf16().count() + c.len_utf16() > PART {
             parts.push(String::new());
         }
         parts.last_mut().expect("one part at least").push(c);
@@ -117,7 +124,7 @@ pub(crate) fn forget(service: &str, user: &str) {
     let Ok(entry) = keyring::Entry::new(service, user) else {
         return;
     };
-    for at in 1..=parts_of(&entry) {
+    for at in 1..=parts_of(splits(), || entry.get_password()) {
         if let Ok(part) = part(service, user, at) {
             let _ = part.delete_credential();
         }
@@ -128,6 +135,12 @@ pub(crate) fn forget(service: &str, user: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_credentials_need_no_read_to_clean_up_parts() {
+        assert_eq!(parts_of(false, || panic!("unexpected keychain read")), 0);
+        assert_eq!(parts_of(true, || Ok("nimbra-parts:3".into())), 3);
+    }
 
     #[test]
     fn a_secret_too_long_for_one_credential_is_saved_in_parts() {
