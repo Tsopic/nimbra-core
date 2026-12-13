@@ -303,7 +303,12 @@ impl Job {
             state.stage = match &result {
                 Ok(()) => Stage::Over,
                 Err(error) if error.is::<mail::MayHaveArrived>() => Stage::Unsure,
-                Err(error) if error.is::<mail::Offline>() => Stage::Held,
+                // `mail::Busy` is raised before the request leaves (a JMAP request that
+                // waited too long for a slot, and the request that submits is the last one
+                // made), so nothing was sent: it waits and is sent again, as offline.
+                Err(error) if error.is::<mail::Offline>() || error.is::<mail::Busy>() => {
+                    Stage::Held
+                }
                 Err(_) => Stage::Refused,
             };
             if state.stage == Stage::Over {

@@ -170,7 +170,7 @@ fn thread_reads_preserve_mime_order_and_reuse_cached_raw_messages() {
 }
 
 #[test]
-fn a_single_available_slot_never_queues_a_companion_behind_a_slow_download() {
+fn a_server_taking_one_request_at_a_time_gets_one_download_at_a_time() {
     let caller = std::thread::current().id();
     for (priority, limit) in [(Priority::Interactive, 1), (Priority::Foreground, 2)] {
         quota::with(priority, || {

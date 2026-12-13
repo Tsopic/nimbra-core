@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Result, anyhow};
 
 use crate::mail::{
-    Change, Changes, Draft, DraftGone, HistoryExpired, Label, Message, Offline, Outgoing, Person,
-    Provider, SavedDraft, SearchCount, Summary, View,
+    Busy, Change, Changes, Draft, DraftGone, HistoryExpired, Label, Message, Offline, Outgoing,
+    Person, Provider, SavedDraft, SearchCount, Summary, View,
 };
 use crate::store::Store;
 
@@ -48,6 +48,9 @@ pub struct Fake {
     pub unreachable_threads: Mutex<Vec<String>>,
     /// Sending fails as offline while the server answers the rest (its SMTP server, say).
     pub sending_unreachable: AtomicBool,
+    /// Changes and sending fail as `Busy` (the server had no room for them) while the
+    /// server answers the rest.
+    pub busy: AtomicBool,
     /// `wait_for_change` says there was one.
     pub changed: AtomicBool,
     serial: AtomicU64,
@@ -68,6 +71,7 @@ impl Fake {
             offline: AtomicBool::new(false),
             unreachable_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             serial: AtomicU64::new(0),
         })
@@ -289,6 +293,9 @@ impl Provider for Fake {
     }
     fn change(&self, id: &str, change: Change) -> Result<()> {
         self.online()?;
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         if locked(&self.unreachable_threads).iter().any(|t| t == id) {
             return Err(anyhow!(Offline).context("the server closed the connection"));
         }
@@ -366,6 +373,9 @@ impl Provider for Fake {
     }
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
         self.online()?;
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         if !locked(&self.drafts).contains_key(id) {
             return Err(crate::mail::DraftGone.into());
         }
@@ -394,6 +404,9 @@ impl Provider for Fake {
     }
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
         self.online()?;
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         if self.sending_unreachable.load(Ordering::SeqCst) {
             return Err(anyhow!(Offline).context("the mail server closed the connection"));
         }

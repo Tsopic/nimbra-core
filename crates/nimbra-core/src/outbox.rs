@@ -161,6 +161,10 @@ pub fn catch_up(
                     done.changes += 1;
                     done.set_aside += 1;
                 }
+                // The server answered but said to slow down, or had no room for the
+                // request: it stays queued for the next pass, never counted as stuck (that
+                // is not this change's fault) and never dropped.
+                Err(error) if mail::retry_later(&error) => return Ok(done),
                 // Anything else (the thread is gone, say) is dropped.
                 _ => done.changes += 1,
             }
@@ -172,6 +176,9 @@ pub fn catch_up(
             Some(Ok(())) => done.sent += 1,
             Some(Err(error)) => {
                 let unsure = match job.stage() {
+                    // The server had no room for it: it waits for the next pass, not
+                    // counted as stuck.
+                    Stage::Held if error.is::<mail::Busy>() => return Ok(done),
                     // Still offline, unless the server answered and this never goes.
                     Stage::Held => {
                         if !stuck.stopped(&done, &error) {
@@ -256,7 +263,8 @@ pub fn ready(outgoing: &mail::Outgoing) -> Result<(), NotReady> {
 /// What a failed send means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failed {
-    /// The server could not be reached and nothing left: it waits in the queue.
+    /// The server could not be reached, or had no room for the request (`mail::Busy`), and
+    /// nothing left: it waits in the queue.
     Offline,
     /// A request was out and its answer never came: it may have been sent. Never sent again
     /// by itself: to Drafts, and the user checks Sent.
@@ -269,7 +277,7 @@ pub enum Failed {
 pub fn failed(error: &anyhow::Error) -> Failed {
     if error.is::<mail::MayHaveArrived>() {
         Failed::Unsure
-    } else if error.is::<mail::Offline>() {
+    } else if error.is::<mail::Offline>() || error.is::<mail::Busy>() {
         Failed::Offline
     } else {
         Failed::Refused
@@ -441,6 +449,68 @@ mod tests {
     }
 
     #[test]
+    fn a_change_the_server_is_too_busy_for_waits_and_is_never_stuck() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        fake.add(crate::testing::Fake::thread("a", &["INBOX"], 1));
+        fake.add(crate::testing::Fake::thread("b", &["INBOX"], 2));
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        queue(&store, "a", mail::Change::Archive).unwrap();
+        queue(&store, "b", mail::Change::Star).unwrap();
+        fake.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut stuck = Stuck::default();
+        for _ in 0..TRIES * 2 {
+            let done = catch_up(&*client, &load(&store).changes, &[], &mut stuck).unwrap();
+            assert_eq!((done.changes, done.set_aside), (0, 0), "it stays queued");
+        }
+        assert_eq!(
+            (stuck.tries(), stuck.why()),
+            (0, None),
+            "never counted as stuck"
+        );
+        assert_eq!(load(&store).changes.len(), 2, "nothing dropped");
+        fake.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let done = catch_up(&*client, &load(&store).changes, &[], &mut stuck).unwrap();
+        assert_eq!((done.changes, done.set_aside), (2, 0));
+        assert!(!drop_caught_up(&store, done.changes).unwrap());
+        assert!(!fake.labels_of("a").contains(&"INBOX".to_string()));
+        assert!(fake.labels_of("b").contains(&"STARRED".to_string()));
+    }
+
+    #[test]
+    fn a_message_the_server_is_too_busy_for_waits_and_is_sent_later() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Arc::new(Store::temp());
+        let mail = QueuedMail {
+            draft_id: None,
+            outgoing: mail::Outgoing {
+                to: "ana@example.com".into(),
+                subject: "Hello".into(),
+                ..mail::Outgoing::default()
+            },
+        };
+        let job = Job::new("me".into(), 1, client.clone(), Some(store), mail).unwrap();
+        fake.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = job.send().unwrap().unwrap_err();
+        assert_eq!(failed(&error), Failed::Offline, "not refused");
+        assert_eq!(job.stage(), Stage::Held, "it waits");
+        let mut stuck = Stuck::default();
+        for _ in 0..TRIES * 2 {
+            let done = catch_up(&*client, &[], std::slice::from_ref(&job), &mut stuck).unwrap();
+            assert!(done.kept.is_empty() && done.sent == 0);
+            assert_eq!(job.stage(), Stage::Held, "it still waits, never to Drafts");
+        }
+        assert_eq!(stuck.tries(), 0, "never counted as stuck");
+        fake.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let done = catch_up(&*client, &[], std::slice::from_ref(&job), &mut stuck).unwrap();
+        assert_eq!(done.sent, 1);
+        assert_eq!(job.stage(), Stage::Over);
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+        assert!(fake.drafts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_message_that_never_goes_while_the_server_answers_moves_to_drafts() {
         let fake = crate::testing::Fake::new("me@example.com");
         let client: Arc<mail::Client> = fake.clone();
@@ -476,6 +546,7 @@ mod tests {
             Failed::Unsure
         );
         assert_eq!(failed(&mail::Offline.into()), Failed::Offline);
+        assert_eq!(failed(&mail::Busy.into()), Failed::Offline);
         assert_eq!(failed(&anyhow::anyhow!("no")), Failed::Refused);
         assert_eq!(pick_up(Stage::Out), PickUp::MaybeSent);
         assert_eq!(pick_up(Stage::Held), PickUp::Send);

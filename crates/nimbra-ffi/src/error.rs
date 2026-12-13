@@ -212,7 +212,10 @@ impl From<anyhow::Error> for NimbraError {
         if mail::is_gone(&error) || error.is::<mail::DraftGone>() {
             return NimbraError::NotFound;
         }
-        if error.chain().any(|cause| cause.is::<mail::RateLimited>()) {
+        if error
+            .chain()
+            .any(|cause| cause.is::<mail::RateLimited>() || cause.is::<mail::Busy>())
+        {
             return NimbraError::Busy;
         }
         let message = format!("{error:#}");
@@ -237,6 +240,9 @@ mod tests {
         ));
         let reading = anyhow::Error::from(mail::RateLimited).context("reading the thread");
         assert!(matches!(NimbraError::from(reading), NimbraError::Busy));
+        // So is a server with no room for the request.
+        let waited = anyhow::Error::from(mail::Busy).context("listing the inbox");
+        assert!(matches!(NimbraError::from(waited), NimbraError::Busy));
         // Anything else stays as it was.
         assert!(matches!(
             NimbraError::from(anyhow::anyhow!("something else")),

@@ -36,8 +36,11 @@ fn keep_raw(kept: &mut VecDeque<(String, Arc<Vec<u8>>)>, key: &str, raw: Arc<Vec
 }
 
 /// Download only the next pair, consuming it in input order before starting another.
-/// This bounds both live downloads and completed raw messages awaiting MIME parsing.
-/// Background fills stay on the calling thread, including their cancellation context.
+/// This bounds both live downloads and completed raw messages awaiting MIME parsing:
+/// downloads take no API request slot (`Client::download_blob`), so this is their limit.
+/// Background fills, and servers that take one request at a time (`limit`, at this
+/// priority), download one by one on the calling thread, which keeps its cancellation
+/// context.
 fn ordered_downloads<T: Sync, R: Send>(
     items: &[T],
     limit: usize,

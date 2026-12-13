@@ -259,6 +259,8 @@ impl Drop for Backfill {
     }
 }
 
+/// The pause after a page that came: adaptive, as long as the page took (at least 150 ms,
+/// at most `pace.pause`), so a fast server fills sooner and a slow one is given room.
 fn page_pause(pace: Pace, adaptive: bool, elapsed: Duration) -> Duration {
     if adaptive {
         elapsed.max(Duration::from_millis(150)).min(pace.pause)
@@ -341,13 +343,14 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
 }
 
 /// Why a step failed, in a few words (never what the server said about the mail), or
-/// `None` when it is only the server's rate limit.
+/// `None` when it is only the server's rate limit, or the account's other requests keeping
+/// its request slots taken (`mail::Busy`).
 fn describe(error: &anyhow::Error) -> Option<String> {
     Some(if error.is::<mail::Offline>() {
         "offline".into()
     } else if error.is::<mail::SignedOut>() {
         "signed out".into()
-    } else if rate_limited(error) {
+    } else if rate_limited(error) || error.is::<mail::Busy>() {
         return None;
     } else {
         "the server did not answer".into()
@@ -364,21 +367,23 @@ fn rate_limited(error: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn adaptive_pause_tracks_successful_pages_within_bounds() {
-        let pace = super::Pace::default();
-        let ms = std::time::Duration::from_millis;
-        assert_eq!(super::page_pause(pace, true, ms(10)), ms(150));
-        assert_eq!(super::page_pause(pace, true, ms(420)), ms(420));
-        assert_eq!(super::page_pause(pace, true, ms(1500)), pace.pause);
-        assert_eq!(super::page_pause(pace, false, ms(10)), pace.pause);
+        let pace = Pace::default();
+        let ms = Duration::from_millis;
+        assert_eq!(page_pause(pace, true, ms(10)), ms(150));
+        assert_eq!(page_pause(pace, true, ms(420)), ms(420));
+        assert_eq!(page_pause(pace, true, ms(1500)), pace.pause);
+        assert_eq!(page_pause(pace, false, ms(10)), pace.pause);
     }
-
-    use super::*;
 
     #[test]
     fn a_rate_limit_is_no_error_to_show() {
         assert_eq!(describe(&mail::RateLimited.into()), None);
+        // Waiting on the account's own requests is no error to show either.
+        assert_eq!(describe(&mail::Busy.into()), None);
         let answered = mail::Answered {
             code: 429,
             text: String::new(),

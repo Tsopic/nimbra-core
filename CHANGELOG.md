@@ -4,14 +4,19 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
-### Changed
-- JMAP batches the initial sync point, folders and counts. Requests share the server's concurrency budget across delegated mailboxes, and opening a conversation can download two messages at once.
-- Clients can opt into adaptive backfill pacing with `Backfill::start_adaptive`.
-
 ### Added
 - JMAP browser sign-in with PKCE and token renewal, and shared mailboxes using the owner's sign-in.
 - JMAP APIs for address books and contacts, calendars and events, Sieve scripts, vacation responses and quotas.
 - The optional `jmap-shared` feature adds `Server::shared` for desktop delegation. The default build keeps the original three-field `Server` literals. Shared display names are kept separate from sending identities.
+- `Provider::listing_snapshot` and `listing::Snapshot`: the point in the change feed, the account's address, its labels and their counts in one request, for a provider that can batch them (JMAP does; the default is `None`, and `listing::first_page` then asks as before).
+- `mailstore::initial_page`: starts an empty store from a provider's `listing_snapshot` and the first page of a mailbox, so a cold inbox takes two requests. `None` for a store that already has a sync point or mailboxes, which go through `sync` so no change is skipped.
+- `Backfill::start_adaptive`: `Backfill::start` for a provider with its own request scheduler (JMAP): after each page it pauses as long as the page took, from 150 ms up to the pace's pause, and at least 5 s after a rate limit.
+- `mail::Busy`: the server answered but had no room for the request in time (a JMAP request that waited too long for a slot); nothing was changed and it is worth trying again soon. Not `Offline`: the account is reachable. `mail::Errors` keeps the mark for every thread of a batch it ended.
+- `mail::retry_later`: whether an error says the request was not made and is worth making again later by itself (`Offline`, `RateLimited` or `Busy`).
+
+### Changed
+- A JMAP request the server is too busy to take (`mail::Busy`) is retried like offline work instead of failing: `apply` and `applyMany` queue the change (`Queued`), `outbox::catch_up` keeps it and a server's rate limit queued for the next pass (stopping there, never counted towards `Stuck`, never dropped), and a send waits (`Stage::Held`, `outbox::Failed::Offline`, `SendOutcome.waitingForConnection`) instead of being refused, since nothing left. Other calls report it as `NimbraError.busy`.
+- JMAP batches the initial sync point, folders and counts. API requests share the server's `maxConcurrentRequests` (at most 4) across clients for the same account, with a slot kept for what the user is waiting on, and opening a conversation can download two messages at once. Downloads take no request slot, so a large attachment no longer holds up lists and syncs; a request that waits 30 s for a slot fails with "The mail server is busy; try again in a moment.", not as `Offline`, and older mail (backfill) waits it out without showing an error. Thanks, [Tsopic](https://github.com/Tsopic).
 
 ### Fixed
 - Avoid an extra Keychain read when saving or removing whole credentials. Add `Store::try_names` so clients can stop a protocol switch if pending work cannot be checked.
