@@ -69,7 +69,7 @@ fn a_cached_prefix_ignores_changes_past_it_but_never_guesses_into_it() {
 }
 
 #[test]
-fn cursor_and_safe_snippets_are_bounded() {
+fn cursors_are_checked() {
     assert_eq!(cursor(Some("12")).unwrap(), (12, None));
     assert_eq!(
         cursor(Some(&token("email", 12))).unwrap(),
@@ -78,17 +78,6 @@ fn cursor_and_safe_snippets_are_bounded() {
     for bad in ["a1:bad:id", "a1:3:", "-1", "wat", "a1:1:bad id"] {
         assert!(cursor(Some(bad)).is_err());
     }
-    assert_eq!(
-        plain_snippet("<mark>Hello</mark> &amp; world").unwrap(),
-        "Hello & world"
-    );
-    assert!(
-        !plain_snippet("<script>evil()</script><b>safe</b>")
-            .unwrap()
-            .contains("evil")
-    );
-    assert_eq!(plain_snippet(&"x".repeat(1000)).unwrap().len(), 512);
-    assert!(plain_snippet(&"x".repeat(17_000)).is_none());
 }
 
 fn local_client(host: &str) -> (Fake, Client) {
@@ -267,52 +256,6 @@ fn cold_mailbox_page_remains_one_backreference_request_after_snapshot() {
         methods,
         ["Email/query", "Email/get", "Thread/get", "Email/get"]
     );
-}
-
-#[test]
-fn real_search_snippets_replace_preview_and_unsupported_keeps_it() {
-    let source = crate::jmap::fake::Fake::start();
-    let source_client = source.client();
-    source.deliver(
-        &crate::jmap::fake::message(
-            "snippet",
-            "ana@example.com",
-            "me@example.com",
-            "Subject",
-            "",
-            "original",
-        ),
-        "inbox",
-        &[],
-        10,
-    );
-    let (mut rows, _) = source_client.page(View::Inbox, None, 10, None).unwrap();
-    let (fake, client) = local_client("list-snippet.example");
-    let thread = rows[0].id.clone();
-    let threads = HashMap::from([("email".to_string(), thread)]);
-    fake.handle(|request| {
-        if request.path != "/api" { return None; }
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let call = &body["methodCalls"][0];
-        assert_eq!(call[0], "SearchSnippet/get");
-        assert_eq!(call[1]["emailIds"], json!(["email"]));
-        assert_eq!(call[1]["filter"], json!({"text":"needle"}));
-        Some(Reply::json(200, &json!({"methodResponses":[["SearchSnippet/get", {"list":[{"emailId":"email","preview":"<mark>needle</mark> &amp; text"}]}, call[2]]]})))
-    });
-    client.search_snippets(
-        &json!({"text":"needle"}),
-        &["email".into()],
-        &threads,
-        &mut rows,
-    );
-    assert_eq!(rows[0].snippet, "needle & text");
-    fake.handle(|request| {
-        if request.path != "/api" { return None; }
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
-        Some(Reply::json(200, &json!({"methodResponses":[["error",{"type":"unknownMethod"},body["methodCalls"][0][2]]]})))
-    });
-    client.search_snippets(&json!({}), &["email".into()], &threads, &mut rows);
-    assert_eq!(rows[0].snippet, "needle & text");
 }
 
 // ------------------------------------------------------------------ against the fake
@@ -601,7 +544,7 @@ fn pages_are_anchored_on_their_last_message_and_fall_back_to_its_position() {
 }
 
 #[test]
-fn a_search_page_has_its_highlights_in_the_same_request() {
+fn a_search_page_shows_the_newest_message_and_is_kept() {
     let server = Server::start();
     people(&server);
     server.deliver(
@@ -616,14 +559,148 @@ fn a_search_page_has_its_highlights_in_the_same_request() {
     let (rows, _) = client.page(View::Search, Some("needle"), 10, None).unwrap();
     assert_eq!(server.requests().len(), before + 1);
     assert_eq!(
-        methods(&server.requests()[before]).last(),
-        Some(&"SearchSnippet/get")
+        methods(&server.requests()[before]),
+        ["Email/query", "Email/get", "Thread/get", "Email/get"]
     );
     assert_eq!(rows.len(), 1);
-    assert!(rows[0].snippet.starts_with("needle"), "{}", rows[0].snippet);
-    // Kept with the page: nothing changed, one request and the same highlight.
+    assert_eq!(rows[0].snippet, "a needle in it");
+    // Kept with the page: nothing changed, one request and the same row.
     let before = server.requests().len();
     let (again, _) = client.page(View::Search, Some("needle"), 10, None).unwrap();
     assert_eq!(server.requests().len(), before + 1);
-    assert_eq!(again[0].snippet, rows[0].snippet);
+    assert_eq!(methods(&server.requests()[before])[0], "Email/queryChanges");
+    assert!(same(&again[0], &rows[0]));
+}
+
+#[test]
+fn only_a_first_page_asks_for_the_total() {
+    let server = Server::start();
+    people(&server);
+    let client = server.client();
+    client.mailboxes().unwrap();
+    let before = server.requests().len();
+    let (_, next) = client.page(View::Inbox, None, 1, None).unwrap();
+    assert_eq!(server.requests()[before][0][1]["calculateTotal"], true);
+    let before = server.requests().len();
+    client.page(View::Inbox, None, 1, next.as_deref()).unwrap();
+    assert!(
+        server.requests()[before][0][1]
+            .get("calculateTotal")
+            .is_none()
+    );
+    // The first page was kept all the same.
+    let (_, _, requests) = again(&server, &client, 1);
+    assert_eq!(methods(&requests[0])[0], "Email/queryChanges");
+}
+
+#[test]
+fn mailboxes_that_share_a_filter_keep_their_own_rows() {
+    let server = Server::start();
+    server.deliver(
+        &message("sent1@x.test", ME, "bob@x.test", "To Bob", "", "Hi Bob"),
+        "sent",
+        &[],
+        1_000,
+    );
+    let client = server.client();
+    client.mailboxes().unwrap();
+    // Sent shows whom it went to; Sent's label, as any label, who it is from.
+    let (sent, _) = client.page(View::Sent, None, 10, None).unwrap();
+    let before = server.requests().len();
+    let (label, _) = client.page(View::Label(0), Some("SENT"), 10, None).unwrap();
+    assert_eq!(methods(&server.requests()[before])[0], "Email/query");
+    assert_eq!(sent[0].sender_address, "bob@x.test");
+    assert_eq!(label[0].sender_address, ME);
+    // Each is kept, and brought up to date, on its own.
+    let before = server.requests().len();
+    let (sent_again, _) = client.page(View::Sent, None, 10, None).unwrap();
+    let (label_again, _) = client.page(View::Label(0), Some("SENT"), 10, None).unwrap();
+    let requests = &server.requests()[before..];
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| methods(r)[0] == "Email/queryChanges")
+    );
+    assert!(same(&sent_again[0], &sent[0]));
+    assert!(same(&label_again[0], &label[0]));
+}
+
+/// A first page kept, then the delta's request answered with `status`.
+fn a_delta_refused_with(status: u16) -> (Fake, Client, anyhow::Error) {
+    let (fake, client) = local_client(&format!("list-refused-{status}.example"));
+    fake.handle(move |request| {
+        if request.path != "/api" {
+            return None;
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let calls = body["methodCalls"].as_array().unwrap();
+        if calls[0][0] == "Email/queryChanges" {
+            return Some(Reply::json(status, &json!({})));
+        }
+        let responses: Vec<Value> = calls.iter().map(|c| answer(c, &json!({}))).collect();
+        Some(Reply::json(200, &json!({"methodResponses":responses})))
+    });
+    client.page(View::Inbox, None, 2, None).unwrap();
+    let Err(error) = client.page(View::Inbox, None, 2, None) else {
+        panic!("the delta was refused");
+    };
+    (fake, client, error)
+}
+
+fn api_calls(fake: &Fake) -> Vec<String> {
+    fake.log()
+        .iter()
+        .filter(|r| r.path == "/api")
+        .map(|r| {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            body["methodCalls"][0][0].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_rate_limit_or_a_sign_out_in_a_delta_is_the_callers_and_no_full_read_follows() {
+    let (fake, _, error) = a_delta_refused_with(429);
+    assert!(crate::mail::retry_later(&error), "{error:#}");
+    assert_eq!(api_calls(&fake), ["Email/query", "Email/queryChanges"]);
+    let (fake, client, error) = a_delta_refused_with(401);
+    assert!(error.is::<crate::mail::SignedOut>(), "{error:#}");
+    assert_eq!(api_calls(&fake), ["Email/query", "Email/queryChanges"]);
+    // The kept page stays: asked again, it is still brought up to date by a delta.
+    assert!(client.page(View::Inbox, None, 2, None).is_err());
+    assert_eq!(
+        api_calls(&fake),
+        ["Email/query", "Email/queryChanges", "Email/queryChanges"]
+    );
+}
+
+#[test]
+fn a_delta_the_server_cannot_compute_reads_the_page_afresh() {
+    let (fake, client) = local_client("list-cannot.example");
+    fake.handle(|request| {
+        if request.path != "/api" {
+            return None;
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let calls = body["methodCalls"].as_array().unwrap();
+        let responses: Vec<Value> = calls
+            .iter()
+            .map(|c| {
+                if c[0] == "Email/queryChanges" {
+                    json!(["error", {"type": "cannotCalculateChanges"}, c[2]])
+                } else {
+                    answer(c, &json!({}))
+                }
+            })
+            .collect();
+        Some(Reply::json(200, &json!({"methodResponses":responses})))
+    });
+    client.page(View::Inbox, None, 2, None).unwrap();
+    let (rows, _) = client.page(View::Inbox, None, 2, None).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        api_calls(&fake),
+        ["Email/query", "Email/queryChanges", "Email/query"]
+    );
 }

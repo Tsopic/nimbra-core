@@ -154,7 +154,7 @@ impl Client {
         };
         let limit = self.page_limit(limit)?;
         if page.is_none()
-            && let Some(found) = self.page_delta(view, &filter, limit, &mailboxes)
+            && let Some(found) = self.page_delta(view, &filter, limit, &mailboxes)?
         {
             return Ok(found);
         }
@@ -162,8 +162,11 @@ impl Client {
         let mut batch = Batch::new();
         // The page and the one past it, which says whether there is more, are read at once.
         let mut args = json!({ "accountId": account, "filter": filter, "sort": newest_first(),
-            "collapseThreads": true, "position": offset, "limit": limit + 1,
-            "calculateTotal": true });
+            "collapseThreads": true, "position": offset, "limit": limit + 1 });
+        if page.is_none() {
+            // Only a first page is kept (`remember_query`), and keeping it needs the total.
+            args["calculateTotal"] = json!(true);
+        }
         if let Some(anchor) = anchor {
             args.as_object_mut().unwrap().remove("position");
             args["anchor"] = json!(anchor);
@@ -186,14 +189,6 @@ impl Client {
                 "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
                 "properties": ROW }),
         );
-        // A search's highlighted previews, in the same request.
-        let snippets = (view.base() == View::Search).then(|| {
-            batch.add(
-                "SearchSnippet/get",
-                json!({ "accountId": account, "filter": filter,
-                    "#emailIds": back(&query, "Email/query", "/ids") }),
-            )
-        });
         let answers = self.call(&batch)?;
         let answer = match answers.of(&query, "Email/query") {
             Err(error) if anchor.is_some() && refused_for(&error, "anchorNotFound") => {
@@ -238,17 +233,13 @@ impl Client {
         }
         let recipient = matches!(view.base(), View::Sent | View::Drafts);
         let receiver = self.receiver();
-        let mut rows: Vec<Summary> = order
+        let rows: Vec<Summary> = order
             .iter()
             .filter_map(|id| {
                 let emails = by_thread.get(id.as_str())?;
                 Some(row(id, emails, recipient, &mailboxes, &receiver))
             })
             .collect();
-        if let Some(Ok(answer)) = snippets.map(|call| answers.of(&call, "SearchSnippet/get")) {
-            let shown = &matched[..matched.len().min(limit)];
-            query::apply_snippets(answer, shown, &thread_of, &mut rows);
-        }
         if page.is_none() {
             // The rows are as new as the state of the first `Email/get`, read before them.
             for email in &emails {
@@ -257,7 +248,7 @@ impl Client {
             let kept = found["state"]
                 .as_str()
                 .and_then(|state| query::Rows::new(state, &mailboxes, &rows, &matched, thread_of));
-            self.remember_query(&filter, limit, answer, kept);
+            self.remember_query(view, &filter, limit, answer, kept);
         }
         let next = if matched.len() > limit {
             matched

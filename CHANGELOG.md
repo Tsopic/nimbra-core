@@ -5,7 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Changed
-- Refresh JMAP lists with query changes when available. Anchor older pages to the last email and request snippets on searches.
+- A JMAP mailbox's first page, asked for again, is brought up to date with `Email/queryChanges` and `Email/changes` where the server can, reading again only the threads that changed: one request when nothing did. Older pages are anchored on the last message before them, so new mail doesn't shift or repeat them. A page whose ids the server answers malformed (repeated, or not valid ids) is an error instead of being shown. Thanks, [Tsopic](https://github.com/Tsopic).
 
 ## [0.1.71] - 2026-12-13
 

@@ -695,21 +695,6 @@ fn query_key(state: &str, args: &Value) -> String {
     )
 }
 
-/// The words of a filter's `text` conditions.
-fn text_of(filter: &Value) -> String {
-    let mut words = filter["text"].as_str().unwrap_or_default().to_string();
-    for condition in filter["conditions"].as_array().into_iter().flatten() {
-        let more = text_of(condition);
-        if !more.is_empty() {
-            if !words.is_empty() {
-                words.push(' ');
-            }
-            words.push_str(&more);
-        }
-    }
-    words
-}
-
 fn email_json(mail: &Mail, properties: &[String]) -> Value {
     let headers = crate::mime::headers(&mail.raw);
     let person = |p: &crate::mail::Person| json!({ "name": p.name, "email": p.address });
@@ -1076,22 +1061,6 @@ fn method(
             }
             model.query_snapshots.insert(query_key(&state, args), now);
             one(out)
-        }
-        // RFC 8621 5: a highlighted preview for a text search, the matched words marked.
-        "SearchSnippet/get" => {
-            let words = text_of(&args["filter"]);
-            let list: Vec<Value> = ids_of(args, "emailIds")
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|id| {
-                    let mail = model.emails.get(&id)?;
-                    let preview = (!words.is_empty()).then(|| {
-                        format!("<mark>{}</mark> {}", words, crate::mime::snippet(&mail.raw))
-                    });
-                    Some(json!({ "emailId": id, "subject": Value::Null, "preview": preview }))
-                })
-                .collect();
-            one(json!({ "accountId": ACCOUNT, "list": list, "notFound": [] }))
         }
         "Email/set" => {
             let mut out = json!({ "accountId": ACCOUNT, "oldState": email_state(model), "updated": {},
