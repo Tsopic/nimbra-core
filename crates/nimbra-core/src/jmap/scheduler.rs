@@ -4,8 +4,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::mail::Busy;
 use crate::quota::{self, Priority};
 
+/// How long a request waits for a slot before it gives up with `mail::Busy`: the server's
+/// limit stayed taken by the account's other requests, and this one never left.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const RECHECK: Duration = Duration::from_millis(100);
 static OWNERS: LazyLock<Mutex<HashMap<String, Weak<Scheduler>>>> = LazyLock::new(Default::default);
@@ -24,7 +27,9 @@ pub(super) struct Scheduler {
     wake: Condvar,
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+/// Locks `mutex`, even after a thread panicked holding it: one failed request must not
+/// stop every later one of the account.
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -55,7 +60,10 @@ impl Scheduler {
         scheduler
     }
 
-    /// Holds one request slot until its permit drops, including while its body is read.
+    /// Holds one API request slot until its permit drops, including while its body is read.
+    /// Blob downloads take none: the server's limit (RFC 8620 2, `maxConcurrentRequests`)
+    /// counts API requests. `Busy` after `MAX_WAIT`; `quota::Held` once a held background
+    /// request is no longer wanted.
     pub(super) fn acquire(&self, limit: usize) -> anyhow::Result<Permit<'_>> {
         self.acquire_by(limit, Instant::now() + MAX_WAIT)
     }
@@ -78,10 +86,7 @@ impl Scheduler {
             let error = if quota::held() {
                 Some(anyhow::Error::new(quota::Held))
             } else if Instant::now() >= deadline {
-                Some(
-                    anyhow::Error::new(crate::mail::Offline)
-                        .context("waiting for a JMAP request slot"),
-                )
+                Some(anyhow::Error::new(Busy))
             } else {
                 None
             };
@@ -216,8 +221,13 @@ mod tests {
             quota::interactive(|| {
                 let fourth = scheduler.acquire(4).unwrap();
                 assert_eq!(locked(&scheduler.state).active, 4);
-                let expired = scheduler.acquire_by(4, Instant::now());
-                assert!(expired.err().unwrap().is::<crate::mail::Offline>());
+                // Waiting too long is the server being busy, never being offline.
+                let expired = scheduler.acquire_by(4, Instant::now()).err().unwrap();
+                assert!(expired.is::<Busy>() && !expired.is::<crate::mail::Offline>());
+                assert_eq!(
+                    expired.to_string(),
+                    "The mail server is busy; try again in a moment."
+                );
                 assert_eq!(locked(&scheduler.state).active, 4);
                 drop(fourth);
             });

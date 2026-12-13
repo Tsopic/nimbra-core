@@ -359,14 +359,38 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
+/// The server answered but had no room for the request in time: worth trying again soon;
+/// nothing was changed. Not `Offline`: the account is reachable. A JMAP request that waited
+/// too long for one of the account's request slots (the server's limit stayed taken by the
+/// account's other requests) gives up with this before it leaves.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The mail server is busy; try again in a moment.")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Not made, and worth making again later by itself: the server could not be reached
+/// (`Offline`), said to slow down (`RateLimited`) or had no room for the request (`Busy`).
+pub fn retry_later(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|c| c.is::<Offline>() || c.is::<RateLimited>() || c.is::<Busy>())
+}
+
 /// One failure, given to each thread of a batch it ended (`Provider::change_many`): the
-/// first gets the error itself, the others the same message, still marked `Offline` or
-/// `RateLimited` where it was, which is what callers look for.
+/// first gets the error itself, the others the same message, still marked `Offline`,
+/// `RateLimited` or `Busy` where it was, which is what callers look for.
 pub(crate) struct Errors {
     first: Option<anyhow::Error>,
     message: String,
     offline: bool,
     limited: bool,
+    busy: bool,
 }
 
 impl Errors {
@@ -376,6 +400,7 @@ impl Errors {
             message: format!("{error:#}"),
             offline: error.chain().any(|c| c.is::<Offline>()),
             limited: error.chain().any(|c| c.is::<RateLimited>()),
+            busy: error.chain().any(|c| c.is::<Busy>()),
             first: Some(error),
         }
     }
@@ -390,6 +415,8 @@ impl Errors {
             again.context(Offline)
         } else if self.limited {
             again.context(RateLimited)
+        } else if self.busy {
+            again.context(Busy)
         } else {
             again
         }
@@ -1965,7 +1992,10 @@ impl SearchCount {
 pub trait Provider: Send + Sync {
     /// The account's address, and the point in its change feed now.
     fn profile(&self) -> Result<(String, String)>;
-    /// Fetches the sync point and sidebar together when the server can batch them.
+    /// The point in the change feed, the labels and their counts in one request, for a
+    /// first listing (`listing::first_page`, `mailstore::initial_page`). `None` (the
+    /// default) when the provider cannot batch them: callers then ask for each on its own.
+    /// Blocking (network).
     fn listing_snapshot(&self) -> Result<Option<crate::listing::Snapshot>> {
         Ok(None)
     }

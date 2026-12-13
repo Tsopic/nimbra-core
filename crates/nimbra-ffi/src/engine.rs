@@ -1093,7 +1093,8 @@ impl Engine {
         let open = self.connect(&account_id)?;
         match open.client.change(&thread_id, action.change()) {
             Ok(()) => Ok(ActionOutcome::Done),
-            Err(error) if error.is::<mail::Offline>() => {
+            // Offline, or the server too busy for it now: it waits, as on the Mac.
+            Err(error) if mail::retry_later(&error) => {
                 nimbra_core::outbox::queue(&open.store, &thread_id, action.change())?;
                 Ok(ActionOutcome::Queued)
             }
@@ -1120,7 +1121,8 @@ impl Engine {
             .zip(results)
             .map(|(id, result)| match result {
                 Ok(()) => ThreadOutcome::Done,
-                Err(error) if error.is::<mail::Offline>() => {
+                // Offline, or the server too busy for it now: it waits.
+                Err(error) if mail::retry_later(&error) => {
                     waiting.push((id.clone(), change));
                     ThreadOutcome::Queued
                 }
@@ -2729,6 +2731,33 @@ pub(crate) mod tests {
         assert_eq!(engine.pending_work(id.clone()).unwrap().queued_changes, 1);
         fake.offline.store(false, Ordering::SeqCst);
         assert_eq!(engine.catch_up(id.clone()).unwrap().changes, 1);
+        assert!(!fake.labels_of("b").contains(&"INBOX".to_string()));
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
+    fn a_change_the_server_is_too_busy_for_is_queued_like_one_made_offline() {
+        use nimbra_core::testing::Fake;
+        use std::sync::atomic::Ordering;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "busy@example.com");
+        fake.add(Fake::thread("a", &["INBOX"], 1));
+        fake.add(Fake::thread("b", &["INBOX"], 2));
+        fake.busy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            engine
+                .apply(id.clone(), "a".into(), ThreadAction::Done)
+                .unwrap(),
+            ActionOutcome::Queued
+        );
+        let outcomes = engine
+            .apply_many(id.clone(), vec!["b".into()], ThreadAction::Done)
+            .unwrap();
+        assert_eq!(outcomes, [ThreadOutcome::Queued]);
+        assert_eq!(engine.pending_work(id.clone()).unwrap().queued_changes, 2);
+        fake.busy.store(false, Ordering::SeqCst);
+        assert_eq!(engine.catch_up(id.clone()).unwrap().changes, 2);
+        assert!(!fake.labels_of("a").contains(&"INBOX".to_string()));
         assert!(!fake.labels_of("b").contains(&"INBOX".to_string()));
         engine.remove_account(id).unwrap();
     }
