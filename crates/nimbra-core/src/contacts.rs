@@ -649,6 +649,13 @@ impl<P: Provider> Provider for Learning<P> {
     fn push_status(&self) -> Option<mail::PushStatus> {
         self.inner.push_status()
     }
+    /// Last successful account change check in this session.
+    fn last_sync(&self) -> Option<std::time::SystemTime> {
+        self.inner.last_sync()
+    }
+    fn collaboration_generation(&self) -> u64 {
+        self.inner.collaboration_generation()
+    }
     fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
         let messages = self.inner.prefetch_thread(id, bytes)?;
         if let Some(messages) = &messages {

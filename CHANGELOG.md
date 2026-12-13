@@ -5,6 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- Reuse the JMAP WebSocket for small read-only requests. Report the last successful change check and coalesce contact and calendar notifications.
 - Read supported messages with Email/get body values, open attachments on demand and cap speculative reads by raw size. Complex MIME and original exports use the original blob.
 - Use Email/queryChanges for repeat listings, anchor older pages and ask for search snippets with search results.
 - Limit the live size of an account’s mail database. Drafts and pending moves stay protected. New settings retain 30 days by default and existing time windows carry over.

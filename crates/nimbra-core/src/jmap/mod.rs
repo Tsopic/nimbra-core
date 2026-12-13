@@ -938,6 +938,7 @@ pub struct Client {
     writes: AtomicU64,
     /// Shared with the event stream's thread.
     watch: Arc<events::Watch>,
+    last_sync: Mutex<Option<std::time::SystemTime>>,
     query_pages: Mutex<list::QueryPages>,
 }
 
@@ -994,6 +995,7 @@ impl Client {
             raw: Mutex::new(VecDeque::new()),
             writes: AtomicU64::new(0),
             watch: Arc::default(),
+            last_sync: Mutex::default(),
             query_pages: Mutex::default(),
         }
     }
@@ -1015,6 +1017,18 @@ impl Client {
         if let Some(shared) = self.server.delegation() {
             session.select_shared(&shared.account_id)?;
         }
+        let mut subscriptions = Vec::new();
+        for (capability, types) in [
+            (address_book::CAPABILITY, ["AddressBook", "ContactCard"]),
+            (calendar::CAPABILITY, ["Calendar", "CalendarEvent"]),
+        ] {
+            if let Some(id) = session.extension_accounts.get(capability) {
+                subscriptions.extend(types.map(|kind| (kind, id.as_str())));
+            }
+        }
+        let kinds: Vec<_> = subscriptions.iter().map(|(kind, _)| *kind).collect();
+        self.watch.set_collaboration_accounts(&subscriptions);
+        self.watch.set_collaboration_types(&kinds);
         let session = Arc::new(session);
         *self.session.lock().unwrap() = Some(session.clone());
         Ok(session)
@@ -1051,15 +1065,21 @@ impl Client {
             bail!("That request is larger than the mail server takes.");
         }
         let permit = self.scheduler.acquire(session.limits.concurrent)?;
-        let answer = crate::http::direct()
-            .post(&session.api_url)
-            .timeout(TIMEOUT)
-            .set("Authorization", &self.authorization.header()?)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .send_bytes(&body);
-        let response = answer.map_err(|error| failed(error, &self.account))?;
-        let body = read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?;
+        // A reconnect or missing response may only replay idempotent reads.
+        // The socket dispatcher accepts a strict allowlist of read methods.
+        let body = if let Some(reply) = self.watch.request(&body) {
+            reply
+        } else {
+            let answer = crate::http::direct()
+                .post(&session.api_url)
+                .timeout(TIMEOUT)
+                .set("Authorization", &self.authorization.header()?)
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json")
+                .send_bytes(&body);
+            let response = answer.map_err(|error| failed(error, &self.account))?;
+            read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?
+        };
         drop(permit);
         let value: Value = serde_json::from_slice(&body)
             .context("reading the mail server's answer")
@@ -1220,7 +1240,9 @@ impl Provider for Client {
     }
 
     fn history(&self, start: &str) -> Result<Changes> {
-        self.changes_since(start)
+        let changes = self.changes_since(start)?;
+        *self.last_sync.lock().unwrap() = Some(std::time::SystemTime::now());
+        Ok(changes)
     }
 
     fn wait_for_change(&self, timeout: Duration) -> bool {
@@ -1231,6 +1253,13 @@ impl Provider for Client {
         Some(self.watch.status())
     }
 
+    /// Last successful account change check in this session.
+    fn last_sync(&self) -> Option<std::time::SystemTime> {
+        *self.last_sync.lock().unwrap()
+    }
+    fn collaboration_generation(&self) -> u64 {
+        self.watch.collaboration_generation()
+    }
     fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
         self.prefetch_within(id, bytes)
     }

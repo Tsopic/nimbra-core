@@ -43,6 +43,9 @@ sha2 = "0.11.2"
 ureq = { version = "2", features = ["json"] }
 url = "2.5.9"
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+# The RFC 8887 socket's thread sleeps in the OS poller (epoll, kqueue, IOCP) until the
+# socket is readable or a read is queued (`jmap::websocket`), instead of a timed read loop.
+polling = "3.11"
 webpki-roots = "1"
 # The mail database (`mailstore`): SQLite with SQLCipher, on CommonCrypto on Apple targets
 # (no OpenSSL; never build with OPENSSL_DIR set, which would link it instead) and on

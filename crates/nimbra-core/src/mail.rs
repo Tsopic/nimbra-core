@@ -2055,6 +2055,13 @@ pub trait Provider: Send + Sync {
     fn push_status(&self) -> Option<PushStatus> {
         None
     }
+    /// Last successful account change check in this session.
+    fn last_sync(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+    fn collaboration_generation(&self) -> u64 {
+        0
+    }
     fn prefetch_thread(&self, id: &str, _bytes: u64) -> Result<Option<Vec<Message>>> {
         self.thread(id).map(Some)
     }
