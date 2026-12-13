@@ -1718,6 +1718,7 @@ dependencies = [
  "imap-proto",
  "keyring",
  "mail-parser",
+ "polling",
  "psl",
  "regex",
  "resvg",

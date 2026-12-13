@@ -23,6 +23,9 @@ use crate::mail::{self, View};
 /// (`MailStore::window`, `set_window`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Window {
+    OneDay,
+    SevenDays,
+    ThirtyDays,
     ThreeMonths,
     SixMonths,
     #[default]
@@ -34,7 +37,10 @@ pub enum Window {
 
 impl Window {
     /// Every choice, shortest first, for the Settings row.
-    pub const ALL: [Window; 6] = [
+    pub const ALL: [Window; 9] = [
+        Window::OneDay,
+        Window::SevenDays,
+        Window::ThirtyDays,
         Window::ThreeMonths,
         Window::SixMonths,
         Window::OneYear,
@@ -46,6 +52,9 @@ impl Window {
     /// How many days it keeps, `None` for everything.
     pub fn days(self) -> Option<i64> {
         Some(match self {
+            Window::OneDay => 1,
+            Window::SevenDays => 7,
+            Window::ThirtyDays => 30,
             Window::ThreeMonths => 91,
             Window::SixMonths => 182,
             Window::OneYear => 365,
@@ -59,6 +68,39 @@ impl Window {
     pub fn cutoff_ms(self, now_ms: i64) -> Option<i64> {
         const DAY_MS: i64 = 24 * 60 * 60 * 1000;
         self.days().map(|days| now_ms - days * DAY_MS)
+    }
+}
+
+/// Automatic history downloads on this device. A count bounds the most recent
+/// conversations indexed in the background. Opening older pages is always allowed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncLimit {
+    Recent500,
+    Recent2000,
+    Recent10000,
+    Unlimited,
+    #[default]
+    #[serde(other)]
+    OnDemand,
+}
+
+impl SyncLimit {
+    pub const ALL: [Self; 5] = [
+        Self::OnDemand,
+        Self::Recent500,
+        Self::Recent2000,
+        Self::Recent10000,
+        Self::Unlimited,
+    ];
+
+    pub fn conversations(self) -> Option<u64> {
+        match self {
+            Self::OnDemand => Some(0),
+            Self::Recent500 => Some(500),
+            Self::Recent2000 => Some(2_000),
+            Self::Recent10000 => Some(10_000),
+            Self::Unlimited => None,
+        }
     }
 }
 
@@ -98,7 +140,7 @@ pub struct Progress {
     pub threads: u64,
     /// The oldest date All Mail is kept back to, without a gap.
     pub oldest_ms: Option<i64>,
-    /// It reached the window or the account's oldest mail.
+    /// It reached the window, the account's oldest mail or this job's count limit.
     pub done: bool,
     /// A job is running (`Backfill`), and paused.
     pub running: bool,
@@ -116,16 +158,25 @@ fn all_mail() -> String {
 /// Its requests go in the background (`quota::background`): they wait for what Gmail's
 /// rate limit leaves, and never before a request someone is waiting for.
 pub fn backfill_step(client: &mail::Client, db: &MailStore) -> Result<Step> {
-    step(client, db, None)
+    step(client, db, None, None)
 }
 
 /// `backfill_step`; while `hold` is set, its requests give up waiting for units at once
 /// (`quota::Held`).
-fn step(client: &mail::Client, db: &MailStore, hold: Option<&Arc<AtomicBool>>) -> Result<Step> {
-    if progress(db)?.done {
+fn step(
+    client: &mail::Client,
+    db: &MailStore,
+    hold: Option<&Arc<AtomicBool>>,
+    limit: Option<u64>,
+) -> Result<Step> {
+    let kept = progress_for(db, limit)?;
+    if kept.done {
         return Ok(Step::Done);
     }
-    let fill = || extend(client, db, &all_mail(), View::AllMail, None, FETCH, None);
+    let count = limit.map_or(FETCH, |max| {
+        max.saturating_sub(kept.threads).min(FETCH as u64) as usize
+    });
+    let fill = || extend(client, db, &all_mail(), View::AllMail, None, count, None);
     let extended = match hold {
         Some(hold) => crate::quota::background_unless(hold, fill),
         None => crate::quota::background(fill),
@@ -138,24 +189,43 @@ fn step(client: &mail::Client, db: &MailStore, hold: Option<&Arc<AtomicBool>>) -
 
 /// How far the fill is, from the store (also when no job runs). Blocking (disk).
 pub fn progress(db: &MailStore) -> Result<Progress> {
+    progress_for(db, None)
+}
+
+// A target applies to this worker only. Never mark the mailbox complete at the
+// count limit, since scrolling and a later larger target need its next page.
+fn progress_for(db: &MailStore, limit: Option<u64>) -> Result<Progress> {
     db.read(move |db| {
+        let full = super::budget::at_capacity(db)?;
         let name = all_mail();
         let Some(kept) = mailbox(db, &name)? else {
-            return Ok(Progress::default());
+            return Ok(Progress {
+                done: full || limit == Some(0),
+                ..Progress::default()
+            });
+        };
+        // Other folders can have contributed isolated older rows. Only the
+        // contiguous range of All Mail counts towards a bounded download.
+        let floor = if limit.is_some() && !kept.complete {
+            kept.edge.unwrap_or(super::Cursor::TOP)
+        } else {
+            super::Cursor::BOTTOM
         };
         let threads: i64 = db.query_row(
-            "SELECT count(*) FROM members WHERE mailbox = ?1",
-            params![name],
+            "SELECT count(*) FROM members WHERE mailbox = ?1 AND (timestamp_ms, thread) >= (?2, ?3)",
+            params![name, floor.timestamp_ms, floor.thread],
             |r| r.get(0),
         )?;
         let oldest_ms = kept.edge.map(|e| e.timestamp_ms);
         // At the window, and the window no longer than when it got there.
         let at_window = kept.at_window
             && cutoff_of(db)?.is_some_and(|cutoff| oldest_ms.is_none_or(|edge| cutoff >= edge));
+        let threads = threads.max(0) as u64;
+        let at_limit = limit.is_some_and(|max| threads >= max);
         Ok(Progress {
-            threads: threads.max(0) as u64,
+            threads,
             oldest_ms,
-            done: !kept.stale && (kept.complete || at_window),
+            done: full || (!kept.stale && (kept.complete || at_window)) || at_limit,
             ..Default::default()
         })
     })
@@ -185,28 +255,32 @@ impl Backfill {
     /// Starts filling the account's older mail, page by page at `pace`, back to the
     /// store's window.
     pub fn start(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
-        Self::start_with(client, db, pace, false)
+        Self::start_limited(client, db, pace, false, SyncLimit::Unlimited)
     }
 
     /// For providers with their own request scheduler. After a successful page,
     /// idle for its elapsed time, capped by the usual pause.
     pub fn start_adaptive(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
-        Self::start_with(client, db, pace, true)
+        Self::start_limited(client, db, pace, true, SyncLimit::Unlimited)
     }
 
-    fn start_with(
+    /// Fill up to the conversation target or the store's time window, whichever
+    /// comes first. The target never evicts existing rows or limits user requests.
+    pub fn start_limited(
         client: Arc<mail::Client>,
         db: Arc<MailStore>,
         pace: Pace,
         adaptive: bool,
+        target: SyncLimit,
     ) -> Backfill {
+        let limit = target.conversations();
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 stop: false,
                 paused: false,
                 progress: Progress {
                     running: true,
-                    ..progress(&db).unwrap_or_default()
+                    ..Progress::default()
                 },
             }),
             wake: Condvar::new(),
@@ -215,7 +289,7 @@ impl Backfill {
         let running = shared.clone();
         let started = std::thread::Builder::new()
             .name("nimbra-backfill".into())
-            .spawn(move || run(&*client, &db, pace, &running, adaptive));
+            .spawn(move || run(&*client, &db, pace, &running, adaptive, limit));
         if started.is_err() {
             locked(&shared.control).progress.running = false;
         }
@@ -269,7 +343,14 @@ fn page_pause(pace: Pace, adaptive: bool, elapsed: Duration) -> Duration {
     }
 }
 
-fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adaptive: bool) {
+fn run(
+    client: &mail::Client,
+    db: &MailStore,
+    pace: Pace,
+    shared: &Shared,
+    adaptive: bool,
+    limit: Option<u64>,
+) {
     let mut wait = pace.pause;
     loop {
         {
@@ -283,9 +364,11 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             }
         }
         let started = Instant::now();
-        let step = step(client, db, Some(&shared.hold));
+        let step = step(client, db, Some(&shared.hold), limit);
+        // Never hold the UI's progress lock across a database read.
+        let now = progress_for(db, limit);
         let mut control = locked(&shared.control);
-        if let Ok(now) = progress(db) {
+        if let Ok(now) = now {
             control.progress.threads = now.threads;
             control.progress.oldest_ms = now.oldest_ms;
             control.progress.done = now.done;
@@ -295,7 +378,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
                 control.progress.done = true;
                 control.progress.error = None;
                 eprintln!(
-                    "nimbra: older mail all kept ({} threads)",
+                    "nimbra: history download finished ({} threads)",
                     control.progress.threads
                 );
                 break;

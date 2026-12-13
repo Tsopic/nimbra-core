@@ -187,6 +187,111 @@ fn websocket_push_requires_a_secure_api_peer_and_explicit_support() {
     }
 }
 
+#[cfg(feature = "jmap-shared")]
+#[test]
+fn shared_display_names_are_not_used_as_senders() {
+    let fake = Fake::start();
+    {
+        let mut model = fake.model();
+        model.delegated = true;
+        model.shared_submission = true;
+        model.identities = vec![("wild".into(), "Team".into(), "*@example.com".into())];
+    }
+    let owner = fake.client();
+    let mailbox = owner.shared_mailboxes().unwrap().remove(0);
+    assert_eq!(mailbox.name, "Team Inbox");
+    assert_eq!(owner.shared_sender(&mailbox.id).unwrap(), None);
+    fake.model()
+        .identities
+        .push(("team".into(), "Team".into(), "team@example.com".into()));
+    let sender = owner.shared_sender(&mailbox.id).unwrap().unwrap();
+    assert_eq!(sender, "team@example.com");
+    assert!(owner.identities.lock().unwrap().is_none());
+    let mut server = owner.server.clone();
+    server.shared = Some(Delegation {
+        owner: "a1".into(),
+        account_id: mailbox.id,
+    });
+    let client = Client::new("b2".into(), sender, server, fake::TOKEN.into());
+    client
+        .save_draft(None, &outgoing("ana@x.test", "Plan"))
+        .unwrap();
+    client
+        .send_message(&outgoing("ana@x.test", "Hello"))
+        .unwrap();
+    let model = fake.model();
+    let submission = &model.submissions[0]["spec"];
+    assert_eq!(submission["identityId"], "team");
+    assert_eq!(
+        submission["envelope"]["mailFrom"]["email"],
+        "team@example.com"
+    );
+    for batch in &model.requests {
+        for call in batch.as_array().unwrap() {
+            assert_eq!(call[1]["accountId"], fake::ACCOUNT);
+        }
+    }
+}
+
+#[cfg(feature = "jmap-shared")]
+#[test]
+fn shared_mail_reads_only_the_selected_account_and_never_falls_back() {
+    let fake = Fake::start();
+    fake.model().delegated = true;
+    three_threads(&fake);
+    let owner = fake.client();
+    let listed = owner.shared_mailboxes().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "team@example.com");
+    assert!(listed[0].read_only && !listed[0].can_send);
+    assert_eq!(owner.shared_sender(&listed[0].id).unwrap(), None);
+    assert!(owner.shared_sender("owner").is_err());
+    let mut server = owner.server.clone();
+    server.shared = Some(Delegation {
+        owner: "a1".into(),
+        account_id: listed[0].id.clone(),
+    });
+    let delegate = || {
+        Client::new(
+            "b2".into(),
+            listed[0].name.clone(),
+            server.clone(),
+            fake::TOKEN.into(),
+        )
+    };
+    let client = delegate();
+    let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(client.session().unwrap().max_mailboxes, Some(1));
+    let requests = fake.model().requests.clone();
+    assert!(!requests.is_empty());
+    for batch in &requests {
+        for call in batch.as_array().unwrap() {
+            assert_eq!(call[1]["accountId"], fake::ACCOUNT);
+        }
+    }
+    assert!(
+        client
+            .call_one("Mailbox/get", json!({"accountId": "owner"}))
+            .is_err()
+    );
+    assert!(
+        client
+            .call_one("Email/set", json!({"accountId": fake::ACCOUNT}))
+            .is_err()
+    );
+    assert!(
+        client
+            .call_one("Identity/get", json!({"accountId": fake::ACCOUNT}))
+            .is_err()
+    );
+    assert!(client.upload_blob(b"test", "text/plain").is_err());
+    assert!(client.address_books().is_err());
+    fake.model().delegated = false;
+    assert!(delegate().session().is_err());
+    assert_eq!(fake.model().requests, requests);
+}
+
 #[test]
 fn template_values_are_percent_encoded() {
     assert_eq!(
@@ -405,7 +510,7 @@ fn a_mailbox_is_listed_as_threads_newest_first_a_page_at_a_time() {
     let (rows, next) = client.threads_page(View::Inbox, None, 2, None).unwrap();
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, [ana.as_str(), cleo.as_str()]);
-    assert_eq!(next.as_deref(), Some("2"));
+    assert!(next.as_deref().unwrap().starts_with("a1:2:"));
     let first = &rows[0];
     assert_eq!(first.message_count, 2);
     assert_eq!(first.subject, "Lunch");
@@ -422,9 +527,12 @@ fn a_mailbox_is_listed_as_threads_newest_first_a_page_at_a_time() {
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].id, ben);
     assert_eq!(next, None);
-    assert_eq!(
-        client.page_after(View::Inbox, None, 2).unwrap().as_deref(),
-        Some("2")
+    assert!(
+        client
+            .page_after(View::Inbox, None, 2)
+            .unwrap()
+            .unwrap()
+            .starts_with("a1:2:")
     );
     assert_eq!(client.page_after(View::Inbox, None, 3).unwrap(), None);
     // One request a page: the query, then by back-references its threads and their mail.
@@ -456,7 +564,7 @@ fn threads_with_more_mail_than_one_get_takes_are_read_in_parts() {
     );
     assert_eq!(rows[0].id, ana);
     assert_eq!(rows[0].message_count, 2);
-    assert_eq!(next.as_deref(), Some("1"));
+    assert!(next.as_deref().unwrap().starts_with("a1:1:"));
     fake.model().max_get = 1;
     let client = fake.client();
     assert_eq!(client.thread(&ana).unwrap().len(), 2);
@@ -1409,29 +1517,46 @@ fn mail_sent_to_oneself_is_one_message_with_the_labels_of_both_copies() {
 
 #[test]
 fn state_events_wake_only_when_mail_moves() {
+    use events::StateChange::*;
     let mut known = std::collections::HashMap::new();
     let event = |email: &str, mailbox: &str| {
         json!({ "@type": "StateChange", "changed": { "u1": { "Email": email, "Mailbox": mailbox, "Thread": "x" } } })
             .to_string()
     };
     let first = events::changed_states(&event("e1", "m1"), "u1", &mut known, true);
-    assert_eq!(first, Some(false), "the first event says where things are");
+    assert_eq!(
+        first,
+        Some(Unchanged),
+        "the first event says where things are"
+    );
     assert_eq!(
         events::changed_states(&event("e1", "m1"), "u1", &mut known, false),
-        Some(false)
+        Some(Unchanged)
     );
     assert_eq!(
         events::changed_states(&event("e2", "m1"), "u1", &mut known, false),
-        Some(true)
+        Some(Email("e2".into()))
+    );
+    assert_eq!(
+        events::changed_states(&event("e2", "m2"), "u1", &mut known, false),
+        Some(Mailbox)
+    );
+    assert_eq!(
+        events::changed_states(&event("e2b", "m3"), "u1", &mut known, false),
+        Some(Email("e2b".into()))
+    );
+    assert_eq!(
+        events::changed_states(&event("e2b", "m3"), "u1", &mut known, false),
+        Some(Unchanged)
     );
     // A new stream that says something else than the last: missed while away.
     assert_eq!(
         events::changed_states(&event("e3", "m1"), "u1", &mut known, true),
-        Some(true)
+        Some(Email("e3".into()))
     );
     assert_eq!(
         events::changed_states(&event("e9", "m9"), "other", &mut known, false),
-        Some(false)
+        Some(Unchanged)
     );
     assert_eq!(
         events::changed_states("{\"@type\":\"Other\"}", "u1", &mut known, false),
@@ -1578,6 +1703,8 @@ const TOKEN_FOR_TESTS: &str = fake::TOKEN;
 fn only_fastmails_own_session_is_fastmail() {
     let server = |url: &str| super::Server {
         session_url: url.to_string(),
+        #[cfg(feature = "jmap-shared")]
+        shared: None,
         username: "me@example.com".to_string(),
         login: None,
     };
@@ -1879,6 +2006,61 @@ fn cold_inbox_batches_the_sidebar_and_sync_point() {
         store.close();
         std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
+}
+
+#[test]
+fn on_demand_history_leaves_older_jmap_mail_searchable_and_pageable() {
+    use crate::mailstore::{self, MailStore, Window};
+    let fake = Fake::start();
+    for i in 0..850 {
+        let from = if i == 0 {
+            "archive@x.test"
+        } else {
+            "recent@x.test"
+        };
+        fake.deliver(
+            &message(
+                &format!("item{i}@x.test"),
+                from,
+                ME,
+                &format!("Item {i}"),
+                "",
+                "Body",
+            ),
+            "inbox",
+            &[],
+            1000 + i * 1000,
+        );
+    }
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let client = fake.client();
+    let (_, first) = mailstore::initial_page(&client, &db, View::Inbox, None, 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.rows.len(), 50);
+    assert_eq!(db.counts().unwrap().0, 50);
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(mailstore::backfill_progress(&db).unwrap().threads, 0);
+    let search =
+        mailstore::page(&client, &db, View::Search, Some("from:archive"), None, 50).unwrap();
+    assert_eq!(search.rows.len(), 1);
+    assert_eq!(db.counts().unwrap().0, 50);
+    let next =
+        mailstore::page(&client, &db, View::Inbox, None, first.cursor.as_deref(), 50).unwrap();
+    assert_eq!(next.rows.len(), 50);
+    assert_eq!(db.counts().unwrap().0, 100);
+    fake.deliver(
+        &message("new@x.test", "arrival@x.test", ME, "New", "", "Body"),
+        "inbox",
+        &[],
+        1_000_000,
+    );
+    mailstore::sync(&client, &db, &[]).unwrap();
+    assert_eq!(db.counts().unwrap().0, 101);
+    assert_eq!(mailstore::backfill_progress(&db).unwrap().threads, 0);
+    db.close();
+    std::fs::remove_dir_all(db.path().parent().unwrap()).unwrap();
 }
 
 #[test]

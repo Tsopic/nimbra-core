@@ -18,6 +18,8 @@
 //! ids or keys.
 
 mod backfill;
+pub(super) mod budget;
+pub use budget::CacheBudget;
 mod import;
 mod network;
 
@@ -38,7 +40,7 @@ use crate::rich::Block;
 use crate::store::{DbKey, Store};
 
 pub use backfill::{
-    Backfill, Pace, Progress, Step, Window, backfill_step, progress as backfill_progress,
+    Backfill, Pace, Progress, Step, SyncLimit, Window, backfill_step, progress as backfill_progress,
 };
 pub use network::{Page, Synced, attachment_flags, initial_page, page, recheck, sync};
 
@@ -191,6 +193,7 @@ impl MailStore {
             .spawn(move || {
                 ON_WRITER.set(true);
                 let mut connection = connection;
+                let mut retry_compact = Instant::now();
                 loop {
                     match jobs.recv_timeout(QUIET) {
                         Ok(job) => {
@@ -203,6 +206,13 @@ impl MailStore {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if idle.swap(false, Ordering::SeqCst) {
+                                // Let the user finish browsing or changing the window
+                                // before rebuilding a substantially smaller database.
+                                if Instant::now() >= retry_compact
+                                    && reclaim_space(&connection).is_err()
+                                {
+                                    retry_compact = Instant::now() + Duration::from_secs(3600);
+                                }
                                 release_memory(&connection, &idle_readers);
                             }
                         }
@@ -365,7 +375,8 @@ impl MailStore {
                 tx.execute_batch(
                     "DELETE FROM search; DELETE FROM members; DELETE FROM contents;
                      DELETE FROM threads; DELETE FROM mailboxes; DELETE FROM listed;
-                     DELETE FROM state WHERE key <> 'imported';",
+                     DELETE FROM cache_pending;
+                     DELETE FROM state WHERE key NOT IN ('imported', 'cache_budget', 'window');",
                 )?;
                 Ok(())
             });
@@ -480,13 +491,15 @@ impl MailStore {
                 .query_row(params![id], |row| read_row(row, false, None))
                 .optional()?)
         })?;
-        if let Some((rowid, row)) = &found
-            && row.loaded
-        {
+        if let Some((rowid, _)) = &found {
             let rowid = *rowid;
             self.write_soon(move |tx| {
                 tx.execute(
                     "UPDATE contents SET opened_ms = ?2 WHERE thread = ?1",
+                    params![rowid, now_ms()],
+                )?;
+                tx.execute(
+                    "UPDATE threads SET fetched_ms = ?2 WHERE rowid = ?1",
                     params![rowid, now_ms()],
                 )?;
                 Ok(())
@@ -601,20 +614,39 @@ impl MailStore {
 
     /// Keeps the store within its window and budget: threads whose latest message is
     /// older than the window go (their rows, messages and search entries; drafts stay),
-    /// and past `CONTENT_BUDGET` of messages the least recently opened threads' messages
-    /// go (their rows stay; the messages are fetched again when opened). Blocking (disk).
+    /// and applies the configured total cache budget, evicting bodies before summaries.
+    /// Without a configured budget, the legacy `CONTENT_BUDGET` body limit applies.
+    /// Drafts and pending local label changes stay. Blocking (disk).
     pub fn prune(&self) -> Result<()> {
         self.prune_to(CONTENT_BUDGET)
     }
 
     pub(crate) fn prune_to(&self, content_bytes: u64) -> Result<()> {
-        self.write(move |tx| {
-            if let Some(cutoff) = window_of(tx)?.cutoff_ms(now_ms()) {
-                prune_window(tx, cutoff)?;
+        self.write(move |tx| trim(tx, content_bytes))
+    }
+
+    /// Enqueues a preference change in the same order as other writes. The next
+    /// background page waits for this transaction before it reads the window.
+    pub fn set_window_soon(&self, window: Window) {
+        self.write_soon(move |tx| {
+            if window_of(tx)? != window {
+                set_value(tx, WINDOW, &window)?;
+                trim(tx, CONTENT_BUDGET)?;
             }
-            prune_listed(tx)?;
-            prune_contents(tx, content_bytes)
-        })
+            Ok(())
+        });
+    }
+}
+
+fn trim(tx: &Transaction, content_bytes: u64) -> Result<()> {
+    if let Some(cutoff) = window_of(tx)?.cutoff_ms(now_ms()) {
+        prune_window(tx, cutoff)?;
+    }
+    prune_listed(tx)?;
+    if budget::configured(tx)? {
+        Ok(()) // Checked once at transaction commit.
+    } else {
+        prune_contents(tx, content_bytes)
     }
 }
 
@@ -625,9 +657,10 @@ pub const CONTENT_BUDGET: u64 = 1 << 30;
 /// A cursor past the window: the server's page token after it (`page`).
 pub(crate) const PAST_WINDOW: &str = "past:";
 /// Drafts are kept whatever their age.
-const NOT_A_DRAFT: &str = "labels NOT LIKE '%\"DRAFT\"%'";
+const NOT_A_DRAFT: &str =
+    "rowid NOT IN (SELECT thread FROM cache_pending) AND labels NOT LIKE '%\"DRAFT\"%'";
 /// `NOT_A_DRAFT` for a listed row, whose labels are inside its JSON.
-const NOT_A_DRAFT_ROW: &str = "row NOT LIKE '%\"DRAFT\"%'";
+const NOT_A_DRAFT_ROW: &str = "row NOT LIKE '%\"DRAFT\"%' AND id NOT IN (SELECT t.id FROM threads t JOIN cache_pending p ON p.thread = t.rowid)";
 
 fn window_of(db: &Connection) -> Result<Window> {
     Ok(get_value(db, WINDOW)?.unwrap_or_default())
@@ -689,6 +722,10 @@ fn relabel_in(tx: &Transaction, id: &str, add: &[String], remove: &[String]) -> 
     summary.unread = summary.labels.iter().any(|l| l == "UNREAD");
     summary.starred = summary.labels.iter().any(|l| l == "STARRED");
     let rowid = put_thread(tx, &kept.summary, None)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO cache_pending (thread) VALUES (?1)",
+        params![rowid],
+    )?;
     place(tx, rowid, &kept.summary, &mailboxes(tx)?)?;
     Ok(())
 }
@@ -786,6 +823,22 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
     Ok(connection)
 }
 
+/// SQLite normally reuses pages. Return disk space to the OS after a large
+/// trim, off the sync path. Rewriting the whole encrypted database for a few
+/// expired messages would cost more than keeping the pages for tomorrow.
+fn reclaim_space(connection: &Connection) -> rusqlite::Result<()> {
+    let free: i64 = connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    // 256 pages is 1 MiB with SQLCipher's default page size.
+    if free < 256 {
+        return Ok(());
+    }
+    let pages: i64 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    if free * 4 >= pages {
+        compact(connection)?;
+    }
+    Ok(())
+}
+
 /// Rebuilds the file without its free pages, then folds the write-ahead log in and
 /// truncates it.
 fn compact(connection: &Connection) -> rusqlite::Result<()> {
@@ -799,6 +852,7 @@ fn in_transaction<R>(
 ) -> Result<R> {
     let tx = connection.transaction()?;
     let answer = work(&tx)?;
+    budget::check(&tx)?;
     tx.commit()?;
     Ok(answer)
 }
@@ -926,6 +980,7 @@ const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
 fn tidy(connection: &mut Connection) -> Result<()> {
     keep_attachments(connection)?;
     keep_listed(connection)?;
+    connection.execute_batch("CREATE TABLE IF NOT EXISTS cache_pending (thread INTEGER PRIMARY KEY REFERENCES threads(rowid) ON DELETE CASCADE);")?;
     if get_value::<bool>(connection, LEFT_SPAM_AND_TRASH)?.is_some() {
         return Ok(());
     }
@@ -1328,8 +1383,8 @@ impl MailStore {
 /// Keeps `listed` to its newest `MOST_LISTED`.
 fn prune_listed(tx: &Transaction) -> Result<()> {
     tx.execute(
-        "DELETE FROM listed WHERE (id, recipient) IN
-         (SELECT id, recipient FROM listed ORDER BY timestamp_ms DESC LIMIT -1 OFFSET ?1)",
+        &format!("DELETE FROM listed WHERE (id, recipient) IN
+         (SELECT id, recipient FROM listed WHERE {NOT_A_DRAFT_ROW} ORDER BY timestamp_ms DESC LIMIT -1 OFFSET ?1)"),
         params![MOST_LISTED],
     )?;
     Ok(())
@@ -1511,6 +1566,10 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
     tx.execute(
         "UPDATE members SET timestamp_ms = ?2 WHERE thread = ?1",
         params![rowid, summary.timestamp_ms],
+    )?;
+    tx.execute(
+        "DELETE FROM cache_pending WHERE thread = ?1",
+        params![rowid],
     )?;
     index(tx, rowid)?;
     Ok(rowid)

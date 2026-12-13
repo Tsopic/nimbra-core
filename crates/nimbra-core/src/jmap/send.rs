@@ -11,6 +11,9 @@
 //! sent; otherwise it may have been (`MayHaveArrived`), and it is never sent again by
 //! itself.
 
+pub mod scheduled;
+pub use scheduled::{RecipientDelivery, Refused, Settled, Submission};
+
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -44,7 +47,7 @@ pub(crate) struct Identity {
 
 impl Identity {
     /// Whether mail from `address` may go as this identity.
-    fn sends_as(&self, address: &str) -> bool {
+    pub(super) fn sends_as(&self, address: &str) -> bool {
         let address = address.trim();
         if self.email.eq_ignore_ascii_case(address) {
             return true;
@@ -59,10 +62,19 @@ impl Identity {
 impl Client {
     /// The identities, fetched now. Blocking (network).
     fn fresh_identities(&self) -> Result<Vec<Identity>> {
+        let identities = self.identities_for(&self.account_id()?)?;
+        *self.identities.lock().unwrap() = Some(identities.clone());
+        Ok(identities)
+    }
+
+    pub(super) fn identities_for(&self, account_id: &str) -> Result<Vec<Identity>> {
         let answer = self.call_one(
             "Identity/get",
-            json!({ "accountId": self.account_id()?, "ids": null }),
+            json!({ "accountId": account_id, "ids": null }),
         )?;
+        if answer["accountId"].as_str() != Some(account_id) {
+            bail!("The server returned identities for a different account.");
+        }
         let identities: Vec<Identity> = answer
             .get("list")
             .and_then(Value::as_array)
@@ -84,7 +96,6 @@ impl Client {
                 })
             })
             .collect();
-        *self.identities.lock().unwrap() = Some(identities.clone());
         Ok(identities)
     }
 
@@ -116,7 +127,9 @@ impl Client {
             .fresh_identities()?
             .into_iter()
             .filter(|i| {
-                crate::mail::is_address(&i.email) && !i.email.eq_ignore_ascii_case(&self.email)
+                !i.email.starts_with("*@")
+                    && crate::mail::is_address(&i.email)
+                    && !i.email.eq_ignore_ascii_case(&self.email)
             })
             .map(|i| Alias {
                 address: i.email,
@@ -172,6 +185,11 @@ impl Client {
     /// draft and read, and the draft it replaces (`id`) deleted in the same request, when
     /// it is still one. Blocking (network: the old draft, the upload, one request).
     pub(super) fn keep_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
+        // A draft the server may still send is not changed under it.
+        let _held = match id {
+            Some(id) => self.guard_draft(id)?,
+            None => None,
+        };
         let extra = self.kept_files(outgoing)?;
         let from = self.sender(outgoing)?;
         let message_id = crate::mail::new_message_id(&from.address)?;
@@ -253,6 +271,8 @@ impl Client {
     /// from the address it was saved with, then deletes it. Blocking (network).
     pub(super) fn send_draft_as_saved(&self, id: &str) -> Result<()> {
         checked(id, "draft").map_err(before_sending)?;
+        // Nor sent a second time from here.
+        let _held = self.guard_draft(id)?;
         let email = self
             .emails(&[id.to_string()], META)
             .map_err(before_sending)?

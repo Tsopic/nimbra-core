@@ -307,7 +307,8 @@ answered "too many requests". `quota.rs` keeps the limit on this side:
 
 ## Retention and disk use
 
-**The window** (`Window`, the setting "Keep mail on this Mac for"): `ThreeMonths`,
+**The window** (`Window`, the setting "Keep mail on this Mac for"): `OneDay`,
+`SevenDays`, `ThirtyDays`, `ThreeMonths`,
 `SixMonths`, `OneYear` (the default), `TwoYears`, `FiveYears`, `Everything`.
 `MailStore::window()` and `set_window(window)` read and change it. It is kept in the
 database. `Window::ALL` lists the choices in order for the Settings row.
@@ -328,7 +329,10 @@ database. `Window::ALL` lists the choices in order for the Settings row.
   Their rows stay, and the messages are fetched again when opened. It is a constant for
   now, not a setting.
 - Rows: about 1 KB each with the index, so 100,000 threads is about 100 MB.
-- Not done yet: `VACUUM` after a large prune (SQLite reuses the freed pages meanwhile).
+- SQLite reuses freed pages for incoming mail. After 10 seconds without a write,
+  the writer compacts the encrypted database if at least 256 pages and a quarter
+  of the file are free. It checkpoints and truncates the write-ahead log when
+  readers permit. A failed compaction can retry after an hour of backoff.
 
 ## Migration
 
