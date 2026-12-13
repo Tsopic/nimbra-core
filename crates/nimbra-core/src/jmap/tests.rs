@@ -1882,14 +1882,14 @@ fn failed_first_page_does_not_checkpoint_and_arrivals_during_retry_are_synced() 
     let (snapshot, page) = initial().unwrap().unwrap();
     assert_eq!(page.rows.len(), 1);
     assert_eq!(db.history().unwrap(), Some(snapshot.history_id));
-    let synced = mailstore::sync(&client, &db, &[]).unwrap();
+    assert_eq!(snapshot.counts["INBOX"].0, 0);
+    let ids = ["INBOX".to_string()];
+    let synced = mailstore::sync(&client, &db, &ids).unwrap();
+    assert_eq!(synced.counts.unwrap()["INBOX"].0, 1);
     assert_eq!(synced.new_unread_inbox, [page.rows[0].id.clone().unwrap()]);
-    assert!(
-        mailstore::sync(&client, &db, &[])
-            .unwrap()
-            .new_unread_inbox
-            .is_empty()
-    );
+    let unchanged = mailstore::sync(&client, &db, &ids).unwrap();
+    assert!(unchanged.new_unread_inbox.is_empty());
+    assert!(unchanged.counts.is_none());
     db.close();
     std::fs::remove_dir_all(db.path().parent().unwrap()).unwrap();
 }

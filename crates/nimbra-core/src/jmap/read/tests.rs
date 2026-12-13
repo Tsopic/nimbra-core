@@ -18,6 +18,7 @@ fn downloads_overlap_but_only_one_pair_is_retained_and_consumed_in_order() {
     quota::interactive(|| {
         ordered_downloads(
             &[0, 1, 2, 3, 4, 5],
+            4,
             |&item| {
                 assert_eq!(quota::current(), Priority::Interactive);
                 assert_eq!(consumed.load(Ordering::SeqCst), item / 2 * 2);
@@ -59,6 +60,7 @@ fn background_downloads_run_sequentially_on_the_calling_thread() {
     quota::background(|| {
         ordered_downloads(
             &[0, 1, 2],
+            4,
             |&item| {
                 assert_eq!(std::thread::current().id(), caller);
                 assert_eq!(quota::current(), Priority::Background);
@@ -81,6 +83,7 @@ fn errors_keep_input_precedence_and_do_not_start_the_next_pair() {
     let mut consumed = Vec::new();
     let error = ordered_downloads(
         &[0, 1, 2, 3],
+        4,
         |&item| -> anyhow::Result<()> {
             asked.lock().unwrap().push(item);
             anyhow::bail!("failed {item}")
@@ -104,6 +107,7 @@ fn odd_tail_and_empty_threads_need_no_extra_downloads() {
         let mut output = Vec::new();
         ordered_downloads(
             items,
+            4,
             |&item| Ok(item),
             |_, raw| {
                 output.push(raw);
@@ -163,4 +167,28 @@ fn thread_reads_preserve_mime_order_and_reuse_cached_raw_messages() {
     assert_eq!(before, 5);
     assert_eq!(client.read_thread(&thread).unwrap().len(), 5);
     assert_eq!(downloads(), before);
+}
+
+#[test]
+fn a_single_available_slot_never_queues_a_companion_behind_a_slow_download() {
+    let caller = std::thread::current().id();
+    for (priority, limit) in [(Priority::Interactive, 1), (Priority::Foreground, 2)] {
+        quota::with(priority, || {
+            let mut output = Vec::new();
+            ordered_downloads(
+                &[1, 2],
+                limit,
+                |&item| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    Ok(item)
+                },
+                |_, value| {
+                    output.push(value);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(output, [1, 2]);
+        });
+    }
 }

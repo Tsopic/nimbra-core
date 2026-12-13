@@ -40,10 +40,13 @@ fn keep_raw(kept: &mut VecDeque<(String, Arc<Vec<u8>>)>, key: &str, raw: Arc<Vec
 /// Background fills stay on the calling thread, including their cancellation context.
 fn ordered_downloads<T: Sync, R: Send>(
     items: &[T],
+    limit: usize,
     download: impl Fn(&T) -> Result<R> + Sync,
     mut consume: impl FnMut(&T, R) -> Result<()>,
 ) -> Result<()> {
-    if crate::quota::current() == crate::quota::Priority::Background {
+    if super::scheduler::capacity(limit) == 1
+        || crate::quota::current() == crate::quota::Priority::Background
+    {
         for item in items {
             consume(item, download(item)?)?;
         }
@@ -126,8 +129,17 @@ impl Client {
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
         let copies = super::by_message(&emails, mailboxes.role_id("trash"));
+        // The metadata request loaded the session. If the server just invalidated
+        // it, keep this read sequential until the new budget is known.
+        let limit = self
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(1, |s| s.limits.concurrent);
         ordered_downloads(
             &copies,
+            limit,
             |copies| self.raw_of(copies[0]),
             |copies, raw| {
                 let email = copies[0];

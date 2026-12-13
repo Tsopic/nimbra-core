@@ -28,6 +28,16 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// One slot stays available for an interactive read when the server allows it.
+/// Background requests also serialize with each other, even across clients.
+pub(super) fn capacity(limit: usize) -> usize {
+    let limit = limit.clamp(1, 4);
+    match quota::current() {
+        Priority::Interactive => limit,
+        _ => (limit - 1).max(1),
+    }
+}
+
 impl Scheduler {
     /// Delegated accounts pass their credential owner's id, rather than the mailbox id.
     /// Empty and synthetic test accounts get independent schedulers.
@@ -51,7 +61,7 @@ impl Scheduler {
     }
 
     fn acquire_by(&self, limit: usize, deadline: Instant) -> anyhow::Result<Permit<'_>> {
-        let limit = limit.clamp(1, 4);
+        let limit = capacity(limit);
         let priority = quota::current();
         let mut state = locked(&self.state);
         let ticket = state.next;
@@ -63,10 +73,8 @@ impl Scheduler {
                 .iter()
                 .max_by_key(|(id, p)| (p.rank(), std::cmp::Reverse(*id)))
                 .map(|(id, _)| *id);
-            let available = state.active < limit
-                && (priority != Priority::Background || !state.background)
-                // Keep a slot for a search that arrives while other work is running.
-                && (priority == Priority::Interactive || limit == 1 || state.active < limit - 1);
+            let available =
+                state.active < limit && (priority != Priority::Background || !state.background);
             let error = if quota::held() {
                 Some(anyhow::Error::new(quota::Held))
             } else if Instant::now() >= deadline {
