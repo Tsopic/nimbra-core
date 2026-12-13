@@ -40,7 +40,7 @@ use crate::store::{DbKey, Store};
 pub use backfill::{
     Backfill, Pace, Progress, Step, Window, backfill_step, progress as backfill_progress,
 };
-pub use network::{Page, Synced, attachment_flags, page, recheck, sync};
+pub use network::{Page, Synced, attachment_flags, initial_page, page, recheck, sync};
 
 /// The schema's version, in `PRAGMA user_version`: 2 added `threads.authenticity`
 /// (`migrate`).

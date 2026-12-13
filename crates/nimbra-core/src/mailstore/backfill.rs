@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::params;
@@ -125,7 +125,7 @@ fn step(client: &mail::Client, db: &MailStore, hold: Option<&Arc<AtomicBool>>) -
     if progress(db)?.done {
         return Ok(Step::Done);
     }
-    let fill = || extend(client, db, &all_mail(), View::AllMail, None, FETCH);
+    let fill = || extend(client, db, &all_mail(), View::AllMail, None, FETCH, None);
     let extended = match hold {
         Some(hold) => crate::quota::background_unless(hold, fill),
         None => crate::quota::background(fill),
@@ -185,6 +185,21 @@ impl Backfill {
     /// Starts filling the account's older mail, page by page at `pace`, back to the
     /// store's window.
     pub fn start(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
+        Self::start_with(client, db, pace, false)
+    }
+
+    /// For providers with their own request scheduler. After a successful page,
+    /// idle for its elapsed time, capped by the usual pause.
+    pub fn start_adaptive(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
+        Self::start_with(client, db, pace, true)
+    }
+
+    fn start_with(
+        client: Arc<mail::Client>,
+        db: Arc<MailStore>,
+        pace: Pace,
+        adaptive: bool,
+    ) -> Backfill {
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 stop: false,
@@ -200,7 +215,7 @@ impl Backfill {
         let running = shared.clone();
         let started = std::thread::Builder::new()
             .name("nimbra-backfill".into())
-            .spawn(move || run(&*client, &db, pace, &running));
+            .spawn(move || run(&*client, &db, pace, &running, adaptive));
         if started.is_err() {
             locked(&shared.control).progress.running = false;
         }
@@ -244,7 +259,15 @@ impl Drop for Backfill {
     }
 }
 
-fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
+fn page_pause(pace: Pace, adaptive: bool, elapsed: Duration) -> Duration {
+    if adaptive {
+        elapsed.max(Duration::from_millis(150)).min(pace.pause)
+    } else {
+        pace.pause
+    }
+}
+
+fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adaptive: bool) {
     let mut wait = pace.pause;
     loop {
         {
@@ -257,6 +280,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
                 break;
             }
         }
+        let started = Instant::now();
         let step = step(client, db, Some(&shared.hold));
         let mut control = locked(&shared.control);
         if let Ok(now) = progress(db) {
@@ -276,7 +300,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
             }
             Ok(Step::More) => {
                 control.progress.error = None;
-                wait = pace.pause;
+                wait = page_pause(pace, adaptive, started.elapsed());
             }
             // Paused or stopped while it waited: asked again on resume, no error.
             Err(error) if error.is::<crate::quota::Held>() => {}
@@ -295,6 +319,9 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
                 }
                 // Slower after each failure, up to the longest wait.
                 wait = (wait.max(pace.pause) * 2).min(pace.longest_wait);
+                if adaptive && error.is::<mail::RateLimited>() {
+                    wait = wait.max(Duration::from_secs(5)).min(pace.longest_wait);
+                }
                 eprintln!(
                     "nimbra: older mail paused ({why}); trying again in {} s",
                     wait.as_secs()
@@ -337,6 +364,16 @@ fn rate_limited(error: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adaptive_pause_tracks_successful_pages_within_bounds() {
+        let pace = super::Pace::default();
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(super::page_pause(pace, true, ms(10)), ms(150));
+        assert_eq!(super::page_pause(pace, true, ms(420)), ms(420));
+        assert_eq!(super::page_pause(pace, true, ms(1500)), pace.pause);
+        assert_eq!(super::page_pause(pace, false, ms(10)), pace.pause);
+    }
+
     use super::*;
 
     #[test]

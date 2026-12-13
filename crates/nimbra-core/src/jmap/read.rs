@@ -35,6 +35,54 @@ fn keep_raw(kept: &mut VecDeque<(String, Arc<Vec<u8>>)>, key: &str, raw: Arc<Vec
     }
 }
 
+/// Download only the next pair, consuming it in input order before starting another.
+/// This bounds both live downloads and completed raw messages awaiting MIME parsing.
+/// Background fills stay on the calling thread, including their cancellation context.
+fn ordered_downloads<T: Sync, R: Send>(
+    items: &[T],
+    limit: usize,
+    download: impl Fn(&T) -> Result<R> + Sync,
+    mut consume: impl FnMut(&T, R) -> Result<()>,
+) -> Result<()> {
+    if super::scheduler::capacity(limit) == 1
+        || crate::quota::current() == crate::quota::Priority::Background
+    {
+        for item in items {
+            consume(item, download(item)?)?;
+        }
+        return Ok(());
+    }
+    let context = crate::quota::context();
+    #[cfg(test)]
+    let routes = crate::fetching::routes();
+    for pair in items.chunks(2) {
+        if pair.len() == 1 {
+            consume(&pair[0], download(&pair[0])?)?;
+            continue;
+        }
+        let (first, second) = std::thread::scope(|scope| {
+            let second = std::thread::Builder::new().spawn_scoped(scope, || {
+                let _context = crate::quota::enter(&context);
+                #[cfg(test)]
+                crate::fetching::set_routes(routes.clone());
+                download(&pair[1])
+            });
+            let first = download(&pair[0]);
+            let second = match second {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("The message download stopped."))),
+                // Thread creation failed: the caller can still finish this pair.
+                Err(_) => download(&pair[1]),
+            };
+            (first, second)
+        });
+        consume(&pair[0], first?)?;
+        consume(&pair[1], second?)?;
+    }
+    Ok(())
+}
+
 impl Client {
     /// A thread's messages with what reading them needs. Blocking (network: one request).
     fn thread_emails(&self, id: &str) -> Result<Vec<Email>> {
@@ -80,23 +128,37 @@ impl Client {
         let mut messages = Vec::new();
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
-        for copies in super::by_message(&emails, mailboxes.role_id("trash")) {
-            let email = copies[0];
-            let raw = self.raw_of(email)?;
-            if let Some(mut message) = crate::mime::message(&raw, &email.id, &receiver) {
-                if message.timestamp_ms == 0 {
-                    message.timestamp_ms = email.received_ms;
+        let copies = super::by_message(&emails, mailboxes.role_id("trash"));
+        // The metadata request loaded the session. If the server just invalidated
+        // it, keep this read sequential until the new budget is known.
+        let limit = self
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(1, |s| s.limits.concurrent);
+        ordered_downloads(
+            &copies,
+            limit,
+            |copies| self.raw_of(copies[0]),
+            |copies, raw| {
+                let email = copies[0];
+                if let Some(mut message) = crate::mime::message(&raw, &email.id, &receiver) {
+                    if message.timestamp_ms == 0 {
+                        message.timestamp_ms = email.received_ms;
+                    }
+                    message.own_copy = copies.iter().any(|copy| mailboxes.own_copy(copy));
+                    // Unread: it arrived (a copy not the user's own, as mail to oneself has) and
+                    // no such copy is seen.
+                    let mut arrived = copies.iter().filter(|copy| !mailboxes.own_copy(copy));
+                    message.unread = arrived.clone().next().is_some()
+                        && arrived.all(|copy| !copy.has(super::mapping::SEEN));
+                    message.bin = super::bin_of(copies, &mailboxes);
+                    messages.push(message);
                 }
-                message.own_copy = copies.iter().any(|copy| mailboxes.own_copy(copy));
-                // Unread: it arrived (a copy not the user's own, as mail to oneself has) and
-                // no such copy is seen.
-                let mut arrived = copies.iter().filter(|copy| !mailboxes.own_copy(copy));
-                message.unread = arrived.clone().next().is_some()
-                    && arrived.all(|copy| !copy.has(super::mapping::SEEN));
-                message.bin = super::bin_of(&copies, &mailboxes);
-                messages.push(message);
-            }
-        }
+                Ok(())
+            },
+        )?;
         messages.sort_by_key(|m| m.timestamp_ms);
         Ok(messages)
     }
@@ -148,3 +210,6 @@ impl Client {
             .ok_or_else(|| anyhow!("That draft could not be read."))
     }
 }
+
+#[cfg(test)]
+mod tests;

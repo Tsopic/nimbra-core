@@ -631,6 +631,14 @@ pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 
 // ------------------------------------------------------------------ fetching
 
+/// The point before a fresh listing, with the sidebar from the same request.
+pub struct Snapshot {
+    pub email: String,
+    pub history_id: String,
+    pub labels: Vec<Label>,
+    pub counts: HashMap<String, (u32, u32)>,
+}
+
 /// A mailbox listed afresh (`first_page`).
 pub struct FirstPage {
     /// The account's address, to tell a store saved for another apart.
@@ -657,6 +665,17 @@ pub fn first_page(
     known_labels: &[String],
     counts_wanted: bool,
 ) -> Result<FirstPage> {
+    if need_labels && let Some(snapshot) = client.listing_snapshot()? {
+        let (threads, next_page) = client.threads_page(view, label_id, count, None)?;
+        return Ok(FirstPage {
+            email: snapshot.email,
+            history_id: snapshot.history_id,
+            threads,
+            labels: Some(snapshot.labels),
+            counts: snapshot.counts,
+            next_page,
+        });
+    }
     let (email, history_id) = client.profile()?;
     let (threads, next_page) = client.threads_page(view, label_id, count, None)?;
     // Labels are a nicety; the mailbox still loads without them.
