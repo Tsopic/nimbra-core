@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- JMAP batches the initial sync point, folders and counts. Requests share the server's concurrency budget across delegated mailboxes, and opening a conversation can download two messages at once.
+- Clients can opt into adaptive backfill pacing with `Backfill::start_adaptive`.
+
 ### Added
 - JMAP mail push over WebSocket with event-stream fallback, browser sign-in with PKCE and token renewal, and shared mailboxes using the owner's sign-in.
 - JMAP APIs for address books and contacts, calendars and events, Sieve scripts, vacation responses and quotas.

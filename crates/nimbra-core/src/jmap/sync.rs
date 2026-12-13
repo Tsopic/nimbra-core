@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::mapping::{self, Mailboxes};
 use super::{Batch, Client, Email, back, emails_in, ids_in, refused_for};
@@ -98,6 +98,27 @@ fn keep_newest<T>(map: &mut HashMap<String, (T, u64)>, keep: usize) {
     }
 }
 
+fn mailbox_query(account: &str) -> Value {
+    json!({
+        "accountId": account,
+        "ids": null,
+        "properties": ["id", "name", "parentId", "role", "sortOrder",
+            "totalThreads", "unreadThreads"],
+    })
+}
+
+fn state_query(account: &str) -> Value {
+    json!({ "accountId": account, "ids": [], "properties": ["id"] })
+}
+
+fn email_state(answer: &Value) -> Result<String> {
+    answer
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("The mail server did not say where its mail is at."))
+}
+
 impl Client {
     /// Takes up the index kept in the store, unless one is already in use.
     pub(super) fn take_up_index(&self, store: &Arc<Store>) {
@@ -130,20 +151,25 @@ impl Client {
         if let Some(mailboxes) = self.mailboxes.lock().unwrap().clone() {
             return Ok(mailboxes);
         }
-        self.fresh_mailboxes()
+        self.load_mailboxes(None)
     }
 
     /// The mailboxes, fetched now (with their counts). Blocking (network).
     pub(super) fn fresh_mailboxes(&self) -> Result<Arc<Mailboxes>> {
-        let answer = self.call_one(
-            "Mailbox/get",
-            json!({
-                "accountId": self.account_id()?,
-                "ids": null,
-                "properties": ["id", "name", "parentId", "role", "sortOrder",
-                    "totalThreads", "unreadThreads"],
-            }),
-        )?;
+        let previous = self.mailboxes.lock().unwrap().clone();
+        self.load_mailboxes(previous)
+    }
+
+    fn load_mailboxes(&self, previous: Option<Arc<Mailboxes>>) -> Result<Arc<Mailboxes>> {
+        let _loading = self.loading_mailboxes.lock().unwrap();
+        if let Some(current) = self.mailboxes.lock().unwrap().clone()
+            && previous
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &current))
+        {
+            return Ok(current);
+        }
+        let answer = self.call_one("Mailbox/get", mailbox_query(&self.account_id()?))?;
         let mailboxes = Arc::new(Mailboxes::from_answer(&answer));
         *self.mailboxes.lock().unwrap() = Some(mailboxes.clone());
         Ok(mailboxes)
@@ -160,15 +186,30 @@ impl Client {
     /// The point in the change feed now: the server's state of its messages. Blocking
     /// (network: one `Email/get` of no message).
     pub(super) fn email_state(&self) -> Result<String> {
-        let answer = self.call_one(
-            "Email/get",
-            json!({ "accountId": self.account_id()?, "ids": [], "properties": ["id"] }),
-        )?;
-        answer
-            .get("state")
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("The mail server did not say where its mail is at."))
+        email_state(&self.call_one("Email/get", state_query(&self.account_id()?))?)
+    }
+
+    pub(super) fn snapshot(&self) -> Result<crate::listing::Snapshot> {
+        let session = self.session()?;
+        let _loading = self.loading_mailboxes.lock().unwrap();
+        let mut batch = Batch::new();
+        let point = batch.add("Email/get", state_query(&session.account_id));
+        let boxes = batch.add("Mailbox/get", mailbox_query(&session.account_id));
+        let answers = self.call(&batch)?;
+        let history_id = email_state(answers.of(&point, "Email/get")?)?;
+        let answer = answers.of(&boxes, "Mailbox/get")?;
+        let mailboxes = Arc::new(Mailboxes::from_answer(answer));
+        let labels = mailboxes.labels();
+        let ids = crate::listing::count_ids(labels.iter().map(|label| label.id.as_str()));
+        let counts = mailboxes.counts(&ids);
+        *self.mailbox_state.lock().unwrap() = answer["state"].as_str().map(str::to_owned);
+        *self.mailboxes.lock().unwrap() = Some(mailboxes);
+        Ok(crate::listing::Snapshot {
+            email: self.email.clone(),
+            history_id,
+            labels,
+            counts,
+        })
     }
 
     /// What changed since `start` (`Provider::history`): every thread with a message

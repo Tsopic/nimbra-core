@@ -69,6 +69,8 @@ pub(crate) struct Model {
     pub(crate) submissions: Vec<Value>,
     pub(crate) next: u64,
     pub(crate) trouble: Option<Trouble>,
+    pub(crate) api_delay: Duration,
+    pub(crate) after_request: Option<fn(&mut Model)>,
     /// The event stream refuses the token.
     pub(crate) refuse_events: bool,
     /// The session is given to anyone, without accounts, as Stalwart does.
@@ -430,6 +432,10 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
             );
         }
         ("POST", "/jmap/api/") => {
+            let delay = model.lock().unwrap().api_delay;
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             let trouble = model.lock().unwrap().trouble.take();
             if let Some(Trouble::Status(code)) = trouble {
                 return answer(&mut stream, code, "application/json", b"{}", "");
@@ -437,7 +443,14 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
             let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
                 return answer(&mut stream, 400, "application/json", b"{}", "");
             };
-            let answers = api(&mut model.lock().unwrap(), &body);
+            let answers = {
+                let mut model = model.lock().unwrap();
+                let answers = api(&mut model, &body);
+                if let Some(after) = model.after_request.take() {
+                    after(&mut model);
+                }
+                answers
+            };
             changed.notify_all();
             if trouble == Some(Trouble::DropAnswer) {
                 return;
@@ -481,7 +494,7 @@ fn session(model: &Model) -> Value {
     let mut session = json!({
         "capabilities": {
             super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": 4096,
-                "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
+                "maxConcurrentRequests": 4, "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
                 "maxSizeUpload": 50_000_000 },
             super::MAIL: {},
             super::SUBMISSION: {},
