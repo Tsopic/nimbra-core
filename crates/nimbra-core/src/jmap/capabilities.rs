@@ -78,6 +78,12 @@ mod tests {
         assert!(caps.sieve);
         assert_eq!(caps.sieve_extensions, ["fileinto", "reject"]);
         assert_eq!(caps.delayed_send_seconds, Some(3600));
+        value["accounts"]["a"]["accountCapabilities"][SUBMISSION]["submissionExtensions"]["futureRelease"] =
+            json!(["900"]);
+        assert_eq!(
+            Capabilities::from(&parse_session(&value).unwrap()).delayed_send_seconds,
+            Some(900)
+        );
         value["accounts"]["a"]["isReadOnly"] = true.into();
         assert_eq!(
             Capabilities::from(&parse_session(&value).unwrap()).delayed_send_seconds,

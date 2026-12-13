@@ -764,6 +764,15 @@ impl<P: Provider> Provider for Learning<P> {
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.inner.send_saved_draft(id)
     }
+    fn schedule_saved_draft(&self, id: &str, at_ms: i64) -> Result<bool> {
+        self.inner.schedule_saved_draft(id, at_ms)
+    }
+    fn scheduled_delivery(&self, id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        self.inner.scheduled_delivery(id)
+    }
+    fn cancel_scheduled_draft(&self, id: &str) -> Result<bool> {
+        self.inner.cancel_scheduled_draft(id)
+    }
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.inner.delete_draft(id)
     }

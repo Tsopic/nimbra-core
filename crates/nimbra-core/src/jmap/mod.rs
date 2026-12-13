@@ -56,7 +56,7 @@ mod mapping;
 pub mod oauth;
 mod read;
 mod scheduler;
-mod send;
+pub mod send;
 pub mod settings;
 pub mod shared;
 pub use shared::{Delegation, SharedMailbox};
@@ -432,11 +432,20 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
         }
     }
     let submission = &account["accountCapabilities"][SUBMISSION];
-    let future_release = capabilities.contains_key(SUBMISSION)
-        && submission["submissionExtensions"]
-            .as_object()
-            .or_else(|| submission["smtpExtensions"].as_object())
-            .is_some_and(|ext| ext.keys().any(|k| k.eq_ignore_ascii_case("FUTURERELEASE")));
+    let extension = submission["submissionExtensions"]
+        .as_object()
+        .or_else(|| submission["smtpExtensions"].as_object())
+        .and_then(|ext| {
+            ext.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("FUTURERELEASE"))
+        })
+        .map(|(_, value)| value);
+    let future_release = capabilities.contains_key(SUBMISSION) && extension.is_some();
+    let advertised = submission["maxDelayedSend"].as_u64().unwrap_or_default();
+    let max_delayed_send = extension
+        .and_then(|values| values.get(0))
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .map_or(advertised, |interval| interval.min(advertised));
     let sieve_extensions = extension_accounts
         .get(sieve::CAPABILITY)
         .and_then(|id| {
@@ -450,7 +459,7 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
         .collect();
     Ok(Session {
         future_release,
-        max_delayed_send: submission["maxDelayedSend"].as_u64().unwrap_or_default(),
+        max_delayed_send,
         sieve_extensions,
         api_url,
         web_socket_url,
@@ -1373,8 +1382,10 @@ impl Provider for Client {
     }
 
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
+        checked(id, "draft")?;
+        let _claim = self.guard_draft(id)?;
         self.send_message(outgoing)?;
-        if let Err(error) = self.delete_draft(id)
+        if let Err(error) = self.destroy_draft(id)
             && !crate::mail::is_gone(&error)
         {
             eprintln!("nimbra: a sent message's draft was left in Drafts");
@@ -1389,7 +1400,19 @@ impl Provider for Client {
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.send_draft_as_saved(id)
     }
+    fn schedule_saved_draft(&self, id: &str, at_ms: i64) -> Result<bool> {
+        self.schedule_saved_draft(id, at_ms)
+    }
+    fn scheduled_delivery(&self, id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        self.scheduled_delivery(id)
+    }
+    fn cancel_scheduled_draft(&self, id: &str) -> Result<bool> {
+        self.cancel_scheduled_draft(id)
+    }
+
     fn delete_draft(&self, id: &str) -> Result<()> {
+        checked(id, "draft")?;
+        let _claim = self.guard_draft(id)?;
         self.destroy_draft(id)
     }
 

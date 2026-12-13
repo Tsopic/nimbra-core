@@ -2191,6 +2191,15 @@ pub trait Provider: Send + Sync {
     }
     /// Sends a draft as it is saved.
     fn send_saved_draft(&self, id: &str) -> Result<()>;
+    fn schedule_saved_draft(&self, _id: &str, _at_ms: i64) -> Result<bool> {
+        Ok(false)
+    }
+    fn scheduled_delivery(&self, _id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        Ok(None)
+    }
+    fn cancel_scheduled_draft(&self, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn delete_draft(&self, id: &str) -> Result<()>;
     fn send_message(&self, outgoing: &Outgoing) -> Result<()>;
     /// Deletes a thread for good.
