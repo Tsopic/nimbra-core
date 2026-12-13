@@ -278,6 +278,9 @@ pub(crate) fn extend(
     let name = name.to_string();
     let label_id = label_id.map(String::from);
     db.write(move |tx| {
+        // A shorter retention window may have been committed while the
+        // server answered. Apply the current cutoff before keeping any rows.
+        let cutoff = cutoff_of(tx)?;
         if let Some(point) = point
             && get_value::<String>(tx, HISTORY)?.is_none()
         {

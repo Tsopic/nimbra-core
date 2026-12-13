@@ -38,7 +38,7 @@ use crate::rich::Block;
 use crate::store::{DbKey, Store};
 
 pub use backfill::{
-    Backfill, Pace, Progress, Step, Window, backfill_step, progress as backfill_progress,
+    Backfill, Pace, Progress, Step, SyncLimit, Window, backfill_step, progress as backfill_progress,
 };
 pub use network::{Page, Synced, attachment_flags, initial_page, page, recheck, sync};
 
@@ -608,14 +608,28 @@ impl MailStore {
     }
 
     pub(crate) fn prune_to(&self, content_bytes: u64) -> Result<()> {
-        self.write(move |tx| {
-            if let Some(cutoff) = window_of(tx)?.cutoff_ms(now_ms()) {
-                prune_window(tx, cutoff)?;
-            }
-            prune_listed(tx)?;
-            prune_contents(tx, content_bytes)
-        })
+        self.write(move |tx| trim(tx, content_bytes))
     }
+
+    /// Enqueues a preference change in the same order as other writes. The next
+    /// background page waits for this transaction before it reads the window.
+    pub fn set_window_soon(&self, window: Window) {
+        self.write_soon(move |tx| {
+            if window_of(tx)? != window {
+                set_value(tx, WINDOW, &window)?;
+                trim(tx, CONTENT_BUDGET)?;
+            }
+            Ok(())
+        });
+    }
+}
+
+fn trim(tx: &Transaction, content_bytes: u64) -> Result<()> {
+    if let Some(cutoff) = window_of(tx)?.cutoff_ms(now_ms()) {
+        prune_window(tx, cutoff)?;
+    }
+    prune_listed(tx)?;
+    prune_contents(tx, content_bytes)
 }
 
 /// The state key of the window.

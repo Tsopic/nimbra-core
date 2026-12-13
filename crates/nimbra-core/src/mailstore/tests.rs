@@ -607,6 +607,78 @@ fn the_fill_stops_at_its_window_and_goes_on_when_it_grows() {
 }
 
 #[test]
+fn bounded_history_resumes_without_exhausting_or_truncating_the_mailbox() {
+    let db = MailStore::temp();
+    let fake = inbox(850);
+    let run = |target| {
+        let pace = Pace {
+            pause: Duration::ZERO,
+            longest_wait: Duration::from_millis(5),
+        };
+        let job = Backfill::start_limited(fake.clone(), db.clone(), pace, true, target);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.progress().running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let done = job.progress();
+        assert!(done.done && !done.running, "{done:?}");
+        done.threads
+    };
+    fake.offline.store(true, Ordering::SeqCst);
+    assert_eq!(run(SyncLimit::OnDemand), 0);
+    fake.offline.store(false, Ordering::SeqCst);
+    assert_eq!(run(SyncLimit::Recent500), 500);
+    assert!(!backfill_progress(&db).unwrap().done);
+    fake.offline.store(true, Ordering::SeqCst);
+    assert_eq!(run(SyncLimit::Recent500), 500);
+    fake.offline.store(false, Ordering::SeqCst);
+    let first = page(&*fake, &db, View::AllMail, None, None, 500).unwrap();
+    let next = page(
+        &*fake,
+        &db,
+        View::AllMail,
+        None,
+        first.cursor.as_deref(),
+        50,
+    )
+    .unwrap();
+    assert_eq!(next.rows[0].id.as_deref(), Some("t500"));
+    assert_eq!(run(SyncLimit::Recent2000), 850);
+    assert!(backfill_progress(&db).unwrap().done);
+    assert_eq!(run(SyncLimit::OnDemand), 850);
+    assert_eq!(db.counts().unwrap().0, 850);
+    db.set_window_soon(Window::SixMonths);
+    db.set_window_soon(Window::ThreeMonths);
+    assert_eq!(db.window().unwrap(), Window::ThreeMonths);
+    remove_db(&db);
+}
+
+#[test]
+fn bounded_history_stops_at_an_earlier_date() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("new", &["INBOX"], 0), ("old", &["INBOX"], -200 * DAY)]);
+    db.set_window_soon(Window::ThreeMonths);
+    let job = Backfill::start_limited(
+        fake,
+        db.clone(),
+        Pace::default(),
+        true,
+        SyncLimit::Recent500,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while job.progress().running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(job.progress().done);
+    assert_eq!(job.progress().threads, 1);
+    assert_eq!(
+        ids(&db.page(View::AllMail, None, None, 50).unwrap().rows),
+        ["new"]
+    );
+    remove_db(&db);
+}
+
+#[test]
 fn a_fill_job_runs_on_its_own_and_stops_when_told() {
     let db = MailStore::temp();
     let fake = inbox(200);

@@ -119,6 +119,11 @@ pub struct Settings {
     /// how far back the background fill goes (`MailStore::set_window` with it). One year
     /// unless chosen (settings kept before it too).
     pub keep_mail: crate::mailstore::Window,
+    /// Device-local download preferences. An older installation starts on
+    /// demand without changing how long existing mail is kept.
+    pub background_sync: crate::mailstore::SyncLimit,
+    pub account_sync: std::collections::BTreeMap<String, crate::mailstore::SyncLimit>,
+    pub account_keep_mail: std::collections::BTreeMap<String, crate::mailstore::Window>,
     /// Where sender pictures come from, in the order they are asked (`avatars::Source`), each
     /// on or off. Always whole (`avatars::normalize`): read it as is, change it through
     /// `set_avatar_sources`.
@@ -781,6 +786,22 @@ impl ThemeColors {
     }
 }
 
+impl Settings {
+    pub fn sync_for(&self, account: &str) -> crate::mailstore::SyncLimit {
+        self.account_sync
+            .get(account)
+            .copied()
+            .unwrap_or(self.background_sync)
+    }
+
+    pub fn keep_mail_for(&self, account: &str) -> crate::mailstore::Window {
+        self.account_keep_mail
+            .get(account)
+            .copied()
+            .unwrap_or(self.keep_mail)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -825,6 +846,9 @@ impl Default for Settings {
             interface_zoom: full_size(),
             language: None,
             keep_mail: crate::mailstore::Window::default(),
+            background_sync: Default::default(),
+            account_sync: Default::default(),
+            account_keep_mail: Default::default(),
             avatar_sources: crate::avatars::normalize(&[]),
             notification_pictures: true,
             notification_actions: vec![NotificationAction::Archive, NotificationAction::MarkRead],
@@ -1634,6 +1658,30 @@ mod tests {
         let back: Settings =
             serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
         assert_eq!(back.language.as_deref(), Some("pt-BR"));
+    }
+
+    #[test]
+    fn download_defaults_and_overrides_are_independent_of_retention() {
+        use crate::mailstore::{SyncLimit, Window};
+        let mut settings: Settings = serde_json::from_str(r#"{"keep_mail":"Everything"}"#).unwrap();
+        assert_eq!(settings.sync_for("busy"), SyncLimit::OnDemand);
+        assert_eq!(settings.keep_mail_for("busy"), Window::Everything);
+        settings.background_sync = SyncLimit::Recent2000;
+        settings
+            .account_sync
+            .insert("busy".into(), SyncLimit::OnDemand);
+        settings
+            .account_keep_mail
+            .insert("busy".into(), Window::ThreeMonths);
+        let mut back: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(back.sync_for("busy"), SyncLimit::OnDemand);
+        assert_eq!(back.sync_for("quiet"), SyncLimit::Recent2000);
+        assert_eq!(back.keep_mail_for("busy"), Window::ThreeMonths);
+        assert_eq!(back.keep_mail_for("quiet"), Window::Everything);
+        crate::accounts::remove(&mut back, "busy");
+        assert_eq!(back.sync_for("busy"), SyncLimit::Recent2000);
+        assert_eq!(back.keep_mail_for("busy"), Window::Everything);
     }
 
     #[test]

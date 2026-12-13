@@ -5,6 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- `Backfill::start_limited` stops automatic history downloads at a conversation count or the local time window. Desktop preferences support on-demand loading and independent account overrides.
 - `Provider::push_status` reports the current JMAP transport and whether this stream has delivered a change for the account.
 - JMAP browser sign-in with PKCE and token renewal, and shared mailboxes using the owner's sign-in.
 - JMAP APIs for address books and contacts, calendars and events, Sieve scripts, vacation responses and quotas.

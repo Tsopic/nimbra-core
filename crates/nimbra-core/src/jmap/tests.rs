@@ -1989,6 +1989,61 @@ fn cold_inbox_batches_the_sidebar_and_sync_point() {
 }
 
 #[test]
+fn on_demand_history_leaves_older_jmap_mail_searchable_and_pageable() {
+    use crate::mailstore::{self, MailStore, Window};
+    let fake = Fake::start();
+    for i in 0..850 {
+        let from = if i == 0 {
+            "archive@x.test"
+        } else {
+            "recent@x.test"
+        };
+        fake.deliver(
+            &message(
+                &format!("item{i}@x.test"),
+                from,
+                ME,
+                &format!("Item {i}"),
+                "",
+                "Body",
+            ),
+            "inbox",
+            &[],
+            1000 + i * 1000,
+        );
+    }
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let client = fake.client();
+    let (_, first) = mailstore::initial_page(&client, &db, View::Inbox, None, 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.rows.len(), 50);
+    assert_eq!(db.counts().unwrap().0, 50);
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(mailstore::backfill_progress(&db).unwrap().threads, 0);
+    let search =
+        mailstore::page(&client, &db, View::Search, Some("from:archive"), None, 50).unwrap();
+    assert_eq!(search.rows.len(), 1);
+    assert_eq!(db.counts().unwrap().0, 50);
+    let next =
+        mailstore::page(&client, &db, View::Inbox, None, first.cursor.as_deref(), 50).unwrap();
+    assert_eq!(next.rows.len(), 50);
+    assert_eq!(db.counts().unwrap().0, 100);
+    fake.deliver(
+        &message("new@x.test", "arrival@x.test", ME, "New", "", "Body"),
+        "inbox",
+        &[],
+        1_000_000,
+    );
+    mailstore::sync(&client, &db, &[]).unwrap();
+    assert_eq!(db.counts().unwrap().0, 101);
+    assert_eq!(mailstore::backfill_progress(&db).unwrap().threads, 0);
+    db.close();
+    std::fs::remove_dir_all(db.path().parent().unwrap()).unwrap();
+}
+
+#[test]
 fn first_listing_without_a_store_takes_two_requests() {
     let fake = Fake::start();
     three_threads(&fake);
