@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- Saving or forgetting a whole credential skips a redundant Keychain read. `Store::try_names` lets callers distinguish a failed record listing from an empty store before switching accounts.
+
 ## [0.1.71] - 2026-12-13
 
 ### Added
