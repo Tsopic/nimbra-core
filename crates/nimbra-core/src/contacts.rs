@@ -646,6 +646,13 @@ impl<P: Provider> Provider for Learning<P> {
     fn wait_for_change(&self, timeout: Duration) -> bool {
         self.inner.wait_for_change(timeout)
     }
+    fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        let messages = self.inner.prefetch_thread(id, bytes)?;
+        if let Some(messages) = &messages {
+            self.contacts.learn(&thread_mets(messages));
+        }
+        Ok(messages)
+    }
     fn threads_page(
         &self,
         view: View,

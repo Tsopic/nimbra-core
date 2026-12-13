@@ -2029,6 +2029,9 @@ pub trait Provider: Send + Sync {
     fn wait_for_change(&self, _timeout: std::time::Duration) -> bool {
         false
     }
+    fn prefetch_thread(&self, id: &str, _bytes: u64) -> Result<Option<Vec<Message>>> {
+        self.thread(id).map(Some)
+    }
     /// Whether new mail in the user's own folders is wanted as soon as it comes
     /// (`Changes::new_unread_elsewhere`, for notifications), not only when the provider
     /// next looks at those folders. IMAP then asks each of them for new mail on every look;

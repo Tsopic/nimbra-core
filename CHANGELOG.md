@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- Use JMAP body values to open messages without downloading attachments. Fetch originals for complex MIME or incomplete replies. Callers can limit speculative reads by raw size.
+
 ## [0.1.71] - 2026-12-13
 
 ### Added
