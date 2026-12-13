@@ -405,7 +405,7 @@ fn a_mailbox_is_listed_as_threads_newest_first_a_page_at_a_time() {
     let (rows, next) = client.threads_page(View::Inbox, None, 2, None).unwrap();
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, [ana.as_str(), cleo.as_str()]);
-    assert_eq!(next.as_deref(), Some("2"));
+    assert!(next.as_deref().unwrap().starts_with("a1:2:"));
     let first = &rows[0];
     assert_eq!(first.message_count, 2);
     assert_eq!(first.subject, "Lunch");
@@ -422,9 +422,12 @@ fn a_mailbox_is_listed_as_threads_newest_first_a_page_at_a_time() {
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].id, ben);
     assert_eq!(next, None);
-    assert_eq!(
-        client.page_after(View::Inbox, None, 2).unwrap().as_deref(),
-        Some("2")
+    assert!(
+        client
+            .page_after(View::Inbox, None, 2)
+            .unwrap()
+            .unwrap()
+            .starts_with("a1:2:")
     );
     assert_eq!(client.page_after(View::Inbox, None, 3).unwrap(), None);
     // One request a page: the query, then by back-references its threads and their mail.
@@ -456,7 +459,7 @@ fn threads_with_more_mail_than_one_get_takes_are_read_in_parts() {
     );
     assert_eq!(rows[0].id, ana);
     assert_eq!(rows[0].message_count, 2);
-    assert_eq!(next.as_deref(), Some("1"));
+    assert!(next.as_deref().unwrap().starts_with("a1:1:"));
     fake.model().max_get = 1;
     let client = fake.client();
     assert_eq!(client.thread(&ana).unwrap().len(), 2);

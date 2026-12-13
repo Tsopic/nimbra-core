@@ -889,6 +889,7 @@ pub struct Client {
     clock: crate::listing::CountClock,
     /// Shared with the event stream's thread.
     watch: Arc<events::Watch>,
+    query_pages: Mutex<list::QueryPages>,
 }
 
 impl Drop for Client {
@@ -919,6 +920,7 @@ impl Client {
             writes: AtomicU64::new(0),
             clock: crate::listing::CountClock::default(),
             watch: Arc::default(),
+            query_pages: Mutex::default(),
         }
     }
 

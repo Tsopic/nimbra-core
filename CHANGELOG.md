@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- Refresh JMAP lists with query changes when available. Anchor older pages to the last email and request snippets on searches.
+
 ## [0.1.71] - 2026-12-13
 
 ### Added
