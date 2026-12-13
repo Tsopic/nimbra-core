@@ -88,6 +88,10 @@ pub(crate) struct Model {
     pub(crate) max_mailboxes: Option<u64>,
     /// Every API request's method calls.
     pub(crate) requests: Vec<Value>,
+    /// Each query's full results at the state it was asked at (`Email/queryChanges`).
+    pub(crate) query_snapshots: HashMap<String, Vec<String>>,
+    /// `Email/query` says it cannot calculate changes, as some servers do.
+    pub(crate) no_query_changes: bool,
     /// Every request: method and path.
     pub(crate) asked: Vec<(String, String, String)>,
 }
@@ -685,6 +689,45 @@ fn resolve(id: &str, created: &HashMap<String, String>) -> String {
     }
 }
 
+/// The ids an `Email/query` finds, all of them, in its order.
+fn query_ids(model: &Model, args: &Value) -> Vec<String> {
+    let filter = args.get("filter").cloned().unwrap_or(json!({}));
+    let mut mails: Vec<&Mail> = model
+        .emails
+        .values()
+        .filter(|m| matches(m, &filter))
+        .collect();
+    mails.sort_by(|a, b| b.received.cmp(&a.received).then(b.id.cmp(&a.id)));
+    if args["collapseThreads"].as_bool() == Some(true) {
+        let mut seen = BTreeSet::new();
+        mails.retain(|m| seen.insert(m.thread.clone()));
+    }
+    mails.into_iter().map(|m| m.id.clone()).collect()
+}
+
+/// A query's results at a state, by what it asked for.
+fn query_key(state: &str, args: &Value) -> String {
+    format!(
+        "{state}|{}|{}|{}",
+        args["filter"], args["sort"], args["collapseThreads"]
+    )
+}
+
+/// The words of a filter's `text` conditions.
+fn text_of(filter: &Value) -> String {
+    let mut words = filter["text"].as_str().unwrap_or_default().to_string();
+    for condition in filter["conditions"].as_array().into_iter().flatten() {
+        let more = text_of(condition);
+        if !more.is_empty() {
+            if !words.is_empty() {
+                words.push(' ');
+            }
+            words.push_str(&more);
+        }
+    }
+    words
+}
+
 fn email_json(mail: &Mail, properties: &[String]) -> Value {
     let headers = crate::mime::headers(&mail.raw);
     let person = |p: &crate::mail::Person| json!({ "name": p.name, "email": p.address });
@@ -721,6 +764,7 @@ fn email_json(mail: &Mail, properties: &[String]) -> Value {
             ),
             "subject" => json!(headers.as_ref().map(|h| h.subject.clone())),
             "preview" => json!(crate::mime::snippet(&mail.raw)),
+            "size" => json!(mail.raw.len()),
             "hasAttachment" => json!(
                 String::from_utf8_lossy(&mail.raw)
                     .to_ascii_lowercase()
@@ -984,32 +1028,88 @@ fn method(
             )
         }
         "Email/query" => {
-            let filter = args.get("filter").cloned().unwrap_or(json!({}));
-            let mut mails: Vec<&Mail> = model
-                .emails
-                .values()
-                .filter(|m| matches(m, &filter))
-                .collect();
-            mails.sort_by(|a, b| b.received.cmp(&a.received).then(b.id.cmp(&a.id)));
-            if args["collapseThreads"].as_bool() == Some(true) {
-                let mut seen = BTreeSet::new();
-                mails.retain(|m| seen.insert(m.thread.clone()));
-            }
+            let mails = query_ids(model, args);
             let total = mails.len();
-            let position = args["position"].as_u64().unwrap_or(0) as usize;
+            let position = if let Some(anchor) = args["anchor"].as_str() {
+                let Some(index) = mails.iter().position(|m| m == anchor) else {
+                    let (name, value) = error("anchorNotFound");
+                    return vec![(name, value)];
+                };
+                let offset = args["anchorOffset"].as_i64().unwrap_or(0);
+                (index as i64).saturating_add(offset).max(0) as usize
+            } else {
+                args["position"].as_u64().unwrap_or(0) as usize
+            };
             let limit = args["limit"].as_u64().map_or(usize::MAX, |l| l as usize);
-            let ids: Vec<String> = mails
-                .iter()
-                .skip(position)
-                .take(limit)
-                .map(|m| m.id.clone())
-                .collect();
-            let mut out = json!({ "accountId": ACCOUNT, "queryState": email_state(model), "ids": ids,
-                "position": position, "canCalculateChanges": false });
+            let ids: Vec<String> = mails.iter().skip(position).take(limit).cloned().collect();
+            let state = email_state(model);
+            let can = !model.no_query_changes;
+            if can {
+                model.query_snapshots.insert(query_key(&state, args), mails);
+            }
+            let mut out = json!({ "accountId": ACCOUNT, "queryState": state, "ids": ids,
+                "position": position, "canCalculateChanges": can });
             if args["calculateTotal"].as_bool() == Some(true) {
                 out["total"] = json!(total);
             }
             one(out)
+        }
+        // RFC 8620 5.6. Changes are always reported in full (`upToId` is a hint the
+        // server may ignore, and must when the filter is on mutable properties).
+        "Email/queryChanges" => {
+            let since = args["sinceQueryState"].as_str().unwrap_or_default();
+            let Some(old) = model.query_snapshots.get(&query_key(since, args)).cloned() else {
+                let (n, v) = error("cannotCalculateChanges");
+                return vec![(n, v)];
+            };
+            let now = query_ids(model, args);
+            // Kept: an order-preserving common subsequence; everything else moved.
+            let mut kept = BTreeSet::new();
+            let mut last: Option<usize> = None;
+            for id in &now {
+                if let Some(at) = old.iter().position(|o| o == id)
+                    && last.is_none_or(|l| at > l)
+                {
+                    kept.insert(id.clone());
+                    last = Some(at);
+                }
+            }
+            let removed: Vec<&String> = old.iter().filter(|id| !kept.contains(*id)).collect();
+            let added: Vec<Value> = now
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| !kept.contains(*id))
+                .map(|(index, id)| json!({ "id": id, "index": index }))
+                .collect();
+            let most = args["maxChanges"].as_u64().unwrap_or(u64::MAX) as usize;
+            if removed.len() + added.len() > most {
+                let (n, v) = error("tooManyChanges");
+                return vec![(n, v)];
+            }
+            let state = email_state(model);
+            let mut out = json!({ "accountId": ACCOUNT, "oldQueryState": since,
+                "newQueryState": state, "removed": removed, "added": added });
+            if args["calculateTotal"].as_bool() == Some(true) {
+                out["total"] = json!(now.len());
+            }
+            model.query_snapshots.insert(query_key(&state, args), now);
+            one(out)
+        }
+        // RFC 8621 5: a highlighted preview for a text search, the matched words marked.
+        "SearchSnippet/get" => {
+            let words = text_of(&args["filter"]);
+            let list: Vec<Value> = ids_of(args, "emailIds")
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| {
+                    let mail = model.emails.get(&id)?;
+                    let preview = (!words.is_empty()).then(|| {
+                        format!("<mark>{}</mark> {}", words, crate::mime::snippet(&mail.raw))
+                    });
+                    Some(json!({ "emailId": id, "subject": Value::Null, "preview": preview }))
+                })
+                .collect();
+            one(json!({ "accountId": ACCOUNT, "list": list, "notFound": [] }))
         }
         "Email/set" => {
             let mut out = json!({ "accountId": ACCOUNT, "oldState": email_state(model), "updated": {},

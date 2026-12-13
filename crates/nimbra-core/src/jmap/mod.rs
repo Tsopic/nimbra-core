@@ -936,6 +936,7 @@ pub struct Client {
     writes: AtomicU64,
     /// Shared with the event stream's thread.
     watch: Arc<events::Watch>,
+    query_pages: Mutex<list::QueryPages>,
 }
 
 struct Credentials {
@@ -991,6 +992,7 @@ impl Client {
             raw: Mutex::new(VecDeque::new()),
             writes: AtomicU64::new(0),
             watch: Arc::default(),
+            query_pages: Mutex::default(),
         }
     }
 
