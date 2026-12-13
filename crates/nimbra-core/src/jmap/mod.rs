@@ -656,6 +656,7 @@ pub(crate) struct Email {
     pub(crate) id: String,
     pub(crate) thread_id: String,
     pub(crate) blob_id: String,
+    pub(crate) size: Option<u64>,
     pub(crate) mailbox_ids: Vec<String>,
     pub(crate) keywords: HashSet<String>,
     pub(crate) received_ms: i64,
@@ -750,6 +751,7 @@ impl Email {
             id,
             thread_id: text("threadId"),
             blob_id: text("blobId"),
+            size: value["size"].as_u64(),
             mailbox_ids: set("mailboxIds")
                 .into_iter()
                 .filter(|id| is_id(id))
@@ -1229,6 +1231,10 @@ impl Provider for Client {
         Some(self.watch.status())
     }
 
+    fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        self.prefetch_within(id, bytes)
+    }
+
     fn threads_page(
         &self,
         view: View,
@@ -1274,12 +1280,7 @@ impl Provider for Client {
     }
 
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
-        let raw = self.raw(message_id)?;
-        if attachment_id == crate::mail::ORIGINAL {
-            return Ok(raw.to_vec());
-        }
-        crate::mime::attachment(&raw, attachment_id)
-            .ok_or_else(|| anyhow!("That attachment is not in the message any more."))
+        self.read_attachment(message_id, attachment_id)
     }
 
     fn change(&self, id: &str, change: Change) -> Result<()> {

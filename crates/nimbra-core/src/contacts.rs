@@ -649,6 +649,13 @@ impl<P: Provider> Provider for Learning<P> {
     fn push_status(&self) -> Option<mail::PushStatus> {
         self.inner.push_status()
     }
+    fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        let messages = self.inner.prefetch_thread(id, bytes)?;
+        if let Some(messages) = &messages {
+            self.contacts.learn(&thread_mets(messages));
+        }
+        Ok(messages)
+    }
     fn threads_page(
         &self,
         view: View,

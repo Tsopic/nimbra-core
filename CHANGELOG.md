@@ -5,6 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- Read supported messages with Email/get body values, open attachments on demand and cap speculative reads by raw size. Complex MIME and original exports use the original blob.
 - Use Email/queryChanges for repeat listings, anchor older pages and ask for search snippets with search results.
 - Limit the live size of an account’s mail database. Drafts and pending moves stay protected. New settings retain 30 days by default and existing time windows carry over.
 - `Backfill::start_limited` stops automatic history downloads at a conversation count or the local time window. Desktop preferences support on-demand loading and independent account overrides.
