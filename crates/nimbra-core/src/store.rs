@@ -628,33 +628,19 @@ impl Store {
             .all(|(writer, ticket)| writer.wait_for(*ticket, deadline))
     }
 
-    fn record_names<'a>(
-        &self,
-        prefix: &'a str,
-    ) -> std::io::Result<impl Iterator<Item = std::io::Result<String>> + 'a> {
-        Ok(std::fs::read_dir(&self.dir)?.filter_map(move |entry| {
-            let file = match entry {
-                Ok(entry) => entry.file_name(),
-                Err(error) => return Some(Err(error)),
-            };
-            let name = file.to_str()?.strip_suffix(".bin")?;
-            name.starts_with(prefix).then(|| Ok(name.to_string()))
-        }))
-    }
-
-    /// The records whose name starts with `prefix`, skipping unreadable entries.
+    /// The records whose name starts with `prefix`.
     pub fn names(&self, prefix: &str) -> Vec<String> {
-        self.record_names(prefix)
-            .into_iter()
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        entries
             .flatten()
-            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name();
+                let name = file.to_str()?.strip_suffix(".bin")?;
+                name.starts_with(prefix).then(|| name.to_string())
+            })
             .collect()
-    }
-
-    /// Lists records for operations that must distinguish an empty store from
-    /// a failed or incomplete directory read, such as switching mail protocols.
-    pub fn try_names(&self, prefix: &str) -> std::io::Result<Vec<String>> {
-        self.record_names(prefix)?.collect()
     }
 
     /// How many bytes the account takes on disk: its records and its mail database, with
@@ -934,18 +920,6 @@ fn restrict(_path: &std::path::Path, _mode: u32) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn checked_record_listing_distinguishes_empty_from_unavailable() {
-        let store = Store::temp();
-        assert!(store.try_names("").unwrap().is_empty());
-        store.save("sending-one", &1).unwrap();
-        store.save("other", &2).unwrap();
-        assert_eq!(store.try_names("sending-").unwrap(), ["sending-one"]);
-        std::fs::remove_dir_all(store.dir()).unwrap();
-        assert!(store.try_names("").is_err());
-        assert!(store.names("").is_empty());
-    }
 
     #[test]
     fn a_shared_store_has_a_plain_name() {
