@@ -51,6 +51,7 @@ mod list;
 mod mapping;
 mod read;
 mod scheduler;
+pub(crate) use scheduler::Busy;
 mod send;
 mod sync;
 mod websocket;
@@ -210,6 +211,8 @@ pub fn clean_login(login: &str) -> Result<String> {
 /// What the server said it allows at once (RFC 8620 2, `urn:ietf:params:jmap:core`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
+    /// API requests the account may have out at once (`maxConcurrentRequests`), from 1 to
+    /// 4: shared by every client of the account (`scheduler`). Downloads are not counted.
     pub(crate) concurrent: usize,
     pub(crate) get: usize,
     pub(crate) set: usize,
@@ -858,12 +861,22 @@ pub struct Client {
     /// The `Authorization` header, with the API token or password in it. Never logged,
     /// never in an error.
     authorization: String,
+    /// Admits API requests within the server's limit, shared with the account's other
+    /// clients (`scheduler::Scheduler::for_owner`).
     scheduler: Arc<scheduler::Scheduler>,
+    /// Held while the session is fetched, so callers that find none fetch it once.
     loading_session: Mutex<()>,
+    /// Held while the mailboxes are fetched, so at most one `Mailbox/get` is out at a time
+    /// and callers that start together share it.
     loading_mailboxes: Mutex<()>,
     session: Mutex<Option<Arc<Session>>>,
-    /// The mailboxes, as last fetched (`mapping::Mailboxes`).
-    mailboxes: Mutex<Option<Arc<mapping::Mailboxes>>>,
+    /// The mailboxes, as last fetched (`mapping::Mailboxes`), with the generation of the
+    /// fetch that brought them (`mailbox_generation`).
+    mailboxes: Mutex<Option<(u64, Arc<mapping::Mailboxes>)>>,
+    /// Counts each start of a `Mailbox/get` and each time the mailboxes are forgotten, so a
+    /// list fetched before a change is never taken for one fetched after it
+    /// (`fresh_mailboxes`).
+    mailbox_generation: AtomicU64,
     /// The mailboxes' state at the last sync, to tell when they changed.
     mailbox_state: Mutex<Option<String>>,
     /// The identities the account sends as, as last fetched.
@@ -896,6 +909,7 @@ impl Client {
             server,
             session: Mutex::new(None),
             mailboxes: Mutex::new(None),
+            mailbox_generation: AtomicU64::new(0),
             mailbox_state: Mutex::new(None),
             identities: Mutex::new(None),
             index: Mutex::new(sync::Index::default()),
@@ -911,7 +925,7 @@ impl Client {
         if let Some(session) = self.session.lock().unwrap().clone() {
             return Ok(session);
         }
-        let _loading = self.loading_session.lock().unwrap();
+        let _loading = scheduler::locked(&self.loading_session);
         if let Some(session) = self.session.lock().unwrap().clone() {
             return Ok(session);
         }
@@ -1012,7 +1026,9 @@ impl Client {
                 ("type", kind),
             ],
         );
-        let _permit = self.scheduler.acquire(session.limits.concurrent)?;
+        // No request slot: the server's limit counts API requests, and a large blob held for
+        // its whole download would keep lists and syncs waiting behind it. Callers bound
+        // their own downloads (`read::ordered_downloads`).
         let answer = crate::http::direct()
             .get(&url)
             .timeout(UPLOAD_TIMEOUT)
@@ -1080,7 +1096,7 @@ impl Provider for Client {
 
     fn forget_rows(&self) {
         self.raw.lock().unwrap().clear();
-        *self.mailboxes.lock().unwrap() = None;
+        self.forget_mailboxes();
     }
 
     fn keep_rows_in(&self, store: &Arc<Store>) {

@@ -4,9 +4,13 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- `Provider::listing_snapshot` and `listing::Snapshot`: the point in the change feed, the account's address, its labels and their counts in one request, for a provider that can batch them (JMAP does; the default is `None`, and `listing::first_page` then asks as before).
+- `mailstore::initial_page`: starts an empty store from a provider's `listing_snapshot` and the first page of a mailbox, so a cold inbox takes two requests. `None` for a store that already has a sync point or mailboxes, which go through `sync` so no change is skipped.
+- `Backfill::start_adaptive`: `Backfill::start` for a provider with its own request scheduler (JMAP): after each page it pauses as long as the page took, from 150 ms up to the pace's pause, and at least 5 s after a rate limit.
+
 ### Changed
-- JMAP batches the initial sync point, folders and counts. Requests share the server's concurrency budget across clients for the same account, and opening a conversation can download two messages at once.
-- Clients can opt into adaptive backfill pacing with `Backfill::start_adaptive`.
+- JMAP batches the initial sync point, folders and counts. API requests share the server's `maxConcurrentRequests` (at most 4) across clients for the same account, with a slot kept for what the user is waiting on, and opening a conversation can download two messages at once. Downloads take no request slot, so a large attachment no longer holds up lists and syncs; a request that waits 30 s for a slot fails with "The mail server is busy; try again in a moment.", not as `Offline`, and older mail (backfill) waits it out without showing an error. Thanks, [Tsopic](https://github.com/Tsopic).
 
 ## [0.1.69] - 2026-12-13
 

@@ -70,7 +70,11 @@ pub(crate) struct Model {
     pub(crate) next: u64,
     pub(crate) trouble: Option<Trouble>,
     pub(crate) api_delay: Duration,
+    /// How long each blob download takes.
+    pub(crate) download_delay: Duration,
     pub(crate) after_request: Option<fn(&mut Model)>,
+    /// The session's `maxConcurrentRequests`.
+    pub(crate) concurrent: u64,
     /// The event stream refuses the token.
     pub(crate) refuse_events: bool,
     /// The session is given to anyone, without accounts, as Stalwart does.
@@ -211,6 +215,7 @@ impl Fake {
         let mut model = Model {
             max_get: 4096,
             max_set: 4096,
+            concurrent: 4,
             max_mailboxes: Some(1000),
             ..Model::default()
         };
@@ -484,6 +489,10 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
         }
         ("GET", download) if download.starts_with("/jmap/download/") && host == CONTENT => {
             let blob = download.split('/').nth(4).unwrap_or_default();
+            let delay = model.lock().unwrap().download_delay;
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             let bytes = model.lock().unwrap().blobs.get(blob).cloned();
             match bytes {
                 Some(bytes) => answer(&mut stream, 200, "message/rfc822", &bytes, ""),
@@ -499,7 +508,7 @@ fn session(model: &Model) -> Value {
     json!({
         "capabilities": {
             super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": model.max_set,
-                "maxConcurrentRequests": 4, "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
+                "maxConcurrentRequests": model.concurrent, "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
                 "maxSizeUpload": 50_000_000 },
             super::MAIL: {},
             super::SUBMISSION: {},

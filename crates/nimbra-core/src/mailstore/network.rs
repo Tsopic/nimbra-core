@@ -34,8 +34,12 @@ pub struct Page {
     pub fetched: bool,
 }
 
-/// Starts an empty store from a provider's batched sidebar and sync point.
-/// Existing mailboxes must go through `sync` so their history is never skipped.
+/// Starts an empty store from a provider's batched sidebar and sync point
+/// (`Provider::listing_snapshot`), with the first page of this mailbox kept, the point
+/// taken as the store's own. `None` when the store already has a point or mailboxes (those
+/// go through `sync`, so no change is skipped), when the mailbox is not one the store
+/// keeps, or when the provider cannot batch: then use `page` and `sync` as before.
+/// Blocking (network).
 pub fn initial_page(
     client: &mail::Client,
     db: &MailStore,

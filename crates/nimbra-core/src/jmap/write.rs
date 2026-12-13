@@ -341,7 +341,7 @@ impl Client {
         if let Some((_, refused)) = refusal(&answer, "notCreated") {
             return Err(anyhow!(refused).context("This account has no Archive mailbox."));
         }
-        *self.mailboxes.lock().unwrap() = None;
+        self.forget_mailboxes();
         Ok(())
     }
 
@@ -684,7 +684,7 @@ impl Client {
             .and_then(Value::as_str)
             .filter(|id| super::is_id(id))
             .ok_or_else(|| anyhow!("The mail server did not make the label."))?;
-        *self.mailboxes.lock().unwrap() = None;
+        self.forget_mailboxes();
         Ok(Label {
             id: format!("jmap-{id}"),
             name: parts.join("/"),
@@ -730,7 +730,7 @@ impl Client {
                 return Err(refused.into());
             }
         }
-        *self.mailboxes.lock().unwrap() = None;
+        self.forget_mailboxes();
         Ok(())
     }
 
@@ -810,7 +810,7 @@ impl Client {
             }
             return Err(refused.into());
         }
-        *self.mailboxes.lock().unwrap() = None;
+        self.forget_mailboxes();
         Ok(())
     }
 }

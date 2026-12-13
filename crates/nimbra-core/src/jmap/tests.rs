@@ -1957,3 +1957,103 @@ fn concurrent_cold_reads_share_discovery_and_folders() {
         1
     );
 }
+
+#[test]
+fn a_download_under_way_does_not_hold_up_api_requests() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fake = Fake::start();
+    three_threads(&fake);
+    fake.model().concurrent = 1;
+    let client = fake.client();
+    assert_eq!(client.session().unwrap().limits.concurrent, 1);
+    let blob = fake.model().emails.values().next().unwrap().blob.clone();
+    fake.model().download_delay = Duration::from_secs(2);
+    let routes = crate::fetching::routes();
+    let downloaded = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            crate::fetching::set_routes(routes.clone());
+            client
+                .download_blob(&blob, "message.eml", "message/rfc822")
+                .unwrap();
+            downloaded.store(true, Ordering::SeqCst);
+        });
+        let until = Instant::now() + Duration::from_secs(3);
+        while !fake
+            .model()
+            .asked
+            .iter()
+            .any(|(_, _, path)| path.starts_with("/jmap/download/"))
+        {
+            assert!(Instant::now() < until, "the download did not start");
+            std::thread::yield_now();
+        }
+        // The server's one request slot is free while the blob comes.
+        client.email_state().unwrap();
+        client.fresh_mailboxes().unwrap();
+        assert!(!downloaded.load(Ordering::SeqCst));
+    });
+    assert!(downloaded.load(Ordering::SeqCst));
+}
+
+#[test]
+fn fresh_mailboxes_never_returns_a_list_fetched_before_it_was_asked() {
+    let fake = Fake::start();
+    let client = fake.client();
+    client.session().unwrap();
+    fake.model().api_delay = Duration::from_millis(300);
+    // The server answers the first `Mailbox/get`, then a mailbox is made.
+    fake.model().after_request = Some(|model| {
+        model.mailboxes.push(fake::Box_ {
+            id: "P900".into(),
+            name: "Receipts".into(),
+            parent: None,
+            role: None,
+        });
+        model.mailbox_state += 1;
+    });
+    let named = |m: &Mailboxes| m.labels().iter().any(|l| l.name == "Receipts");
+    let routes = crate::fetching::routes();
+    std::thread::scope(|scope| {
+        let early = scope.spawn(|| {
+            crate::fetching::set_routes(routes.clone());
+            client.mailboxes().unwrap()
+        });
+        let until = Instant::now() + Duration::from_secs(3);
+        while fake
+            .model()
+            .asked
+            .iter()
+            .all(|(method, _, _)| method != "POST")
+        {
+            assert!(Instant::now() < until, "the first fetch did not start");
+            std::thread::yield_now();
+        }
+        // Asked while the first fetch is out: its list is not this one's.
+        let fresh = client.fresh_mailboxes().unwrap();
+        let early = early.join().unwrap();
+        assert!(!named(&early));
+        assert!(named(&fresh));
+    });
+    assert_eq!(fake.requests().len(), 2);
+    // A caller that waited while a fetch started after it was asked takes that one.
+    let asked = client
+        .mailbox_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(named(&client.load_mailboxes(asked).unwrap()));
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn mailboxes_forgotten_while_a_fetch_is_out_are_not_kept_from_it() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let first = client.fresh_mailboxes().unwrap();
+    let generation = client.mailbox_fetch_started();
+    client.forget_mailboxes();
+    client.keep_mailboxes(generation, &first);
+    assert!(client.mailboxes.lock().unwrap().is_none());
+    let generation = client.mailbox_fetch_started();
+    client.keep_mailboxes(generation, &first);
+    assert!(client.mailboxes.lock().unwrap().is_some());
+}

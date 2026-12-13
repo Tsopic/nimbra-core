@@ -631,11 +631,17 @@ pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 
 // ------------------------------------------------------------------ fetching
 
-/// The point before a fresh listing, with the sidebar from the same request.
+/// The point in the change feed before a fresh listing, with the sidebar from the same
+/// request (`Provider::listing_snapshot`).
 pub struct Snapshot {
+    /// The account's address, to tell a store saved for another apart.
     pub email: String,
+    /// Where the change feed is: read before the list, so nothing that changes meanwhile
+    /// is missed by the next sync.
     pub history_id: String,
+    /// Every label of the account, as `Provider::labels` gives them.
     pub labels: Vec<Label>,
+    /// The sidebar's counts (`count_ids` of `labels`), as `Provider::counts` gives them.
     pub counts: HashMap<String, (u32, u32)>,
 }
 
