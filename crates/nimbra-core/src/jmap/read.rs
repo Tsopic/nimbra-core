@@ -1,7 +1,9 @@
-//! Reading: a thread's messages and a draft, each from its raw message (its blob) through
-//! `mime.rs`, as IMAP reads them, so what is checked of a message (its sender's
-//! authenticity, its links and images) is the same whichever way it came. A message's key,
-//! for its attachments, is its email id.
+//! Both original messages and selective reads go through the same MIME parser as
+//! IMAP, so sender authenticity, links and images are checked the same way.
+//! Drafts and exports always use the original blob.
+
+mod selective;
+pub(super) use selective::Projection;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -21,6 +23,7 @@ const META: &[&str] = &[
     "keywords",
     "receivedAt",
     "messageId",
+    "size",
 ];
 
 /// Adds a message to those kept in memory, dropping the oldest past the count or the size.
@@ -36,8 +39,8 @@ fn keep_raw(kept: &mut VecDeque<(String, Arc<Vec<u8>>)>, key: &str, raw: Arc<Vec
 }
 
 /// Download only the next pair, consuming it in input order before starting another.
-/// This bounds both live downloads and completed raw messages awaiting MIME parsing:
-/// downloads take no API request slot (`Client::download_blob`), so this is their limit.
+/// This bounds both live downloads and messages being parsed. Blob downloads
+/// take no API request slot (`Client::download_blob`), so this is their limit.
 /// Background fills, and servers that take one request at a time (`limit`, at this
 /// priority), download one by one on the calling thread, which keeps its cancellation
 /// context.
@@ -122,16 +125,51 @@ impl Client {
         Ok(raw)
     }
 
-    /// A thread's messages, oldest first (`Provider::thread`). Blocking (network: the
-    /// thread, then each message's blob not kept in memory).
+    /// A thread's messages, oldest first. Ask for the structure with the usual
+    /// metadata, then read either the text values or the original for each message.
     pub(super) fn read_thread(&self, id: &str) -> Result<Vec<Message>> {
-        let emails = self.thread_emails(id)?;
+        let emails = self.read_metadata(id)?;
+        self.read_emails(&emails)
+    }
+
+    fn read_metadata(&self, id: &str) -> Result<Vec<Email>> {
+        let mut properties = META.to_vec();
+        properties.push("bodyStructure");
+        // A server can reject the extra property, or the tree can put a
+        // large thread over the response size or JSON nesting limit.
+        let result = self.thread_messages(id, &properties);
+        let emails = match result {
+            Err(error) if crate::mail::is_gone(&error) => return Err(error),
+            found => match super::reported(found)? {
+                Some(emails) => emails,
+                None => self.thread_emails(id)?,
+            },
+        };
+        Ok(emails)
+    }
+
+    /// Automatic reading first budgets the entire original messages, attachments
+    /// included. Unknown sizes and overflow decline the read before any bodies or
+    /// blobs are requested, so a later MIME fallback cannot bypass this check.
+    pub(super) fn prefetch_within(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        let emails = self.read_metadata(id)?;
+        let total = emails.iter().try_fold(0u64, |total, email| {
+            total.checked_add(email.size.filter(|size| *size > 0)?)
+        });
+        if total.is_none_or(|total| total > bytes) {
+            return Ok(None);
+        }
+        self.read_emails(&emails).map(Some)
+    }
+
+    fn read_emails(&self, emails: &[Email]) -> Result<Vec<Message>> {
         let mailboxes = self.mailboxes()?;
         let receiver = self.receiver();
         let mut messages = Vec::new();
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
-        let copies = super::by_message(&emails, mailboxes.role_id("trash"));
+        let copies = super::by_message(emails, mailboxes.role_id("trash"));
+        let mut projected = self.projected(&copies, &receiver)?;
         // The metadata request loaded the session. If the server just invalidated
         // it, keep this read sequential until the new budget is known.
         let limit = self
@@ -140,13 +178,21 @@ impl Client {
             .unwrap()
             .as_ref()
             .map_or(1, |s| s.limits.concurrent);
+        let ready: std::collections::HashSet<_> = projected.keys().cloned().collect();
         ordered_downloads(
             &copies,
             limit,
-            |copies| self.raw_of(copies[0]),
-            |copies, raw| {
+            |copies| {
                 let email = copies[0];
-                if let Some(mut message) = crate::mime::message(&raw, &email.id, &receiver) {
+                if ready.contains(&email.id) {
+                    return Ok(None);
+                }
+                let raw = self.raw_of(email)?;
+                Ok(crate::mime::message(&raw, &email.id, &receiver))
+            },
+            |copies, message| {
+                let email = copies[0];
+                if let Some(mut message) = message.or_else(|| projected.remove(&email.id)) {
                     if message.timestamp_ms == 0 {
                         message.timestamp_ms = email.received_ms;
                     }

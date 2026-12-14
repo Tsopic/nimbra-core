@@ -115,14 +115,20 @@ pub struct Settings {
     /// languages never break an older one.
     #[serde(default)]
     pub language: Option<String>,
-    /// "Keep mail on this Mac for": how long an account's mail database keeps mail and how
-    /// far back the background fill goes (`MailStore::set_window` with it), for every
-    /// account without one of its own in `keep_mail_for`. One year unless chosen (settings
-    /// kept before it too).
+    /// "Keep mail on this Mac for": how long each account's mail database keeps mail and
+    /// how far back the background fill goes (`MailStore::set_window` with it). One year
+    /// on older installs, thirty days for new ones.
+    #[serde(default)]
     pub keep_mail: crate::mailstore::Window,
-    /// "Keep mail on this Mac for", chosen for one account: by account id. Read and change
-    /// it through `keep_mail_of` and `set_keep_mail_of`.
-    pub keep_mail_for: std::collections::HashMap<String, crate::mailstore::Window>,
+    /// Device-local download preferences. An older installation starts on
+    /// demand without changing how long existing mail is kept.
+    pub cache_budget: crate::mailstore::CacheBudget,
+    pub account_budget: std::collections::BTreeMap<String, crate::mailstore::CacheBudget>,
+    pub background_push: std::collections::BTreeSet<String>,
+    pub background_sync: crate::mailstore::SyncLimit,
+    pub account_sync: std::collections::BTreeMap<String, crate::mailstore::SyncLimit>,
+    #[serde(alias = "keep_mail_for")]
+    pub account_keep_mail: std::collections::BTreeMap<String, crate::mailstore::Window>,
     /// Where sender pictures come from, in the order they are asked (`avatars::Source`), each
     /// on or off. Always whole (`avatars::normalize`): read it as is, change it through
     /// `set_avatar_sources`.
@@ -785,6 +791,40 @@ impl ThemeColors {
     }
 }
 
+impl Settings {
+    pub fn sync_for(&self, account: &str) -> crate::mailstore::SyncLimit {
+        self.account_sync
+            .get(account)
+            .copied()
+            .unwrap_or(self.background_sync)
+    }
+
+    pub fn budget_for(&self, account: &str) -> crate::mailstore::CacheBudget {
+        self.account_budget
+            .get(account)
+            .copied()
+            .unwrap_or(self.cache_budget)
+    }
+    /// On demand opens only the selected conversation. Otherwise keep
+    /// speculative reads small even when local storage is unlimited.
+    pub fn automatic_read_bytes(&self, account: &str) -> u64 {
+        use crate::mailstore::{CacheBudget, SyncLimit};
+        if self.sync_for(account) == SyncLimit::OnDemand {
+            return 0;
+        }
+        match self.budget_for(account) {
+            CacheBudget::Mb100 => 512 << 10,
+            CacheBudget::Mb500 => 2 << 20,
+            CacheBudget::Gb1 => 4 << 20,
+            CacheBudget::Gb5 | CacheBudget::Unlimited => 8 << 20,
+        }
+    }
+
+    pub fn keep_mail_for(&self, account: &str) -> crate::mailstore::Window {
+        self.keep_mail_of(account)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -828,8 +868,14 @@ impl Default for Settings {
             last_version: String::new(),
             interface_zoom: full_size(),
             language: None,
-            keep_mail: crate::mailstore::Window::default(),
-            keep_mail_for: Default::default(),
+            // Missing fields in existing files use Window::default() (one year).
+            keep_mail: crate::mailstore::Window::ThirtyDays,
+            cache_budget: Default::default(),
+            account_budget: Default::default(),
+            background_push: Default::default(),
+            background_sync: Default::default(),
+            account_sync: Default::default(),
+            account_keep_mail: Default::default(),
             avatar_sources: crate::avatars::normalize(&[]),
             notification_pictures: true,
             notification_actions: vec![NotificationAction::Archive, NotificationAction::MarkRead],
@@ -1205,7 +1251,7 @@ impl Settings {
 
     /// How long `account`'s mail is kept on the device: its own choice, else `keep_mail`.
     pub fn keep_mail_of(&self, account: &str) -> crate::mailstore::Window {
-        self.keep_mail_for
+        self.account_keep_mail
             .get(account)
             .copied()
             .unwrap_or(self.keep_mail)
@@ -1213,7 +1259,7 @@ impl Settings {
 
     /// Chooses how long `account`'s mail is kept. Returns whether it changed.
     pub fn set_keep_mail_of(&mut self, account: &str, window: crate::mailstore::Window) -> bool {
-        self.keep_mail_for.insert(account.to_string(), window) != Some(window)
+        self.account_keep_mail.insert(account.to_string(), window) != Some(window)
     }
 
     /// Forgets the label colours of an account that was removed.
@@ -1343,8 +1389,13 @@ struct Placed {
 struct FileOut<'a> {
     #[serde(flatten)]
     settings: &'a Settings,
+    // Older builds reject the entire file on an unknown keep_mail value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short_retention: Option<crate::mailstore::Window>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     jmap_accounts: Vec<Placed>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    jmap_shared_accounts: Vec<Placed>,
 }
 
 #[derive(Deserialize)]
@@ -1352,28 +1403,47 @@ struct FileIn {
     #[serde(flatten)]
     settings: Settings,
     #[serde(default)]
+    short_retention: Option<crate::mailstore::Window>,
+    #[serde(default)]
     jmap_accounts: Vec<Placed>,
+    #[cfg(feature = "jmap-shared")]
+    #[serde(default)]
+    jmap_shared_accounts: Vec<Placed>,
 }
 
 /// The file's bytes for `settings`, JMAP accounts kept apart (`FileOut`).
 fn to_file(settings: &Settings) -> Result<Vec<u8>> {
     let mut plain = settings.clone();
     let mut jmap_accounts = Vec::new();
+    let mut jmap_shared_accounts = Vec::new();
     let mut at = 0;
     plain.accounts.retain(|account| {
-        let jmap = account.jmap.is_some();
-        if jmap {
-            jmap_accounts.push(Placed {
+        if let Some(server) = &account.jmap {
+            let entries = if server.delegation().is_some() {
+                &mut jmap_shared_accounts
+            } else {
+                &mut jmap_accounts
+            };
+            entries.push(Placed {
                 at,
                 account: account.clone(),
             });
         }
         at += 1;
-        !jmap
+        account.jmap.is_none()
     });
+    use crate::mailstore::Window;
+    let short_retention = match plain.keep_mail {
+        Window::OneDay | Window::SevenDays | Window::ThirtyDays => {
+            Some(std::mem::replace(&mut plain.keep_mail, Window::ThreeMonths))
+        }
+        _ => None,
+    };
     Ok(serde_json::to_vec_pretty(&FileOut {
         settings: &plain,
+        short_retention,
         jmap_accounts,
+        jmap_shared_accounts,
     })?)
 }
 
@@ -1382,8 +1452,22 @@ fn to_file(settings: &Settings) -> Result<Vec<u8>> {
 fn from_file(bytes: &[u8]) -> Option<Settings> {
     let FileIn {
         mut settings,
+        short_retention,
         mut jmap_accounts,
+        #[cfg(feature = "jmap-shared")]
+        jmap_shared_accounts,
     } = serde_json::from_slice(bytes).ok()?;
+    if let Some(window) = short_retention {
+        settings.keep_mail = window;
+    }
+    #[cfg(feature = "jmap-shared")]
+    jmap_accounts.extend(jmap_shared_accounts.into_iter().filter(|placed| {
+        placed
+            .account
+            .jmap
+            .as_ref()
+            .is_some_and(|server| server.delegation().is_some())
+    }));
     jmap_accounts.sort_by_key(|placed| placed.at);
     for Placed { at, account } in jmap_accounts {
         // Only what is a JMAP account, and once: the file may have been edited by hand.
@@ -1546,6 +1630,24 @@ mod tests {
     }
 
     #[test]
+    fn short_retention_keeps_the_file_readable_by_older_builds() {
+        use crate::mailstore::Window;
+        for window in [Window::OneDay, Window::SevenDays, Window::ThirtyDays] {
+            let mut s = Settings {
+                keep_mail: window,
+                ..Settings::default()
+            };
+            s.account_keep_mail.insert("busy".into(), Window::OneDay);
+            let bytes = to_file(&s).unwrap();
+            let legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(legacy["keep_mail"], "ThreeMonths");
+            let restored = from_file(&bytes).unwrap();
+            assert_eq!(restored.keep_mail, window);
+            assert_eq!(restored.keep_mail_for("busy"), Window::OneDay);
+        }
+    }
+
+    #[test]
     fn a_label_colour_is_kept_per_account_and_moves_with_a_renamed_folder() {
         let mut settings = Settings::default();
         assert!(settings.set_label_color("a", "L1", Some("#4A86E8")));
@@ -1582,7 +1684,7 @@ mod tests {
         assert_eq!(settings.keep_mail_of("a"), Window::TwoYears);
         // Kept before it: none of its own.
         let old: Settings = serde_json::from_str("{}").unwrap();
-        assert!(old.keep_mail_for.is_empty());
+        assert!(old.account_keep_mail.is_empty());
     }
 
     #[test]
@@ -1653,7 +1755,52 @@ mod tests {
     }
 
     #[test]
-    fn mail_is_kept_a_year_unless_chosen() {
+    fn download_defaults_and_overrides_are_independent_of_retention() {
+        use crate::mailstore::{SyncLimit, Window};
+        let mut settings: Settings = serde_json::from_str(r#"{"keep_mail":"Everything"}"#).unwrap();
+        assert_eq!(settings.sync_for("busy"), SyncLimit::OnDemand);
+        assert_eq!(settings.keep_mail_for("busy"), Window::Everything);
+        settings
+            .account_budget
+            .insert("busy".into(), crate::mailstore::CacheBudget::Mb100);
+        settings.background_push.insert("busy".into());
+        settings.background_sync = SyncLimit::Recent2000;
+        assert_eq!(settings.automatic_read_bytes("busy"), 512 << 10);
+        settings
+            .account_sync
+            .insert("busy".into(), SyncLimit::OnDemand);
+        settings
+            .account_keep_mail
+            .insert("busy".into(), Window::ThreeMonths);
+        let mut back: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(
+            back.budget_for("busy"),
+            crate::mailstore::CacheBudget::Mb100
+        );
+        assert_eq!(back.automatic_read_bytes("busy"), 0);
+        assert!(back.background_push.contains("busy"));
+        assert_eq!(back.sync_for("busy"), SyncLimit::OnDemand);
+        assert_eq!(back.sync_for("quiet"), SyncLimit::Recent2000);
+        assert_eq!(back.keep_mail_for("busy"), Window::ThreeMonths);
+        assert_eq!(back.keep_mail_for("quiet"), Window::Everything);
+        crate::accounts::remove(&mut back, "busy");
+        assert_eq!(back.sync_for("busy"), SyncLimit::Recent2000);
+        assert_eq!(back.keep_mail_for("busy"), Window::Everything);
+        assert_eq!(
+            back.budget_for("busy"),
+            crate::mailstore::CacheBudget::Mb500
+        );
+        assert_eq!(back.automatic_read_bytes("busy"), 2 << 20);
+        assert!(!back.background_push.contains("busy"));
+    }
+
+    #[test]
+    fn new_settings_limit_history_but_old_settings_keep_the_previous_window() {
+        assert_eq!(
+            Settings::default().keep_mail,
+            crate::mailstore::Window::ThirtyDays
+        );
         let kept_before: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(kept_before.keep_mail, crate::mailstore::Window::OneYear);
         let chosen = Settings {
@@ -2498,9 +2645,32 @@ mod tests {
                 session_url: "https://api.fastmail.com/jmap/session".into(),
                 login: None,
                 username: format!("{id}@fastmail.com"),
+                #[cfg(feature = "jmap-shared")]
+                shared: None,
             }),
             own: Default::default(),
         }
+    }
+
+    #[cfg(feature = "jmap-shared")]
+    #[test]
+    fn shared_accounts_cannot_be_loaded_as_primary_accounts_by_older_apps() {
+        let mut settings = three();
+        let owner = jmap("a1");
+        let mut shared = owner.clone();
+        shared.id = "b2".into();
+        shared.jmap.as_mut().unwrap().shared = Some(crate::jmap::Delegation {
+            owner: owner.id.clone(),
+            account_id: "team".into(),
+        });
+        settings.accounts.insert(1, shared);
+        settings.accounts.push(owner);
+        let bytes = to_file(&settings).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["jmap_accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(file["jmap_accounts"][0]["account"]["id"], "a1");
+        assert_eq!(file["jmap_shared_accounts"][0]["account"]["id"], "b2");
+        assert_eq!(from_file(&bytes).unwrap().accounts, settings.accounts);
     }
 
     #[test]

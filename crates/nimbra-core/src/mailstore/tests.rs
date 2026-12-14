@@ -680,6 +680,78 @@ fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
     assert!(!db.thread("t23").unwrap().unwrap().loaded);
     // Search finds the words in every message kept.
     assert_eq!(db.search("Body", 30).unwrap().len(), 23);
+}
+
+#[test]
+fn bounded_history_resumes_without_exhausting_or_truncating_the_mailbox() {
+    let db = MailStore::temp();
+    let fake = inbox(850);
+    let run = |target| {
+        let pace = Pace {
+            pause: Duration::ZERO,
+            longest_wait: Duration::from_millis(5),
+        };
+        let job = Backfill::start_limited(fake.clone(), db.clone(), pace, true, target);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.progress().running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let done = job.progress();
+        assert!(done.done && !done.running, "{done:?}");
+        done.threads
+    };
+    fake.offline.store(true, Ordering::SeqCst);
+    assert_eq!(run(SyncLimit::OnDemand), 0);
+    fake.offline.store(false, Ordering::SeqCst);
+    assert_eq!(run(SyncLimit::Recent500), 500);
+    assert!(!backfill_progress(&db).unwrap().done);
+    fake.offline.store(true, Ordering::SeqCst);
+    assert_eq!(run(SyncLimit::Recent500), 500);
+    fake.offline.store(false, Ordering::SeqCst);
+    let first = page(&*fake, &db, View::AllMail, None, None, 500).unwrap();
+    let next = page(
+        &*fake,
+        &db,
+        View::AllMail,
+        None,
+        first.cursor.as_deref(),
+        50,
+    )
+    .unwrap();
+    assert_eq!(next.rows[0].id.as_deref(), Some("t500"));
+    assert_eq!(run(SyncLimit::Recent2000), 850);
+    assert!(backfill_progress(&db).unwrap().listed);
+    assert_eq!(db.counts().unwrap(), (850, 0));
+    assert_eq!(run(SyncLimit::OnDemand), 850);
+    assert_eq!(db.counts().unwrap().0, 850);
+    db.set_window_soon(Window::SixMonths);
+    db.set_window_soon(Window::ThreeMonths);
+    assert_eq!(db.window().unwrap(), Window::ThreeMonths);
+    remove_db(&db);
+}
+
+#[test]
+fn bounded_history_stops_at_an_earlier_date() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("new", &["INBOX"], 0), ("old", &["INBOX"], -200 * DAY)]);
+    db.set_window_soon(Window::ThreeMonths);
+    let job = Backfill::start_limited(
+        fake,
+        db.clone(),
+        Pace::default(),
+        true,
+        SyncLimit::Recent500,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while job.progress().running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(job.progress().done);
+    assert_eq!(job.progress().threads, 1);
+    assert_eq!(
+        ids(&db.page(View::AllMail, None, None, 50).unwrap().rows),
+        ["new"]
+    );
     remove_db(&db);
 }
 
@@ -1007,6 +1079,57 @@ fn bytes_on_disk(db: &MailStore) -> u64 {
         .filter_map(|file| std::fs::metadata(file).ok())
         .map(|meta| meta.len())
         .sum()
+}
+
+#[test]
+fn short_windows_trim_local_history_and_reclaim_space_when_idle() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    let now = now_ms();
+    for (id, age) in [("today", 0), ("recent", 2), ("older", 10), ("old", 40)] {
+        fake.add(Fake::thread(id, &["INBOX"], now - age * DAY));
+    }
+    fake.add(Fake::thread("draft", &["DRAFT"], now - 60 * DAY));
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Drafts, None, None, 10).unwrap();
+    db.keep_thread("old", fake.thread("old").unwrap()).unwrap();
+    db.keep_thread("draft", fake.thread("draft").unwrap())
+        .unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE contents SET html = ?1 WHERE thread IN
+             (SELECT rowid FROM threads WHERE labels LIKE '%INBOX%')",
+            params!["x".repeat(4 * 1024 * 1024)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let filled = bytes_on_disk(&db);
+    assert!(filled > 4 * 1024 * 1024);
+    for (window, days, threads) in [
+        (Window::ThirtyDays, 30, 4),
+        (Window::SevenDays, 7, 3),
+        (Window::OneDay, 1, 2),
+    ] {
+        assert_eq!(window.cutoff_ms(now), Some(now - days * DAY));
+        db.set_window_soon(window);
+        assert_eq!(db.counts().unwrap(), (threads, 1));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bytes_on_disk(&db) >= filled / 4 {
+        assert!(
+            Instant::now() < deadline,
+            "cache never shrank after the writer went idle"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(db.thread("draft").unwrap().unwrap().loaded);
+    assert!(db.thread("today").unwrap().is_some());
+    assert_eq!(ids(&db.search("Body", 10).unwrap()), ["draft"]);
+    let online = page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert_eq!(ids(&online.rows), ["today", "recent", "older", "old"]);
+    assert_eq!(db.counts().unwrap(), (2, 1));
+    remove_db(&db);
 }
 
 #[test]
@@ -1391,5 +1514,149 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
         .find(|r| r.id.as_deref() == Some("t2"))
         .unwrap();
     assert_eq!(t2.has_attachments, Some(true));
+    remove_db(&db);
+}
+
+#[test]
+fn cache_budget_choices_persist_and_keep_legacy_callers_opted_out() {
+    assert_eq!(CacheBudget::default(), CacheBudget::Mb500);
+    assert_eq!(
+        CacheBudget::ALL.map(CacheBudget::bytes),
+        [
+            Some(100 << 20),
+            Some(500 << 20),
+            Some(1 << 30),
+            Some(5 << 30),
+            None
+        ]
+    );
+    let db = MailStore::temp();
+    assert!(!db.read(budget::configured).unwrap());
+    db.set_budget_soon(CacheBudget::Mb100);
+    assert_eq!(db.budget().unwrap(), CacheBudget::Mb100);
+    db.set_budget(CacheBudget::Unlimited).unwrap();
+    db.clear_soon();
+    assert_eq!(db.budget().unwrap(), CacheBudget::Unlimited);
+    let path = db.path().to_path_buf();
+    let key = db.key.clone();
+    db.close();
+    let reopened = MailStore::open_at(&path, key).unwrap();
+    assert_eq!(reopened.budget().unwrap(), CacheBudget::Unlimited);
+    remove_db(&reopened);
+}
+
+#[test]
+fn total_budget_evicts_bodies_before_rows_and_repairs_search() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1000), ("b", &["INBOX"], 2000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    for id in ["a", "b"] {
+        db.keep_thread(id, fake.thread(id).unwrap()).unwrap();
+        let mut row = db.thread(id).unwrap().unwrap();
+        row.html = Some("x".repeat(512 * 1024));
+        db.keep_content(&row).unwrap();
+    }
+    db.write(|tx| {
+        tx.execute("UPDATE contents SET opened_ms=CASE thread WHEN (SELECT rowid FROM threads WHERE id='a') THEN 1 ELSE 2 END", [])?;
+        budget::enforce(tx, 800 * 1024)
+    }).unwrap();
+    assert_eq!(db.counts().unwrap(), (2, 1));
+    assert!(!db.thread("a").unwrap().unwrap().loaded);
+    assert!(db.thread("b").unwrap().unwrap().loaded);
+    assert!(!db.budget_full().unwrap());
+    assert_eq!(db.search("Body", 10).unwrap().len(), 1);
+    remove_db(&db);
+}
+
+#[test]
+fn summary_eviction_preserves_history_drafts_pending_work_and_server_paging() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("a", &["INBOX"], 1000),
+        ("pending", &["INBOX"], 2000),
+        ("draft", &["DRAFT"], 3000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Drafts, None, None, 10).unwrap();
+    db.relabel("pending", &["STARRED"], &[]).unwrap();
+    let history = db.history().unwrap();
+    db.write(|tx| {
+        add_mailbox(tx, "unlisted", View::Label(0), Some("unlisted"))?;
+        budget::enforce(tx, 0)?;
+        assert!(mailbox(tx, "unlisted")?.unwrap().edge.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.thread("a").unwrap().is_none());
+    assert!(db.thread("pending").unwrap().unwrap().starred);
+    assert!(db.thread("draft").unwrap().is_some());
+    assert_eq!(db.history().unwrap(), history);
+    assert!(db.budget_full().unwrap());
+    let cached = db.page(View::Inbox, None, None, 10).unwrap();
+    assert!(!cached.end);
+    let online = page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert!(ids(&online.rows).contains(&"a".into()));
+    db.set_budget(CacheBudget::Unlimited).unwrap();
+    assert!(!db.budget_full().unwrap());
+    remove_db(&db);
+}
+
+#[test]
+fn configured_budget_automatically_checks_actual_database_pages_on_writes() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    db.set_budget(CacheBudget::Mb100).unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO contents (thread,snippet,message_count,data,bytes,opened_ms)
+                    SELECT rowid,snippet,message_count,zeroblob(?1),?1,1 FROM threads",
+            [101_i64 << 20],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.counts().unwrap(), (1, 0));
+    assert!(!db.budget_full().unwrap());
+    remove_db(&db);
+}
+
+#[test]
+fn budget_stops_backfill_without_blocking_older_pages() {
+    let db = MailStore::temp();
+    let fake = inbox(131);
+    let first = page(&*fake, &db, View::Inbox, None, None, 30).unwrap();
+    db.write(|tx| set_value(tx, "cache_budget_full", &true))
+        .unwrap();
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::Done);
+    let mut rows = first.rows;
+    let mut cursor = first.cursor;
+    while let Some(at) = cursor {
+        let next = page(&*fake, &db, View::Inbox, None, Some(&at), 30).unwrap();
+        rows.extend(next.rows);
+        assert!(rows.len() <= 131);
+        cursor = next.cursor;
+    }
+    assert_eq!(
+        ids(&rows),
+        (0..131).map(|i| format!("t{i}")).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        db.page(View::Inbox, None, None, 500).unwrap().rows.len(),
+        50
+    );
+    db.set_budget(CacheBudget::Gb1).unwrap();
+    assert!(!db.budget_full().unwrap());
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    remove_db(&db);
+}
+
+#[test]
+fn budget_resumes_after_a_large_reduction_in_usage() {
+    let db = MailStore::temp();
+    db.set_budget(CacheBudget::Mb100).unwrap();
+    db.write(|tx| set_value(tx, "cache_budget_full", &true))
+        .unwrap();
+    assert!(!db.budget_full().unwrap());
     remove_db(&db);
 }

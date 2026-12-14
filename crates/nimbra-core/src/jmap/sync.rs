@@ -280,9 +280,20 @@ impl Client {
                 return Err(HistoryExpired.into());
             }
             let mut batch = Batch::new();
+            // The common case is a small push. Bound the two referenced gets
+            // so this first read fits the socket. Catch-up uses full HTTP pages.
+            let small = page == 0
+                && matches!(
+                    self.watch.status(),
+                    crate::mail::PushStatus::Listening {
+                        via: crate::mail::PushTransport::WebSocket,
+                        ..
+                    }
+                );
+            let bound = if small { at_once.min(30) } else { at_once };
             let changed = batch.add(
                 "Email/changes",
-                json!({ "accountId": account, "sinceState": since, "maxChanges": at_once }),
+                json!({ "accountId": account, "sinceState": since, "maxChanges": bound }),
             );
             let created = batch.add(
                 "Email/get",
@@ -377,6 +388,9 @@ impl Client {
         changes.new_unread_elsewhere.retain(|t| !inbox.contains(t));
         self.save_index();
         changes.latest = since;
+        if !changes.new_unread_inbox.is_empty() {
+            self.watch.inbox_arrived(&changes.latest);
+        }
         Ok(changes)
     }
 }

@@ -321,7 +321,8 @@ answered "too many requests". `quota.rs` keeps the limit on this side:
 
 ## Retention and disk use
 
-**The window** (`Window`, the setting "Keep mail on this Mac for"): `ThreeMonths`,
+**The window** (`Window`, the setting "Keep mail on this Mac for"): `OneDay`,
+`SevenDays`, `ThirtyDays`, `ThreeMonths`,
 `SixMonths`, `OneYear` (the default), `TwoYears`, `FiveYears`, `Everything`.
 `MailStore::window()` and `set_window(window)` read and change it. It is kept in the
 database. `Window::ALL` lists the choices in order for the Settings row. Each account
@@ -337,12 +338,16 @@ has its own (`Settings::keep_mail_of`): the one chosen for it, else `Settings::k
   threads older than the window (rows, messages, search entries; memberships cascade)
   and moves each mailbox past it up to the window (`at_window`, the token found again
   from the top).
-- Inside the window everything is kept, messages too, however much room they take: the
-  window is the one limit, so a choice of "Everything" keeps everything. The app shows
+- The window limits retention. A separate account budget can evict older local copies
+  sooner. Only unlimited background history fills all message bodies. The app shows
   how much the account's folder takes (`Store::size_on_disk`).
 - Rows: about 1 KB each with the index, so 100,000 threads is about 100 MB.
 - A shorter window, like a clear, rebuilds the database without its free pages
   (`VACUUM`, on the writer), so the space it says it frees is given back.
+- SQLite reuses freed pages for incoming mail. After 10 seconds without a write,
+  the writer compacts the encrypted database if at least 256 pages and a quarter
+  of the file are free. It checkpoints and truncates the write-ahead log when
+  readers permit. A failed compaction can retry after an hour of backoff.
 
 ## Migration
 

@@ -44,6 +44,7 @@ pub(super) fn capacity(limit: usize) -> usize {
 }
 
 impl Scheduler {
+    /// Delegated accounts pass their credential owner's id, rather than the mailbox id.
     /// Empty and synthetic test accounts get independent schedulers.
     pub(super) fn for_owner(owner: &str) -> Arc<Self> {
         if owner.is_empty() || !crate::mail::is_account_id(owner) {

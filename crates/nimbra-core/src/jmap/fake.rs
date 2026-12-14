@@ -79,6 +79,8 @@ pub(crate) struct Model {
     pub(crate) refuse_events: bool,
     /// The session is given to anyone, without accounts, as Stalwart does.
     pub(crate) open_session: bool,
+    pub(crate) delegated: bool,
+    pub(crate) shared_submission: bool,
     pub(crate) max_get: u64,
     pub(crate) max_set: u64,
     /// Messages whose updates `Email/set` refuses, with the refusal's type.
@@ -90,6 +92,7 @@ pub(crate) struct Model {
     pub(crate) query_snapshots: HashMap<String, Vec<String>>,
     /// `Email/query` says it cannot calculate changes, as some servers do.
     pub(crate) no_query_changes: bool,
+    pub(crate) body_parts: HashMap<String, Value>,
     /// Every request: method and path.
     pub(crate) asked: Vec<(String, String, String)>,
 }
@@ -272,6 +275,8 @@ impl Fake {
             ME.into(),
             Server {
                 session_url: format!("https://{HOST}/jmap/session"),
+                #[cfg(feature = "jmap-shared")]
+                shared: None,
                 username: ME.into(),
                 login: None,
             },
@@ -509,7 +514,7 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
 }
 
 fn session(model: &Model) -> Value {
-    json!({
+    let mut session = json!({
         "capabilities": {
             super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": model.max_set,
                 "maxConcurrentRequests": model.concurrent, "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
@@ -528,7 +533,21 @@ fn session(model: &Model) -> Value {
         "uploadUrl": format!("https://{HOST}/jmap/upload/{{accountId}}/"),
         "eventSourceUrl": format!("https://{HOST}/jmap/event/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
         "state": "s1",
-    })
+    });
+    if model.delegated {
+        session["accounts"]["owner"] = session["accounts"][ACCOUNT].clone();
+        session["primaryAccounts"] = json!({super::MAIL: "owner", super::SUBMISSION: "owner"});
+        session["accounts"][ACCOUNT] = json!({
+            "name": "team@example.com", "isReadOnly": true, "isPersonal": false,
+            "accountCapabilities": {super::MAIL: {"maxMailboxesPerEmail": 1}}
+        });
+        if model.shared_submission {
+            session["accounts"][ACCOUNT]["name"] = json!("Team Inbox");
+            session["accounts"][ACCOUNT]["isReadOnly"] = json!(false);
+            session["accounts"][ACCOUNT]["accountCapabilities"][super::SUBMISSION] = json!({});
+        }
+    }
+    session
 }
 
 fn events(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar>) {
@@ -693,6 +712,21 @@ fn query_key(state: &str, args: &Value) -> String {
         "{state}|{}|{}|{}",
         args["filter"], args["sort"], args["collapseThreads"]
     )
+}
+
+/// The words of a filter's `text` conditions.
+fn text_of(filter: &Value) -> String {
+    let mut words = filter["text"].as_str().unwrap_or_default().to_string();
+    for condition in filter["conditions"].as_array().into_iter().flatten() {
+        let more = text_of(condition);
+        if !more.is_empty() {
+            if !words.is_empty() {
+                words.push(' ');
+            }
+            words.push_str(&more);
+        }
+    }
+    words
 }
 
 fn email_json(mail: &Mail, properties: &[String]) -> Value {
@@ -986,7 +1020,17 @@ fn method(
             let mut not_found = Vec::new();
             for id in ids {
                 match model.emails.get(&id) {
-                    Some(mail) => list.push(email_json(mail, &properties)),
+                    Some(mail) => {
+                        let mut item = email_json(mail, &properties);
+                        if let Some(fields) = model.body_parts.get(&id) {
+                            for name in &properties {
+                                if let Some(value) = fields.get(name) {
+                                    item[name] = value.clone();
+                                }
+                            }
+                        }
+                        list.push(item);
+                    }
                     None => not_found.push(id),
                 }
             }
@@ -1061,6 +1105,22 @@ fn method(
             }
             model.query_snapshots.insert(query_key(&state, args), now);
             one(out)
+        }
+        // RFC 8621 5: a highlighted preview for a text search, the matched words marked.
+        "SearchSnippet/get" => {
+            let words = text_of(&args["filter"]);
+            let list: Vec<Value> = ids_of(args, "emailIds")
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| {
+                    let mail = model.emails.get(&id)?;
+                    let preview = (!words.is_empty()).then(|| {
+                        format!("<mark>{}</mark> {}", words, crate::mime::snippet(&mail.raw))
+                    });
+                    Some(json!({ "emailId": id, "subject": Value::Null, "preview": preview }))
+                })
+                .collect();
+            one(json!({ "accountId": ACCOUNT, "list": list, "notFound": [] }))
         }
         "Email/set" => {
             let mut out = json!({ "accountId": ACCOUNT, "oldState": email_state(model), "updated": {},
@@ -1145,7 +1205,9 @@ fn method(
             )
         }
         "Email/import" => {
-            let mut out = json!({ "accountId": ACCOUNT, "created": {}, "notCreated": {} });
+            let mut out = json!({
+                "accountId": ACCOUNT, "created": {}, "notCreated": {}, "updated": {}, "notUpdated": {}
+            });
             for (creation, spec) in args["emails"].as_object().cloned().unwrap_or_default() {
                 let blob = spec["blobId"].as_str().unwrap_or_default().to_string();
                 if !model.blobs.contains_key(&blob) {
@@ -1221,12 +1283,31 @@ fn method(
                 }
                 let id = model.new_id("S");
                 created.insert(creation.clone(), id.clone());
+                // FUTURERELEASE (RFC 4865): held, and cancellable, until released.
+                let held = spec["envelope"]["mailFrom"]["parameters"]
+                    .get("HOLDFOR")
+                    .or_else(|| spec["envelope"]["mailFrom"]["parameters"].get("HOLDUNTIL"))
+                    .is_some();
+                let undo = if held { "pending" } else { "final" };
                 model
                     .submissions
-                    .push(json!({ "id": id, "emailId": email, "spec": spec }));
-                out["created"][&creation] = json!({ "id": id, "undoStatus": "final" });
+                    .push(json!({ "id": id, "emailId": email, "spec": spec, "undoStatus": undo }));
+                out["created"][&creation] = json!({ "id": id, "undoStatus": undo });
                 if let Some(update) = args["onSuccessUpdateEmail"].get(format!("#{creation}")) {
                     updates.push((email, update.clone()));
+                }
+            }
+            // Only cancelling a held submission is possible (RFC 8621 7.5).
+            for (id, change) in args["update"].as_object().cloned().unwrap_or_default() {
+                let Some(held) = model.submissions.iter_mut().find(|s| s["id"] == id) else {
+                    out["notUpdated"][&id] = json!({ "type": "notFound" });
+                    continue;
+                };
+                if change["undoStatus"] == "canceled" && held["undoStatus"] == "pending" {
+                    held["undoStatus"] = json!("canceled");
+                    out["updated"][&id] = Value::Null;
+                } else {
+                    out["notUpdated"][&id] = json!({ "type": "cannotUnsend" });
                 }
             }
             let mut answers = one(out);
@@ -1242,6 +1323,58 @@ fn method(
                 answers.push(("Email/set".into(), set));
             }
             answers
+        }
+        "EmailSubmission/get" => {
+            let mut list = Vec::new();
+            let mut not_found = Vec::new();
+            for id in args["ids"].as_array().cloned().unwrap_or_default() {
+                let Some(held) = model.submissions.iter().find(|s| s["id"] == id) else {
+                    not_found.push(id);
+                    continue;
+                };
+                let delivery = held.get("deliveryStatus").cloned().unwrap_or_else(|| {
+                    let delivered = if held["undoStatus"] == "final" {
+                        "yes"
+                    } else {
+                        "queued"
+                    };
+                    let mut each = Map::new();
+                    for rcpt in held["spec"]["envelope"]["rcptTo"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(email) = rcpt["email"].as_str() {
+                            each.insert(
+                                email.into(),
+                                json!({
+                                    "delivered": delivered, "displayed": "unknown",
+                                    "smtpReply": "250 2.1.5 Queued"
+                                }),
+                            );
+                        }
+                    }
+                    Value::Object(each)
+                });
+                list.push(json!({
+                    "id": held["id"], "emailId": held["emailId"],
+                    "undoStatus": held["undoStatus"], "deliveryStatus": delivery
+                }));
+            }
+            one(json!({ "accountId": ACCOUNT, "state": "s1", "list": list, "notFound": not_found }))
+        }
+        "EmailSubmission/query" => {
+            let wanted: Vec<Value> = args["filter"]["emailIds"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let ids: Vec<Value> = model
+                .submissions
+                .iter()
+                .filter(|s| wanted.is_empty() || wanted.contains(&s["emailId"]))
+                .map(|s| s["id"].clone())
+                .collect();
+            one(json!({ "accountId": ACCOUNT, "queryState": "s1", "ids": ids, "position": 0 }))
         }
         _ => {
             let (n, v) = error("unknownMethod");

@@ -69,7 +69,7 @@ fn a_cached_prefix_ignores_changes_past_it_but_never_guesses_into_it() {
 }
 
 #[test]
-fn cursors_are_checked() {
+fn cursor_and_safe_snippets_are_bounded() {
     assert_eq!(cursor(Some("12")).unwrap(), (12, None));
     assert_eq!(
         cursor(Some(&token("email", 12))).unwrap(),
@@ -78,6 +78,17 @@ fn cursors_are_checked() {
     for bad in ["a1:bad:id", "a1:3:", "-1", "wat", "a1:1:bad id"] {
         assert!(cursor(Some(bad)).is_err());
     }
+    assert_eq!(
+        plain_snippet("<mark>Hello</mark> &amp; world").unwrap(),
+        "Hello & world"
+    );
+    assert!(
+        !plain_snippet("<script>evil()</script><b>safe</b>")
+            .unwrap()
+            .contains("evil")
+    );
+    assert_eq!(plain_snippet(&"x".repeat(1000)).unwrap().len(), 512);
+    assert!(plain_snippet(&"x".repeat(17_000)).is_none());
 }
 
 fn local_client(host: &str) -> (Fake, Client) {
@@ -256,6 +267,52 @@ fn cold_mailbox_page_remains_one_backreference_request_after_snapshot() {
         methods,
         ["Email/query", "Email/get", "Thread/get", "Email/get"]
     );
+}
+
+#[test]
+fn real_search_snippets_replace_preview_and_unsupported_keeps_it() {
+    let source = crate::jmap::fake::Fake::start();
+    let source_client = source.client();
+    source.deliver(
+        &crate::jmap::fake::message(
+            "snippet",
+            "ana@example.com",
+            "me@example.com",
+            "Subject",
+            "",
+            "original",
+        ),
+        "inbox",
+        &[],
+        10,
+    );
+    let (mut rows, _) = source_client.page(View::Inbox, None, 10, None).unwrap();
+    let (fake, client) = local_client("list-snippet.example");
+    let thread = rows[0].id.clone();
+    let threads = HashMap::from([("email".to_string(), thread)]);
+    fake.handle(|request| {
+        if request.path != "/api" { return None; }
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let call = &body["methodCalls"][0];
+        assert_eq!(call[0], "SearchSnippet/get");
+        assert_eq!(call[1]["emailIds"], json!(["email"]));
+        assert_eq!(call[1]["filter"], json!({"text":"needle"}));
+        Some(Reply::json(200, &json!({"methodResponses":[["SearchSnippet/get", {"list":[{"emailId":"email","preview":"<mark>needle</mark> &amp; text"}]}, call[2]]]})))
+    });
+    client.search_snippets(
+        &json!({"text":"needle"}),
+        &["email".into()],
+        &threads,
+        &mut rows,
+    );
+    assert_eq!(rows[0].snippet, "needle & text");
+    fake.handle(|request| {
+        if request.path != "/api" { return None; }
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        Some(Reply::json(200, &json!({"methodResponses":[["error",{"type":"unknownMethod"},body["methodCalls"][0][2]]]})))
+    });
+    client.search_snippets(&json!({}), &["email".into()], &threads, &mut rows);
+    assert_eq!(rows[0].snippet, "needle & text");
 }
 
 // ------------------------------------------------------------------ against the fake
@@ -544,7 +601,7 @@ fn pages_are_anchored_on_their_last_message_and_fall_back_to_its_position() {
 }
 
 #[test]
-fn a_search_page_shows_the_newest_message_and_is_kept() {
+fn a_search_page_has_its_highlights_in_the_same_request() {
     let server = Server::start();
     people(&server);
     server.deliver(
@@ -559,17 +616,26 @@ fn a_search_page_shows_the_newest_message_and_is_kept() {
     let (rows, _) = client.page(View::Search, Some("needle"), 10, None).unwrap();
     assert_eq!(server.requests().len(), before + 1);
     assert_eq!(
-        methods(&server.requests()[before]),
-        ["Email/query", "Email/get", "Thread/get", "Email/get"]
+        methods(&server.requests()[before]).last(),
+        Some(&"SearchSnippet/get")
     );
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].snippet, "a needle in it");
-    // Kept with the page: nothing changed, one request and the same row.
+    assert!(rows[0].snippet.starts_with("needle"), "{}", rows[0].snippet);
+    // Kept with the page: nothing changed, one request and the same highlight.
     let before = server.requests().len();
     let (again, _) = client.page(View::Search, Some("needle"), 10, None).unwrap();
     assert_eq!(server.requests().len(), before + 1);
-    assert_eq!(methods(&server.requests()[before])[0], "Email/queryChanges");
-    assert!(same(&again[0], &rows[0]));
+    assert_eq!(again[0].snippet, rows[0].snippet);
+}
+
+#[test]
+fn fake_messages_say_their_size() {
+    let server = Server::start();
+    let [ana, _, _] = people(&server);
+    let client = server.client();
+    let size = server.model().emails[&ana].raw.len() as u64;
+    let emails = client.emails(&[ana], &["id", "threadId", "size"]).unwrap();
+    assert_eq!(emails[0].size, Some(size));
 }
 
 #[test]

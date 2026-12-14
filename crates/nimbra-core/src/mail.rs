@@ -1986,6 +1986,28 @@ impl SearchCount {
     };
 }
 
+/// The live stream carrying JMAP state changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushTransport {
+    WebSocket,
+    EventSource,
+}
+
+/// How a JMAP connection currently waits for mail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PushStatus {
+    #[default]
+    Polling,
+    Connecting,
+    Retrying,
+    /// The client opened a stream and sent its subscription.
+    Listening {
+        via: PushTransport,
+        /// The last push on this stream that matched new unread inbox mail.
+        last_inbox: Option<std::time::SystemTime>,
+    },
+}
+
 /// A connection to one account's mail, whichever provider it is with. Blocking: the app
 /// calls it from background threads. Ids (threads, messages, drafts, labels) are the
 /// provider's, and only ever handed back to the connection that gave them.
@@ -2028,6 +2050,27 @@ pub trait Provider: Send + Sync {
     /// has no way to be told (Gmail), so the caller waits as it would have.
     fn wait_for_change(&self, _timeout: std::time::Duration) -> bool {
         false
+    }
+    /// Current push transport, when reported. This snapshot starts no work.
+    fn push_status(&self) -> Option<PushStatus> {
+        None
+    }
+    /// Last successful account change check in this session.
+    fn last_sync(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        None
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        None
+    }
+    fn collaboration_generation(&self) -> u64 {
+        0
+    }
+    fn prefetch_thread(&self, id: &str, _bytes: u64) -> Result<Option<Vec<Message>>> {
+        self.thread(id).map(Some)
     }
     /// Whether new mail in the user's own folders is wanted as soon as it comes
     /// (`Changes::new_unread_elsewhere`, for notifications), not only when the provider
@@ -2148,6 +2191,15 @@ pub trait Provider: Send + Sync {
     }
     /// Sends a draft as it is saved.
     fn send_saved_draft(&self, id: &str) -> Result<()>;
+    fn schedule_saved_draft(&self, _id: &str, _at_ms: i64) -> Result<bool> {
+        Ok(false)
+    }
+    fn scheduled_delivery(&self, _id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        Ok(None)
+    }
+    fn cancel_scheduled_draft(&self, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn delete_draft(&self, id: &str) -> Result<()>;
     fn send_message(&self, outgoing: &Outgoing) -> Result<()>;
     /// Deletes a thread for good.

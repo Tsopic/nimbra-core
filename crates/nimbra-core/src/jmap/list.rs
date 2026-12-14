@@ -189,6 +189,14 @@ impl Client {
                 "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
                 "properties": ROW }),
         );
+        // A search's highlighted previews, in the same request.
+        let snippets = (view.base() == View::Search).then(|| {
+            batch.add(
+                "SearchSnippet/get",
+                json!({ "accountId": account, "filter": filter,
+                    "#emailIds": back(&query, "Email/query", "/ids") }),
+            )
+        });
         let answers = self.call(&batch)?;
         let answer = match answers.of(&query, "Email/query") {
             Err(error) if anchor.is_some() && refused_for(&error, "anchorNotFound") => {
@@ -233,13 +241,17 @@ impl Client {
         }
         let recipient = matches!(view.base(), View::Sent | View::Drafts);
         let receiver = self.receiver();
-        let rows: Vec<Summary> = order
+        let mut rows: Vec<Summary> = order
             .iter()
             .filter_map(|id| {
                 let emails = by_thread.get(id.as_str())?;
                 Some(row(id, emails, recipient, &mailboxes, &receiver))
             })
             .collect();
+        if let Some(Ok(answer)) = snippets.map(|call| answers.of(&call, "SearchSnippet/get")) {
+            let shown = &matched[..matched.len().min(limit)];
+            query::apply_snippets(answer, shown, &thread_of, &mut rows);
+        }
         if page.is_none() {
             // The rows are as new as the state of the first `Email/get`, read before them.
             for email in &emails {
@@ -390,12 +402,15 @@ impl Client {
         let account = self.account_id()?;
         let mut batch = Batch::new();
         let thread = batch.add("Thread/get", json!({ "accountId": account, "ids": [id] }));
-        let emails = batch.add(
-            "Email/get",
-            json!({ "accountId": account,
-                "#ids": back(&thread, "Thread/get", "/list/*/emailIds"),
-                "properties": properties }),
-        );
+        let mut args = json!({ "accountId": account,
+            "#ids": back(&thread, "Thread/get", "/list/*/emailIds"),
+            "properties": properties });
+        if properties.contains(&"bodyStructure") {
+            // Omit blob ids and the other unused fields on every part.
+            args["bodyProperties"] =
+                json!(["partId", "type", "name", "disposition", "size", "cid"]);
+        }
+        let emails = batch.add("Email/get", args);
         let answers = self.call(&batch)?;
         let emails = match answers.of(&emails, "Email/get") {
             Ok(answer) => emails_in(answer),

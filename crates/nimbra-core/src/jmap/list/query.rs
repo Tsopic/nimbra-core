@@ -10,7 +10,7 @@
 //! more changes than one answer, a mailbox layout that changed) reads the page afresh.
 use std::collections::HashSet;
 
-use super::super::Answers;
+use super::super::{Answers, reported};
 
 use super::*;
 
@@ -264,26 +264,6 @@ fn plan(
     })
 }
 
-/// What a failed request in a delta means: `Ok(None)` when the delta just cannot be had
-/// (a method error such as `cannotCalculateChanges`, an answer missing), and the page is
-/// read afresh; the error itself when a full read would meet it too: signed out, a request
-/// not made that is worth making later (`mail::retry_later`: offline, rate limited, busy),
-/// or held background work (`quota::Held`).
-fn reported<T>(found: Result<T>) -> Result<Option<T>> {
-    match found {
-        Ok(found) => Ok(Some(found)),
-        Err(error)
-            if crate::mail::retry_later(&error)
-                || error
-                    .chain()
-                    .any(|c| c.is::<crate::mail::SignedOut>() || c.is::<crate::quota::Held>()) =>
-        {
-            Err(error)
-        }
-        Err(_) => Ok(None),
-    }
-}
-
 impl QueryPages {
     /// Keeps a page, forgetting every other first when there are too many.
     fn keep(&mut self, key: String, page: Cached) {
@@ -412,10 +392,20 @@ impl Client {
                 }
             }
         }
-        let rows: Vec<Summary> = order
+        let mut rows: Vec<Summary> = order
             .iter()
             .filter_map(|t| by_thread.get(t).cloned())
             .collect();
+        if view.base() == View::Search && !dirty.is_empty() {
+            let ids: Vec<String> = updated
+                .ids
+                .iter()
+                .take(limit)
+                .filter(|id| thread_of.get(*id).is_some_and(|t| dirty.contains(t)))
+                .cloned()
+                .collect();
+            self.search_snippets(filter, &ids, &thread_of, &mut rows);
+        }
         let next = (updated.ids.len() > limit).then(|| token(&updated.ids[limit - 1], limit));
         let rows_kept = Rows::new(&email_state, mailboxes, &rows, &updated.ids, thread_of);
         Ok(Some((
@@ -445,6 +435,63 @@ impl Client {
                 &account,
                 rows,
             );
+        }
+    }
+    pub(super) fn search_snippets(
+        &self,
+        filter: &Value,
+        ids: &[String],
+        threads: &HashMap<String, String>,
+        rows: &mut [Summary],
+    ) {
+        let Ok(session) = self.session() else {
+            return;
+        };
+        for chunk in ids.chunks(session.limits.get.clamp(1, 100)) {
+            let Ok(answer) = self.call_one(
+                "SearchSnippet/get",
+                json!({"accountId":session.account_id,
+                "filter":filter, "emailIds":chunk}),
+            ) else {
+                return;
+            };
+            apply_snippets(&answer, chunk, threads, rows);
+        }
+    }
+}
+
+/// A `SearchSnippet/get` answer's highlighted previews in place of the rows' own, for the
+/// messages asked about only.
+pub(super) fn apply_snippets(
+    answer: &Value,
+    ids: &[String],
+    threads: &HashMap<String, String>,
+    rows: &mut [Summary],
+) {
+    for snippet in answer["list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(ids.len())
+    {
+        let Some(id) = snippet["emailId"]
+            .as_str()
+            .filter(|id| ids.iter().any(|i| i == id))
+        else {
+            continue;
+        };
+        let Some(thread) = threads.get(id) else {
+            continue;
+        };
+        let Some(row) = rows.iter_mut().find(|row| row.id == *thread) else {
+            continue;
+        };
+        if let Some(preview) = snippet["preview"]
+            .as_str()
+            .and_then(plain_snippet)
+            .filter(|s| !s.is_empty())
+        {
+            row.snippet = preview;
         }
     }
 }
@@ -478,6 +525,24 @@ fn remember(
             },
         );
     }
+}
+
+fn plain_snippet(html: &str) -> Option<String> {
+    // Snippets contain server-provided HTML highlighting. Parse as inert text, never
+    // hand markup to a renderer, and bound both parsing work and displayed text.
+    if html.len() > 16 * 1024 {
+        return None;
+    }
+    let text = html2text::from_read(html.as_bytes(), 10_000).ok()?;
+    Some(
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect(),
+    )
 }
 
 #[cfg(test)]
