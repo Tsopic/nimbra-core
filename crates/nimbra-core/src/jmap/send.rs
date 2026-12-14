@@ -11,6 +11,9 @@
 //! sent; otherwise it may have been (`MayHaveArrived`), and it is never sent again by
 //! itself.
 
+pub mod scheduled;
+pub use scheduled::{RecipientDelivery, Refused, Settled, Submission};
+
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -182,6 +185,11 @@ impl Client {
     /// draft and read, and the draft it replaces (`id`) deleted in the same request, when
     /// it is still one. Blocking (network: the old draft, the upload, one request).
     pub(super) fn keep_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
+        // A draft the server may still send is not changed under it.
+        let _held = match id {
+            Some(id) => self.guard_draft(id)?,
+            None => None,
+        };
         let extra = self.kept_files(outgoing)?;
         let from = self.sender(outgoing)?;
         let message_id = crate::mail::new_message_id(&from.address)?;
@@ -263,6 +271,8 @@ impl Client {
     /// from the address it was saved with, then deletes it. Blocking (network).
     pub(super) fn send_draft_as_saved(&self, id: &str) -> Result<()> {
         checked(id, "draft").map_err(before_sending)?;
+        // Nor sent a second time from here.
+        let _held = self.guard_draft(id)?;
         let email = self
             .emails(&[id.to_string()], META)
             .map_err(before_sending)?

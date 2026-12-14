@@ -9,6 +9,9 @@
 //!   while reconnecting.
 //!   WebSocket changes have no assumed baseline: the first real change wakes the app.
 //!   Every WebSocket reconnect wakes a catch-up check even without a new event.
+//! - Each wait hands the thread the current session's stream URLs and account. When a
+//!   fetched-again session moved them, the open stream ends and the new one opens at
+//!   once (a WebSocket at once; SSE at its next event or ping).
 //! - A failed or dropped stream is opened again after 5 seconds, twice as long each time up
 //!   to 5 minutes. A refused token stops it for good, so the same refused token is never
 //!   sent again and again; the app's own checks then find the sign-in refused.
@@ -46,8 +49,23 @@ const TYPES: [&str; 2] = ["Email", "Mailbox"];
 #[derive(Default)]
 pub(crate) struct Watch {
     state: Mutex<Watching>,
+    pub(super) requests: super::websocket::Requests,
+    collaboration_types: Mutex<Vec<String>>,
+    collaboration_accounts: Mutex<HashMap<String, String>>,
+    collaboration_generation: std::sync::atomic::AtomicU64,
+    /// Where the stream is opened, from the latest session `wait` saw.
+    endpoint: Mutex<Option<Endpoint>>,
+    endpoint_generation: std::sync::atomic::AtomicU64,
     /// Signalled when a change is announced, and when the thread stops or gives up.
     wake: Condvar,
+}
+
+/// The stream's URLs and account, from one session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Endpoint {
+    pub websocket: Option<String>,
+    pub events: Option<String>,
+    pub account: String,
 }
 
 #[derive(Default)]
@@ -89,6 +107,119 @@ impl Stream<'_> {
 }
 
 impl Watch {
+    /// A replay-safe read on the active socket. None permits HTTP fallback for reads
+    /// only; mutating or unrecognised methods are never dispatched here.
+    pub(super) fn request(&self, body: &[u8]) -> Option<Vec<u8>> {
+        if self.stopped() {
+            return None;
+        }
+        self.requests.request(body)
+    }
+
+    /// Configure supported collaboration data types. A change reaches an open stream
+    /// through the endpoint its next wait publishes (the SSE URL names the types).
+    pub(super) fn set_collaboration_types(&self, types: &[&str]) {
+        *self.collaboration_types.lock().unwrap() = types
+            .iter()
+            .filter(|kind| {
+                matches!(
+                    **kind,
+                    "AddressBook"
+                        | "ContactCard"
+                        | "Contact"
+                        | "ContactGroup"
+                        | "Calendar"
+                        | "CalendarEvent"
+                )
+            })
+            .map(|kind| (*kind).to_owned())
+            .collect();
+    }
+
+    /// Targets may differ from the primary mail account.
+    pub(super) fn set_collaboration_accounts(&self, accounts: &[(&str, &str)]) {
+        *self.collaboration_accounts.lock().unwrap() = accounts
+            .iter()
+            .map(|(kind, account)| ((*kind).to_owned(), (*account).to_owned()))
+            .collect();
+    }
+
+    /// Records where the stream should be. A change ends the open stream (its thread
+    /// opens the new one) and is counted, so a stream knows it is stale.
+    pub(super) fn publish(&self, endpoint: Endpoint) {
+        {
+            let mut current = self.endpoint.lock().unwrap();
+            if current.as_ref() == Some(&endpoint) {
+                return;
+            }
+            *current = Some(endpoint);
+            self.endpoint_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.requests.wake();
+    }
+
+    fn endpoint(&self) -> Option<(Endpoint, u64)> {
+        let endpoint = self.endpoint.lock().unwrap();
+        let generation = self.endpoint_generation();
+        endpoint.clone().map(|endpoint| (endpoint, generation))
+    }
+
+    pub(super) fn endpoint_generation(&self) -> u64 {
+        self.endpoint_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn collaboration_reconnect(&self) {
+        if !self.collaboration_types.lock().unwrap().is_empty() {
+            self.collaboration_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn collaboration_generation(&self) -> u64 {
+        self.collaboration_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn data_types(&self) -> Vec<String> {
+        TYPES
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .chain(self.collaboration_types.lock().unwrap().iter().cloned())
+            .collect()
+    }
+
+    pub(super) fn collaboration_changed(
+        &self,
+        data: &str,
+        account: &str,
+        known: &mut HashMap<String, String>,
+        first: bool,
+    ) {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        if value["@type"] != "StateChange" {
+            return;
+        }
+        let accounts = self.collaboration_accounts.lock().unwrap();
+        let mut changed = false;
+        for kind in self.collaboration_types.lock().unwrap().iter() {
+            let target = accounts.get(kind).map(String::as_str).unwrap_or(account);
+            let states = &value["changed"][target];
+            if let Some(next) = states.get(kind).and_then(Value::as_str) {
+                let previous = known.insert(format!("{target}/{kind}"), next.to_owned());
+                changed |= previous.as_deref() != Some(next) && !(first && previous.is_none());
+            }
+        }
+        if changed {
+            self.collaboration_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.announce();
+        }
+    }
+
     pub(super) fn status(&self) -> PushStatus {
         let state = self.state.lock().unwrap();
         if state.off || state.stop {
@@ -147,6 +278,8 @@ impl Watch {
     pub(crate) fn stop(&self) {
         self.state.lock().unwrap().stop = true;
         self.wake.notify_all();
+        // An idle WebSocket thread sleeps in its poller, not on the condvar.
+        self.requests.wake();
     }
 
     /// Waits for `wait`, or less if stopped meanwhile. False when stopped.
@@ -189,6 +322,8 @@ pub(super) enum Ended {
     Unavailable,
     /// The WebSocket transport was blocked or unsupported; try SSE instead.
     Blocked,
+    /// The session moved the stream (another URL or account): open the new one now.
+    Moved,
 }
 
 impl Client {
@@ -203,6 +338,25 @@ impl Client {
         if session.event_source_url.is_none() && session.web_socket_url.is_none() {
             return false;
         }
+        let ping = PING.to_string();
+        let events = session.event_source_url.as_ref().map(|template| {
+            expand(
+                template,
+                &[
+                    ("types", &self.watch.data_types().join(",")),
+                    ("closeafter", "no"),
+                    ("ping", &ping),
+                ],
+            )
+            // `types` is a list: its commas stay commas.
+            .replace("%2C", ",")
+        });
+        // Before the thread starts, and again whenever the session was fetched anew.
+        self.watch.publish(Endpoint {
+            websocket: session.web_socket_url.clone(),
+            events,
+            account: session.account_id.clone(),
+        });
         let mut state = self.watch.state.lock().unwrap();
         if state.off || state.stop {
             return false;
@@ -210,23 +364,8 @@ impl Client {
         if !state.started {
             state.started = true;
             state.status = PushStatus::Connecting;
-            let ping = PING.to_string();
-            let url = session.event_source_url.as_ref().map(|template| {
-                expand(
-                    template,
-                    &[
-                        ("types", &TYPES.join(",")),
-                        ("closeafter", "no"),
-                        ("ping", &ping),
-                    ],
-                )
-                // `types` is a list: its commas stay commas.
-                .replace("%2C", ",")
-            });
-            let websocket = session.web_socket_url.clone();
             let watch = self.watch.clone();
             let authorization = self.authorization.clone();
-            let account = session.account_id.clone();
             #[cfg(test)]
             let routes = crate::fetching::routes();
             let spawned = std::thread::Builder::new()
@@ -234,13 +373,7 @@ impl Client {
                 .spawn(move || {
                     #[cfg(test)]
                     crate::fetching::set_routes(routes);
-                    watch_stream(
-                        &watch,
-                        websocket.as_deref(),
-                        url.as_deref(),
-                        &authorization,
-                        &account,
-                    );
+                    watch_stream(&watch, &authorization);
                 });
             if spawned.is_err() {
                 state.off = true;
@@ -266,22 +399,33 @@ impl Client {
 }
 
 /// The stream's thread: opens it, again after it drops, until it is stopped or refused.
-fn watch_stream(
-    watch: &Watch,
-    mut websocket: Option<&str>,
-    url: Option<&str>,
-    credentials: &super::Credentials,
-    account: &str,
-) {
+fn watch_stream(watch: &Watch, credentials: &super::Credentials) {
     let mut retry = RETRY_FIRST;
     // The states the last stream said, by type: what the next one's first event is
-    // compared with.
+    // compared with. Only for the account they were said for.
     let mut known: HashMap<String, String> = HashMap::new();
+    let mut known_for: Option<String> = None;
     let mut reconnect = false;
+    // A WebSocket URL an intermediary refused: SSE for it from then on.
+    let mut blocked: Option<String> = None;
     loop {
         if watch.stopped() {
             return;
         }
+        let Some((endpoint, generation)) = watch.endpoint() else {
+            watch.give_up();
+            return;
+        };
+        if known_for.as_deref() != Some(endpoint.account.as_str()) {
+            known.clear();
+            known_for = Some(endpoint.account.clone());
+        }
+        let account = endpoint.account.as_str();
+        let url = endpoint.events.as_deref();
+        let websocket = endpoint
+            .websocket
+            .as_deref()
+            .filter(|socket| blocked.as_deref() != Some(*socket));
         watch.set_status(PushStatus::Connecting);
         let opened = Instant::now();
         let Ok(authorization) = credentials.header() else {
@@ -299,16 +443,17 @@ fn watch_stream(
                 account,
                 &mut known,
                 reconnect,
+                generation,
             )
         } else if let Some(url) = url {
-            listen(watch, url, &authorization, account, &mut known)
+            listen(watch, url, &authorization, account, &mut known, generation)
         } else {
             watch.give_up();
             return;
         };
         let ended = match (ended, url) {
             (Ended::Unavailable, Some(url)) if !watch.stopped() => {
-                listen(watch, url, &authorization, account, &mut known)
+                listen(watch, url, &authorization, account, &mut known, generation)
             }
             (ended, _) => ended,
         };
@@ -321,8 +466,12 @@ fn watch_stream(
             Ended::Stopped => return,
             Ended::Dropped | Ended::Unavailable => {}
             Ended::Blocked => {
-                websocket = None;
+                blocked = websocket.map(str::to_owned);
                 // Try SSE immediately when an intermediary refuses the upgrade.
+                continue;
+            }
+            Ended::Moved => {
+                retry = RETRY_FIRST;
                 continue;
             }
         }
@@ -343,6 +492,7 @@ fn listen(
     authorization: &str,
     account: &str,
     known: &mut HashMap<String, String>,
+    generation: u64,
 ) -> Ended {
     let answer = crate::http::streaming(QUIET_LIMIT)
         .get(url)
@@ -369,6 +519,9 @@ fn listen(
         if watch.stopped() {
             return Ended::Stopped;
         }
+        if watch.endpoint_generation() != generation {
+            return Ended::Moved;
+        }
         let mut line = String::new();
         match (&mut reader).take(MAX_LINE).read_line(&mut line) {
             Ok(0) | Err(_) => return Ended::Dropped,
@@ -378,6 +531,9 @@ fn listen(
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             // The end of an event.
+            if event.is_empty() || event == "state" {
+                watch.collaboration_changed(&data, account, known, first);
+            }
             if (event.is_empty() || event == "state")
                 && let Some(changed) = changed_states(&data, account, known, first)
             {
