@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::fake::{self, CONTENT, Fake, HOST, ME, Trouble, message};
-use super::mapping::{Mailboxes, search_filter_on};
+use super::mapping::Mailboxes;
 use super::*;
 use crate::mail::{Bin, Change, DraftGone, HistoryExpired, Outgoing, Provider, ReplyTo};
 
@@ -470,7 +470,13 @@ fn mailboxes_are_filters_and_searches_leave_out_spam_trash_and_hidden() {
 #[test]
 fn search_words_are_jmap_conditions() {
     let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
-    let filter = |q: &str| search_filter_on(q, today).unwrap();
+    let mailboxes = Mailboxes::default();
+    let utc = |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let filter = |q: &str| {
+        mailboxes
+            .search(&crate::query::Query::parse(q).unwrap(), today, utc)
+            .unwrap()
+    };
     assert_eq!(filter("from:ana"), Some(json!({ "from": "ana" })));
     assert_eq!(
         filter("with:ana@x.test"),
@@ -490,14 +496,20 @@ fn search_words_are_jmap_conditions() {
         filter("newer_than:2d"),
         Some(json!({ "after": "2026-12-03T00:00:00Z" }))
     );
-    assert_eq!(filter("label:work category:social"), None);
+    assert_eq!(filter("category:social is:important"), None);
+    // A label not here: nothing is in it.
+    assert_eq!(
+        filter("label:work"),
+        Some(json!({ "operator": "NOT", "conditions": [{}] }))
+    );
     // A value that looks like JSON stays a string.
     assert_eq!(
         filter("from:\"},{\"inMailbox\":\"x"),
-        Some(json!({ "from": "},{\"inMailbox\":\"x" }))
+        Some(json!({ "operator": "AND", "conditions": [
+            { "from": "},{" }, { "text": "inMailbox\":\"x" }] }))
     );
-    assert!(search_filter_on("with:not-an-address", today).is_err());
-    assert!(search_filter_on("  ", today).is_err());
+    assert!(crate::query::Query::parse("with:not-an-address").is_err());
+    assert!(crate::query::Query::parse("  ").is_err());
 }
 
 // ------------------------------------------------------------------ lists

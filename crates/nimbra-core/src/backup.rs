@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::servers::Servers;
 use crate::settings::{
-    AccountRef, AliasSource, AvatarSourceSetting, BadgeCount, MarkRead, NotifyAbout,
+    AccountRef, AliasSource, AvatarSourceSetting, BadgeCount, CustomColors, MarkRead, NotifyAbout,
     SIGNATURES_PER_ACCOUNT, Settings, Signature, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
 };
 
@@ -346,6 +346,7 @@ preferences! {
     dark_emails: bool,
     theme: ThemeChoice,
     theme_colors: ThemeColors,
+    custom_colors: Option<CustomColors>,
     interface_zoom: u16,
     language: Option<String>,
     reader_text: TextSize,
@@ -748,6 +749,7 @@ mod tests {
             ..Settings::default()
         };
         settings.theme = ThemeChoice::Dark;
+        settings.custom_colors = Some(Default::default());
         settings.theme_colors = ThemeColors::Nord;
         settings.check_every = 300;
         settings.recent_searches = vec!["invoice".into()];
@@ -822,6 +824,7 @@ mod tests {
 
         assert_eq!(into.theme, ThemeChoice::Dark);
         assert_eq!(into.theme_colors, ThemeColors::Nord);
+        assert_eq!(into.custom_colors, Some(Default::default()));
         assert_eq!(into.check_every, 300);
         assert_eq!(into.sidebar_order["mailbox"], ["sent", "inbox"]);
         // What belongs to one device stays as it was.

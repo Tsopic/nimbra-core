@@ -875,7 +875,9 @@ impl Engine {
             .collect())
     }
 
-    /// Searches the account's mail (Gmail's search words, or text for IMAP). Network.
+    /// Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
+    /// `-`, `OR`...), which every kind of account answers in its own way (`nimbra_core::query`).
+    /// Network.
     pub fn search(
         &self,
         account_id: String,

@@ -92,6 +92,7 @@ pub(crate) struct Model {
     pub(crate) query_snapshots: HashMap<String, Vec<String>>,
     /// `Email/query` says it cannot calculate changes, as some servers do.
     pub(crate) no_query_changes: bool,
+    /// Optional Email/get properties for body structure and body value fixtures.
     pub(crate) body_parts: HashMap<String, Value>,
     /// Every request: method and path.
     pub(crate) asked: Vec<(String, String, String)>,

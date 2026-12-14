@@ -1527,22 +1527,9 @@ pub fn people_search_query(address: &str) -> Option<String> {
 
 /// An address a `with:` word can hold: one `is_address` passes, without the braces that
 /// would close Gmail's group of words around it.
-fn searchable_address(address: &str) -> Option<&str> {
+pub(crate) fn searchable_address(address: &str) -> Option<&str> {
     let address = address.trim();
     (is_address(address) && !address.contains(['{', '}'])).then_some(address)
-}
-
-/// The address of a `with:` word (`with:ana@example.com`, any case, the address quoted
-/// or not): `None` for any other word, an error when what follows is not an address.
-pub(crate) fn with_address(word: &str) -> Option<Result<&str>> {
-    let (key, value) = word.split_once(':')?;
-    if !key.eq_ignore_ascii_case("with") {
-        return None;
-    }
-    Some(
-        searchable_address(value.trim_matches('"'))
-            .ok_or_else(|| anyhow!("Search with: for one email address.")),
-    )
 }
 
 /// Gmail's word for a search that looks everywhere, Trash and Spam too.
@@ -1554,33 +1541,6 @@ pub fn searches_anywhere(query: &str) -> bool {
     query
         .split_whitespace()
         .any(|word| word.eq_ignore_ascii_case(ANYWHERE))
-}
-
-/// A search for Gmail (its API or X-GM-RAW): the words as typed, each `with:` word outside
-/// a quoted phrase turned into Gmail's group of either-word `{from:a to:a cc:a}` (Gmail's
-/// `cc:` also finds Bcc). Words are kept one space apart.
-pub(crate) fn gmail_query(query: &str) -> Result<String> {
-    let mut in_phrase = false;
-    let mut words = Vec::new();
-    for word in query.split_whitespace() {
-        let quotes = word.matches('"').count();
-        let term = if in_phrase || quotes % 2 == 1 {
-            None
-        } else {
-            with_address(word)
-        };
-        match term {
-            Some(address) => {
-                let address = address?;
-                words.push(format!("{{from:{address} to:{address} cc:{address}}}"));
-            }
-            None => words.push(word.to_string()),
-        }
-        if quotes % 2 == 1 {
-            in_phrase = !in_phrase;
-        }
-    }
-    Ok(words.join(" "))
 }
 
 pub(crate) fn is_message_id(value: &str) -> bool {
@@ -2650,8 +2610,6 @@ mod tests {
         assert!(!searches_anywhere("x11"));
         assert!(!searches_anywhere("in:trash x11"));
         assert!(!searches_anywhere("\"in:anywhere-else\""));
-        // Gmail reads it itself: it goes as typed.
-        assert_eq!(gmail_query("x11 in:anywhere").unwrap(), "x11 in:anywhere");
     }
 
     #[test]
@@ -2893,45 +2851,6 @@ mod tests {
             "ana@-",
         ] {
             assert_eq!(people_search_query(hostile), None, "{hostile:?}");
-        }
-    }
-
-    #[test]
-    fn gmail_query_turns_with_into_a_group_of_either_word() {
-        assert_eq!(
-            gmail_query("with:ana@example.com").unwrap(),
-            "{from:ana@example.com to:ana@example.com cc:ana@example.com}"
-        );
-    }
-
-    #[test]
-    fn gmail_query_keeps_the_other_words_as_typed() {
-        assert_eq!(
-            gmail_query("invoice  WITH:\"ana@example.com\" label:work -from:ben has:attachment")
-                .unwrap(),
-            "invoice {from:ana@example.com to:ana@example.com cc:ana@example.com} \
-             label:work -from:ben has:attachment"
-        );
-    }
-
-    #[test]
-    fn gmail_query_leaves_with_inside_a_quoted_phrase() {
-        assert_eq!(
-            gmail_query("\"lunch with:ana@example.com\" with:ben@example.com").unwrap(),
-            "\"lunch with:ana@example.com\" \
-             {from:ben@example.com to:ben@example.com cc:ben@example.com}"
-        );
-    }
-
-    #[test]
-    fn gmail_query_refuses_a_with_word_that_is_not_an_address() {
-        for hostile in [
-            "with:ana",
-            "with:",
-            "with:a}label:secret{@example.com",
-            "with:ana@example.com}OR{label:secret",
-        ] {
-            assert!(gmail_query(hostile).is_err(), "{hostile}");
         }
     }
 

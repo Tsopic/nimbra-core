@@ -11,11 +11,12 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{Email, is_id};
 use crate::mail::{Label, View};
+use crate::query::{Flag, Place, Query, What};
 
 /// The roles the app knows (RFC 8621 2, from the IANA registry), and their labels.
 pub(crate) const ROLES: [(&str, &str); 6] = [
@@ -327,19 +328,11 @@ impl Mailboxes {
                 and(Vec::new(), &out)
             }
             View::AllMail => and(Vec::new(), &away),
-            // `in:anywhere` looks in Spam and Trash too.
-            View::Search => {
-                let query = label_id.unwrap_or_default();
-                let left_out = if crate::mail::searches_anywhere(query) {
-                    self.hidden()
-                } else {
-                    away
-                };
-                match search_filter(query)? {
-                    Some(words) => and(vec![words], &left_out),
-                    None => None,
-                }
-            }
+            View::Search => self.search(
+                &Query::parse(label_id.unwrap_or_default())?,
+                crate::query::today(),
+                crate::query::midnight,
+            )?,
             View::Updates
             | View::Promotions
             | View::Social
@@ -351,96 +344,106 @@ impl Mailboxes {
     }
 }
 
-/// Gmail's search words that JMAP has nothing for here: its labels, categories and
-/// mailboxes, sizes, file names, and the `is:` and `has:` other than those it can answer.
-fn gmail_only(key: &str, value: &str) -> bool {
-    match key {
-        "in" | "label" | "category" | "filename" | "larger" | "smaller" | "size" | "after"
-        | "before" | "older" | "newer" | "deliveredto" | "list" | "rfc822msgid" | "around" => true,
-        "is" => !["unread", "read", "starred"]
-            .iter()
-            .any(|known| value.eq_ignore_ascii_case(known)),
-        "has" => !value.eq_ignore_ascii_case("attachment"),
-        _ => false,
-    }
-}
-
-/// The search words as an `Email/query` filter (RFC 8621 4.4.1), the words IMAP takes and
-/// as it takes them (`imap_mail`): from:, to:, cc:, bcc:, subject:, with: (From, To or Cc),
-/// is:unread, is:read, is:starred, has:attachment, newer_than: and older_than:, and any
-/// other word anywhere in the message. Gmail's own words are left out; `None` when nothing
-/// is left to search for. Values go as JSON strings, so nothing typed can change the filter.
-pub(crate) fn search_filter(query: &str) -> Result<Option<Value>> {
-    search_filter_on(query, chrono::Utc::now().date_naive())
-}
-
-pub(crate) fn search_filter_on(query: &str, today: chrono::NaiveDate) -> Result<Option<Value>> {
-    let query = query.trim();
-    if query.is_empty() || query.len() > 500 {
-        bail!("Type something to search for.");
-    }
-    let mut conditions = Vec::new();
-    for word in query.split_whitespace() {
-        if let Some(address) = crate::mail::with_address(word) {
-            let address = address?;
-            conditions.push(json!({ "operator": "OR", "conditions": [
-                { "from": address }, { "to": address }, { "cc": address },
-            ]}));
-            continue;
-        }
-        let (key, value) = word.split_once(':').unwrap_or(("", word));
-        let value = value.trim_matches('"');
-        let key = key.to_ascii_lowercase();
-        if gmail_only(&key, value) {
-            continue;
-        }
-        let day = |since: bool| {
-            days_back(value, today).map(|date| {
-                let at = format!("{}T00:00:00Z", date.format("%Y-%m-%d"));
-                if since {
-                    json!({ "after": at })
-                } else {
-                    json!({ "before": at })
-                }
+impl Mailboxes {
+    /// A search as an `Email/query` filter (RFC 8621 4.4.1): from:, to:, cc:, bcc:,
+    /// subject:, with: (From, To or Cc), is:unread, is:read, is:starred, has:attachment,
+    /// filename: (files, and the name in the text), dates (from `midnight` of each day),
+    /// in: (a mailbox, by role or path), words and phrases anywhere in the message, with NOT
+    /// and OR as typed. A group with a word only Gmail has is left out, so more is found,
+    /// never less; `None` when nothing is left to search for. Without in:, Spam, Trash and
+    /// the mailboxes not shown are left out. Values go as JSON strings, so nothing typed
+    /// can change the filter.
+    pub(crate) fn search(
+        &self,
+        query: &Query,
+        today: chrono::NaiveDate,
+        midnight: impl Fn(chrono::NaiveDate) -> i64,
+    ) -> Result<Option<Value>> {
+        let at = |day: chrono::NaiveDate| {
+            chrono::DateTime::from_timestamp(midnight(day), 0)
+                .unwrap_or_default()
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        };
+        let mailbox = |id: Option<&str>| match id {
+            Some(id) => json!({ "inMailbox": id }),
+            // A mailbox not here: nothing is in it.
+            None => json!({ "operator": "NOT", "conditions": [{}] }),
+        };
+        let one = |what: &What| -> Option<Value> {
+            Some(match what {
+                What::Text(text) => json!({ "text": text }),
+                What::From(v) => json!({ "from": v }),
+                What::To(v) => json!({ "to": v }),
+                What::Cc(v) => json!({ "cc": v }),
+                What::Bcc(v) => json!({ "bcc": v }),
+                What::Subject(v) => json!({ "subject": v }),
+                What::With(a) => json!({ "operator": "OR", "conditions": [
+                    { "from": a }, { "to": a }, { "cc": a },
+                ]}),
+                What::Is(Flag::Unread) => json!({ "notKeyword": SEEN }),
+                What::Is(Flag::Read) => json!({ "hasKeyword": SEEN }),
+                What::Is(Flag::Starred) => json!({ "hasKeyword": FLAGGED }),
+                What::Attachment => json!({ "hasAttachment": true }),
+                What::Filename(name) => json!({ "operator": "AND", "conditions": [
+                    { "hasAttachment": true }, { "text": name },
+                ]}),
+                What::Since(when) => json!({ "after": at(when.day(today)?) }),
+                What::Before(when) => json!({ "before": at(when.day(today)?) }),
+                What::In(place) => match place {
+                    Place::Inbox => mailbox(self.role_id("inbox")),
+                    Place::Sent => mailbox(self.role_id("sent")),
+                    Place::Drafts => mailbox(self.role_id("drafts")),
+                    Place::Trash => mailbox(self.role_id("trash")),
+                    Place::Spam => mailbox(self.role_id("junk")),
+                    Place::Done => mailbox(self.role_id("archive")),
+                    Place::Anywhere => json!({}),
+                    Place::Named(name) => mailbox(self.by_path(name).map(|m| m.id.as_str())),
+                },
+                What::Gmail(_) => return None,
             })
         };
-        let condition = match key.as_str() {
-            "from" | "to" | "cc" | "bcc" | "subject" if !value.is_empty() => {
-                json!({ key.as_str(): value })
+        let mut conditions = Vec::new();
+        'groups: for group in &query.groups {
+            let mut either = Vec::new();
+            for term in &group.0 {
+                let Some(found) = one(&term.what) else {
+                    continue 'groups;
+                };
+                either.push(if term.not {
+                    json!({ "operator": "NOT", "conditions": [found] })
+                } else {
+                    found
+                });
             }
-            "has" if value.eq_ignore_ascii_case("attachment") => json!({ "hasAttachment": true }),
-            "newer_than" if day(true).is_some() => day(true).unwrap_or_default(),
-            "older_than" if day(false).is_some() => day(false).unwrap_or_default(),
-            "is" if value.eq_ignore_ascii_case("unread") => json!({ "notKeyword": SEEN }),
-            "is" if value.eq_ignore_ascii_case("read") => json!({ "hasKeyword": SEEN }),
-            "is" if value.eq_ignore_ascii_case("starred") => json!({ "hasKeyword": FLAGGED }),
-            _ => {
-                let text = word.trim_matches('"');
-                if text.is_empty() {
-                    continue;
-                }
-                json!({ "text": text })
+            conditions.push(if either.len() == 1 {
+                either.remove(0)
+            } else {
+                json!({ "operator": "OR", "conditions": either })
+            });
+        }
+        if conditions.is_empty() && !query.has_place() {
+            return Ok(None);
+        }
+        // `in:anywhere` is no condition itself: it only keeps Spam and Trash in.
+        let anywhere = query
+            .terms()
+            .any(|t| !t.not && matches!(t.what, What::In(Place::Anywhere)));
+        conditions.retain(|c| *c != json!({}));
+        // Without a place named, Spam, Trash and the hidden mailboxes are left out; the
+        // hidden ones stay out of `in:anywhere` too.
+        if !query.has_place() || anywhere {
+            let mut away: Vec<&str> = self.hidden();
+            if !anywhere {
+                away.extend(self.role_id("junk"));
+                away.extend(self.role_id("trash"));
             }
-        };
-        conditions.push(condition);
-    }
-    Ok(match conditions.len() {
-        0 => None,
-        1 => conditions.pop(),
-        _ => Some(json!({ "operator": "AND", "conditions": conditions })),
-    })
-}
-
-/// How far back `newer_than:` and `older_than:` reach: a count of days (d), weeks (w),
-/// months (m) or years (y) before `today`.
-fn days_back(value: &str, today: chrono::NaiveDate) -> Option<chrono::NaiveDate> {
-    let unit = value.chars().last()?.to_ascii_lowercase();
-    let count: u32 = value.get(..value.len() - 1)?.parse().ok()?;
-    match unit {
-        'd' => today.checked_sub_days(chrono::Days::new(count.into())),
-        'w' => today.checked_sub_days(chrono::Days::new(u64::from(count) * 7)),
-        'm' => today.checked_sub_months(chrono::Months::new(count)),
-        'y' => today.checked_sub_months(chrono::Months::new(count.checked_mul(12)?)),
-        _ => None,
+            conditions.extend(self.none_of(&away));
+        }
+        Ok(Some(match conditions.len() {
+            0 => json!({}),
+            1 => conditions.remove(0),
+            _ => json!({ "operator": "AND", "conditions": conditions }),
+        }))
     }
 }

@@ -19,6 +19,7 @@ use crate::error::{NimbraError, Result};
 const MAC_ONLY: &[&str] = &[
     "theme",
     "theme_colors",
+    "custom_colors",
     "interface_zoom",
     "language",
     "collapsed",

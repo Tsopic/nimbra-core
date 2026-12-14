@@ -3761,15 +3761,13 @@ struct Listing {
     next_page_token: Option<String>,
 }
 
-/// A search's words as Gmail takes them: trimmed, and neither empty nor too long.
+/// A search in Gmail's own words (`Query::gmail`): neither empty nor too long.
 fn search_query(query: Option<&str>) -> Result<String> {
-    match query
-        .map(str::trim)
-        .filter(|q| !q.is_empty() && q.len() <= 500)
-    {
-        Some(query) => crate::mail::gmail_query(query),
-        None => bail!("Type something to search for."),
+    let query = crate::query::Query::parse(query.unwrap_or_default())?;
+    if query.is_empty() {
+        bail!("Type something to search for.");
     }
+    Ok(query.gmail(crate::query::today(), crate::query::midnight))
 }
 
 /// The request for a search's count: `threads.list` with the same `q` as the search's

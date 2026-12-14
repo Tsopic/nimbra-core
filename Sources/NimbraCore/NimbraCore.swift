@@ -1621,7 +1621,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func saveDraft(accountId: String, draftId: String?, message: OutgoingMessage) throws  -> SavedDraft
     
     /**
-     * Searches the account's mail (Gmail's search words, or text for IMAP). Network.
+     * Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
+     * `-`, `OR`...), which every kind of account answers in its own way (`nimbra_core::query`).
+     * Network.
      */
     func search(accountId: String, query: String, page: String?, limit: UInt32) throws  -> ThreadPage
     
@@ -3193,7 +3195,9 @@ open func saveDraft(accountId: String, draftId: String?, message: OutgoingMessag
 }
     
     /**
-     * Searches the account's mail (Gmail's search words, or text for IMAP). Network.
+     * Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
+     * `-`, `OR`...), which every kind of account answers in its own way (`nimbra_core::query`).
+     * Network.
      */
 open func search(accountId: String, query: String, page: String?, limit: UInt32)throws  -> ThreadPage  {
     return try  FfiConverterTypeThreadPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -15203,7 +15207,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_save_draft() != 13909) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_search() != 49027) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_search() != 19124) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_sender_picture() != 63247) {

@@ -1925,7 +1925,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_save_draft() and 0xFFFF) != 13909) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_search() and 0xFFFF) != 49027) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_search() and 0xFFFF) != 19124) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sender_picture() and 0xFFFF) != 63247) {
@@ -3896,7 +3896,9 @@ public interface EngineInterface {
     fun `saveDraft`(`accountId`: kotlin.String, `draftId`: kotlin.String?, `message`: OutgoingMessage): SavedDraft
     
     /**
-     * Searches the account's mail (Gmail's search words, or text for IMAP). Network.
+     * Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
+     * `-`, `OR`...), which every kind of account answers in its own way (`nimbra_core::query`).
+     * Network.
      */
     fun `search`(`accountId`: kotlin.String, `query`: kotlin.String, `page`: kotlin.String?, `limit`: kotlin.UInt): ThreadPage
     
@@ -5834,7 +5836,9 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
 
     
     /**
-     * Searches the account's mail (Gmail's search words, or text for IMAP). Network.
+     * Searches the account's mail with Gmail-style search words (`from:`, `in:`, `before:`,
+     * `-`, `OR`...), which every kind of account answers in its own way (`nimbra_core::query`).
+     * Network.
      */
     @Throws(NimbraException::class)override fun `search`(`accountId`: kotlin.String, `query`: kotlin.String, `page`: kotlin.String?, `limit`: kotlin.UInt): ThreadPage {
             return FfiConverterTypeThreadPage.lift(

@@ -46,6 +46,8 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// The colours of the light and dark themes.
     pub theme_colors: ThemeColors,
+    /// The user's own colours (`ThemeColors::Custom`); None until first made.
+    pub custom_colors: Option<CustomColors>,
     /// The Gmail accounts signed in on this Mac (ids and addresses; the sign-ins themselves
     /// are in the keychain).
     pub accounts: Vec<AccountRef>,
@@ -762,6 +764,8 @@ pub enum ThemeColors {
     Nord,
     JetBrains,
     Meridian,
+    /// The user's own (`Settings::custom_colors`).
+    Custom,
     // Last, for `serde(other)`.
     #[default]
     #[serde(other)]
@@ -770,13 +774,14 @@ pub enum ThemeColors {
 
 impl ThemeColors {
     /// Every set, in the order they are offered.
-    pub const ALL: [ThemeColors; 6] = [
+    pub const ALL: [ThemeColors; 7] = [
         ThemeColors::Nimbra,
         ThemeColors::Mono,
         ThemeColors::One,
         ThemeColors::Nord,
         ThemeColors::JetBrains,
         ThemeColors::Meridian,
+        ThemeColors::Custom,
     ];
 
     pub fn name(self) -> &'static str {
@@ -787,6 +792,7 @@ impl ThemeColors {
             ThemeColors::Nord => "Nord",
             ThemeColors::JetBrains => "JetBrains",
             ThemeColors::Meridian => "Meridian",
+            ThemeColors::Custom => "Custom",
         }
     }
 }
@@ -825,6 +831,40 @@ impl Settings {
     }
 }
 
+/// The user's own colours: a light and a dark version.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomColors {
+    pub light: CustomPalette,
+    pub dark: CustomPalette,
+}
+
+/// The colours a person picks, each a `#rrggbb`; the apps work out the rest (dimmer text,
+/// raised panels, hover, borders). One that is missing or not `#rrggbb` takes its preset's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomPalette {
+    /// The list's and the reader's background.
+    pub background: String,
+    pub sidebar: String,
+    pub text: String,
+    /// The sidebar's words and plain icons; none, the text's.
+    pub sidebar_text: String,
+    /// The sidebar's label and folder icons all in the sidebar's text colour, rather than
+    /// each in its own.
+    pub sidebar_icons_plain: bool,
+    /// What is selected, links, and where the primary gradient starts.
+    pub accent: String,
+    /// Where the primary gradient (buttons, the loading bar) ends.
+    pub gradient_end: String,
+    /// Delete, alerts and reminders.
+    pub alert: String,
+    /// Stars and snooze times.
+    pub star: String,
+    /// Done and archive.
+    pub done: String,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -840,6 +880,7 @@ impl Default for Settings {
             dark_emails: true,
             theme: ThemeChoice::System,
             theme_colors: ThemeColors::Nimbra,
+            custom_colors: None,
             accounts: Vec::new(),
             active: String::new(),
             default_account: None,
@@ -2038,6 +2079,14 @@ mod tests {
         assert_eq!(nord.theme_colors, ThemeColors::Nord);
         let newer: Settings = serde_json::from_str(r#"{"theme_colors":"later"}"#).unwrap();
         assert_eq!(newer.theme_colors, ThemeColors::Nimbra);
+        let own: Settings = serde_json::from_str(
+            r##"{"theme_colors":"custom","custom_colors":{"dark":{"accent":"#ff0000"}}}"##,
+        )
+        .unwrap();
+        assert_eq!(own.theme_colors, ThemeColors::Custom);
+        let custom = own.custom_colors.unwrap();
+        assert_eq!(custom.dark.accent, "#ff0000");
+        assert_eq!(custom.light, CustomPalette::default());
         assert_eq!(settings.default_account, None);
     }
 

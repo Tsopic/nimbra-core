@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::listing::{self, Earlier, Header, Row};
 use crate::mail::{self, Summary, View};
+use crate::query::{Query, Term, What};
 use crate::rich::Block;
 use crate::store::{DbKey, Store};
 
@@ -206,6 +207,7 @@ impl MailStore {
             }
         };
         migrate(&mut connection)?;
+        index_quotes(&mut connection)?;
         tidy(&mut connection)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
@@ -601,26 +603,44 @@ impl MailStore {
         Ok(found.map(|(_, row)| row))
     }
 
-    /// The kept threads that have every word of `query` (in the subject, the people or
-    /// the text, any case and accents, words starting so), newest first. Blocking (disk).
-    pub fn search(&self, query: &str, count: usize) -> Result<Vec<Row>> {
-        let Some(matching) = fts_query(query) else {
+    /// The kept threads a search surely finds (`Query::matches`), newest first: its words
+    /// from the index (in the subject, the people or the text, any case and accents, words
+    /// starting so), the rest from each row. `label` is the id of a label (`in:`) by its
+    /// name. Nothing when the kept mail cannot answer it (`can_search`). Blocking (disk).
+    pub fn search(
+        &self,
+        query: &Query,
+        count: usize,
+        label: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<Row>> {
+        let Some((matching, rest)) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        self.read(move |db| {
+        // More than asked for: some may not be found in the end.
+        let asked = count.saturating_mul(4);
+        let rows = self.read(move |db| {
             let mut statement = db.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
                  LEFT JOIN contents c ON c.thread = t.rowid
                  WHERE search MATCH ?1 ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2"
             ))?;
             let rows = statement
-                .query_map(params![matching, count as i64], |row| {
+                .query_map(params![matching, asked as i64], |row| {
                     read_row(row, false, None)
                 })?
                 .map(|row| row.map(|(_, row)| row))
                 .collect::<rusqlite::Result<Vec<Row>>>()?;
             Ok(rows)
-        })
+        })?;
+        let today = crate::query::today();
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                rest.is_empty()
+                    || rest.matches(row, &crate::query::haystack(row), today, &label) == Some(true)
+            })
+            .take(count)
+            .collect())
     }
 
     /// How many threads are kept, and how many with their messages. Blocking (disk).
@@ -1236,6 +1256,42 @@ fn leave_spam_and_trash(tx: &Transaction) -> Result<()> {
 /// The state key of the change feed's point.
 const HISTORY: &str = "history";
 
+/// Set once the threads kept before quoted history was indexed (`Content::text_into`) are
+/// indexed again. A mark of its own, not a new schema, so older versions still open the
+/// store.
+const QUOTES_INDEXED: &str = "quotes_indexed";
+
+/// Indexes again, once, the kept threads with Gmail-style quoted history.
+fn index_quotes(connection: &mut Connection) -> Result<()> {
+    let tx = connection.transaction()?;
+    let done: Option<String> = tx
+        .query_row(
+            "SELECT value FROM state WHERE key = ?1",
+            params![QUOTES_INDEXED],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+    let rows: Vec<i64> = tx
+        .prepare(
+            "SELECT thread FROM contents
+             WHERE html LIKE '%gmail_quote%' OR CAST(data AS TEXT) LIKE '%gmail_quote%'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for rowid in rows {
+        index(&tx, rowid)?;
+    }
+    tx.execute(
+        "INSERT INTO state (key, value) VALUES (?1, '1')",
+        params![QUOTES_INDEXED],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// The mailbox a view is kept under, when it is kept: one the change feed can keep up to
 /// date (not a search, Snoozed, Reminders or every account's).
 pub fn stored_name(view: View, label_id: Option<&str>) -> Option<String> {
@@ -1844,20 +1900,26 @@ fn delete_thread(tx: &Transaction, id: &str) -> Result<()> {
 /// too, so that a `with:` search finds a thread they wrote to before its last message) and
 /// its text.
 fn index(tx: &Transaction, rowid: i64) -> Result<()> {
-    let (subject, people, snippet, data): (String, String, String, Option<Vec<u8>>) = tx
-        .query_row(
-            "SELECT t.subject, t.sender || ' ' || t.sender_address || ' ' ||
+    #[allow(clippy::type_complexity)]
+    let (subject, people, snippet, data, html): (
+        String,
+        String,
+        String,
+        Option<Vec<u8>>,
+        Option<String>,
+    ) = tx.query_row(
+        "SELECT t.subject, t.sender || ' ' || t.sender_address || ' ' ||
                 coalesce(t.recipient, '') || ' ' || coalesce(t.recipient_address, '') || ' ' ||
                 t.senders,
-                t.snippet, c.data
+                t.snippet, c.data, c.html
          FROM threads t LEFT JOIN contents c ON c.thread = t.rowid WHERE t.rowid = ?1",
-            params![rowid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+        params![rowid],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
     let mut people = people;
     let mut body = snippet;
     if let Some(content) = data.and_then(|d| serde_json::from_slice::<Content>(&d).ok()) {
-        content.text_into(&mut people, &mut body);
+        content.text_into(&mut people, &mut body, html.as_deref());
     }
     tx.execute("DELETE FROM search WHERE rowid = ?1", params![rowid])?;
     tx.execute(
@@ -2012,7 +2074,10 @@ impl Content {
     }
 
     /// Its people and text, for the search index.
-    fn text_into(&self, people: &mut String, body: &mut String) {
+    /// Its people and text, for the index. `html` is its latest message's (kept beside
+    /// it). The quoted history Gmail-style replies wrap (`gmail_quote`), which the reader's
+    /// blocks leave out, is read from each message's HTML, so a word only quoted is found.
+    fn text_into(&self, people: &mut String, body: &mut String, html: Option<&str>) {
         let mut add_people = |header: &Header| {
             for person in std::iter::once(&header.from)
                 .chain(&header.to)
@@ -2036,23 +2101,110 @@ impl Content {
             body.push('\n');
             body.push_str(&block.text);
         }
+        let pages = html
+            .into_iter()
+            .chain(self.earlier.iter().filter_map(|e| e.html.as_deref()));
+        for page in pages.filter(|page| page.contains("gmail_quote")) {
+            body.push('\n');
+            body.push_str(&crate::signature::to_text(page));
+        }
     }
 }
 
-/// Builds an FTS5 query from the words typed: each a quoted string (quotes doubled), any
-/// word starting so, all of them; a `with:` word (`mail::people_search_query`), its
-/// address among the thread's people. Never the words as syntax.
-fn fts_query(query: &str) -> Option<String> {
+/// Whether the kept mail can answer a search (`MailStore::search`): it has words to look up
+/// in the index (a word, a phrase, `with:`, `from:`, `to:`, `cc:` or `subject:`), and none
+/// it could only guess at (a word in an `OR` with other kinds of words).
+pub fn can_search(query: &Query) -> bool {
+    fts_query(query).is_some()
+}
+
+/// Whether the kept mail answers a search whole, not only surely: words the index finds
+/// (or leaves out), and nothing each row cannot settle for sure (`MailStore::search` drops
+/// a row it cannot settle). When every message is kept, the servers add nothing.
+pub fn answers_whole(query: &Query) -> bool {
+    use crate::query::{Place, Term};
+    // What each kept row settles for sure: its people (with its messages kept, as they all
+    // are then), subject, flags, date and folders. Not Bcc (others' copies don't show it),
+    // Trash, Spam or Done (the kept mail may not hold them), nor files or Gmail words.
+    let settled = |term: &Term| match &term.what {
+        What::In(place) => matches!(
+            place,
+            Place::Inbox | Place::Sent | Place::Drafts | Place::Named(_)
+        ),
+        What::From(_)
+        | What::To(_)
+        | What::Cc(_)
+        | What::With(_)
+        | What::Subject(_)
+        | What::Is(_)
+        | What::Since(_)
+        | What::Before(_) => true,
+        _ => false,
+    };
+    fts_query(query).is_some_and(|(_, rest)| {
+        rest.groups
+            .iter()
+            .all(|group| matches!(group.0.as_slice(), [term] if settled(term)))
+    })
+}
+
+/// An FTS5 query for a search's words, and the rest of the search, for each row found: each
+/// word a quoted string (quotes doubled), any word starting so, all of them (`OR` between
+/// words as typed, `NOT` before those left out); the people and subject words as words in
+/// those columns, to narrow it. Never the words as syntax. `None` when nothing narrows it
+/// (it would read every row) or a word sits in an `OR` with other kinds.
+fn fts_query(query: &Query) -> Option<(String, Query)> {
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
-    let words: Vec<String> = query
-        .split_whitespace()
-        .take(SEARCH_WORDS)
-        .map(|word| match mail::with_address(word) {
-            Some(Ok(address)) => format!("people : {}", quoted(address)),
-            _ => format!("{}*", quoted(word)),
-        })
-        .collect();
-    (!words.is_empty()).then(|| words.join(" "))
+    let word = |term: &Term| match &term.what {
+        What::Text(text) if !term.not => Some(format!("{}*", quoted(text))),
+        What::With(address) if !term.not => Some(format!("people : {}", quoted(address))),
+        _ => None,
+    };
+    let mut all = Vec::new();
+    let mut left_out = Vec::new();
+    let mut rest = Query::default();
+    if query.groups.len() > SEARCH_WORDS {
+        return None;
+    }
+    for group in &query.groups {
+        let words: Vec<String> = group.0.iter().filter_map(word).collect();
+        if words.len() == group.0.len() {
+            all.push(match words.as_slice() {
+                [one] => one.clone(),
+                _ => format!("({})", words.join(" OR ")),
+            });
+            continue;
+        }
+        match group.0.as_slice() {
+            [
+                Term {
+                    not: true,
+                    what: What::Text(text),
+                },
+            ] => {
+                left_out.push(format!("{}*", quoted(text)));
+                continue;
+            }
+            [Term { not: false, what }] => match what {
+                What::From(v) | What::To(v) | What::Cc(v) => {
+                    all.push(format!("people : {}*", quoted(v)));
+                }
+                What::Subject(v) => all.push(format!("subject : {}*", quoted(v))),
+                _ => {}
+            },
+            terms if terms.iter().any(|t| matches!(t.what, What::Text(_))) => return None,
+            _ => {}
+        }
+        rest.groups.push(group.clone());
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let mut matching = all.join(" ");
+    for word in left_out {
+        matching = format!("{matching} NOT {word}");
+    }
+    Some((matching, rest))
 }
 
 #[cfg(test)]

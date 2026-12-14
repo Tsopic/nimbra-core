@@ -682,7 +682,7 @@ fn run_search(db: &MailStore, search: &Search, samples: usize) -> Vec<Duration> 
     let mut times = Vec::with_capacity(samples);
     for _ in 0..samples {
         let rows = timed(&mut times, || {
-            db.search(&search.query, SEARCH_LIMIT).unwrap()
+            db.typed(&search.query, SEARCH_LIMIT).unwrap()
         });
         assert_eq!(
             rows.len(),
@@ -789,7 +789,7 @@ fn under_load(db: &Arc<MailStore>, expected: &Expected, samples: usize, report: 
             FOLDERS[folder].2
         );
     }
-    let newest_written = db.search(&format!("nz{size}x"), 5).unwrap();
+    let newest_written = db.typed(&format!("nz{size}x"), 5).unwrap();
     assert_eq!(ids(&newest_written), [format!("t{size}")]);
     if let Some(fixture) = report.fixtures.last_mut() {
         fixture["background"] = json!({

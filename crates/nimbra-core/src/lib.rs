@@ -68,6 +68,7 @@ pub mod outbox;
 pub mod paths;
 pub mod private_net;
 pub mod push;
+pub mod query;
 pub mod quota;
 pub mod remote_images;
 pub mod rich;

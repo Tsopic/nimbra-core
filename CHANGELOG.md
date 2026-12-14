@@ -27,6 +27,24 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - Avoid an extra Keychain read when saving or removing whole credentials. Add `Store::try_names` so clients can stop a protocol switch if pending work cannot be checked.
 - Scope agenda limits to the requested calendar and report an expired shared sign-in against the mailbox that made the request.
 
+## [0.1.73] - 2026-12-14
+
+### Breaking
+- **`MailStore::search` takes a parsed search.** It is `search(&Query, count, label)` now, `label` giving a label's id by its name for `in:`; `can_search(&Query)` says whether the kept mail can answer it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+- **Gmail-style search words on every account.** The new `query` module reads `from:`, `to:`, `cc:`, `bcc:`, `with:`, `subject:`, `in:`, `is:read`, `is:unread`, `is:starred`, `has:attachment`, `filename:`, `before:`, `after:`/`since:`, `"phrases"`, `OR`, `-` (leave out) and grouping, with dates in many forms and month names in every app language (`DateWords`). Gmail gets it as its own query; IMAP as `SEARCH` criteria, in the folders `in:` names; JMAP as an `Email/query` filter; the kept mail from its index. `Query::matches` checks a row and says when it cannot tell; a row with all its messages kept settles its people (`from:`, `to:`, `cc:`, `with:`, and their `-` forms). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `mailstore::answers_whole` says when the kept mail answers a search whole, so an app can skip the servers once everything is kept. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `ThemeColors::Custom` and `Settings::custom_colors`: a light and a dark set of the user's own colors (`#rrggbb`, empty or invalid for the app's own) and whether the sidebar's icons are plain, kept in backups beside `theme_colors` and Mac-only in the FFI's backup like it. Unknown names still read as Nimbra. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+- JMAP can open a message with a simple text or HTML body and large attachments without downloading the files first. Opening a file still downloads the original message. Thanks, [Tsopic](https://github.com/Tsopic).
+- **IMAP search looks in every folder** and indexes only the folders with a match, instead of indexing up to 66 whole folders first (which could run past the app's time limit and miss mail in the rest). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- The kept mail's index has the text of Gmail-style quoted history (`gmail_quote`), which the reader's text leaves out, so a word only quoted is found. Threads kept before are indexed again once. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+- JMAP accounts no longer ask for sidebar counts on every quiet check when the server has no mailbox for a category. Thanks, [Tsopic](https://github.com/Tsopic).
+
 ## [0.1.72] - 2026-12-13
 
 ### Breaking
