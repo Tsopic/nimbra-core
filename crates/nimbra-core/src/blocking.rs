@@ -342,31 +342,71 @@ pub fn screen(client: &mail::Client, store: &Store, fresh: Vec<String>) -> Vec<S
         // Unknown, so not hidden: it notifies as any new mail.
         return fresh;
     };
+    screen_rows(
+        client,
+        store,
+        screen,
+        fresh.into_iter().zip(rows.iter().map(Option::as_ref)),
+    )
+}
+
+/// Screen a complete set of rows already obtained with the notification feed.
+/// A missing row falls back to the provider, so blocked mail stays screened.
+pub fn screen_known(
+    client: &mail::Client,
+    store: &Store,
+    fresh: Vec<String>,
+    rows: &std::collections::HashMap<String, Summary>,
+) -> Vec<String> {
+    if !fresh
+        .iter()
+        .all(|id| rows.get(id).is_some_and(|row| row.id == *id))
+    {
+        return screen(client, store, fresh);
+    }
+    let screen = Screen::load(store);
+    if screen.is_empty() {
+        return fresh;
+    }
+    screen_rows(
+        client,
+        store,
+        screen,
+        fresh.into_iter().map(|id| {
+            let row = rows.get(&id);
+            (id, row)
+        }),
+    )
+}
+
+fn screen_rows<'a>(
+    client: &mail::Client,
+    store: &Store,
+    screen: Screen,
+    rows: impl Iterator<Item = (String, Option<&'a Summary>)>,
+) -> Vec<String> {
     let mut label = screen.label.clone();
-    fresh
-        .into_iter()
-        .zip(rows)
-        .filter(|(_, row)| {
-            let Some(thread) = row else {
-                return true;
-            };
-            if !screen.hides(thread) {
-                return true;
-            }
-            if label.is_none() {
-                label = label_id(client).ok();
-                remember_label(store, label.as_deref());
-            }
-            // Moved or not, blocked mail does not notify.
-            if let Some(label) = &label
-                && put_away(client, &thread.id, label).is_err()
-            {
-                eprintln!("nimbra: could not move a blocked thread");
-            }
-            false
-        })
-        .map(|(id, _)| id)
-        .collect()
+    rows.filter(|(_, row)| {
+        let Some(thread) = row else {
+            return true;
+        };
+        if !screen.hides(thread) {
+            return true;
+        }
+        if label.is_none() {
+            label = label_id(client).ok();
+            remember_label(store, label.as_deref());
+        }
+        // Moved or not, blocked mail does not notify.
+        if let Some(label) = &label
+            && put_away(client, &thread.id, label).is_err()
+        {
+            eprintln!("nimbra: could not move a blocked thread");
+        }
+        false
+    })
+    .map(|(id, _)| id)
+    .collect()
 }
 
 /// Once per session for each account (and after a block): finds the Blocked label, learns

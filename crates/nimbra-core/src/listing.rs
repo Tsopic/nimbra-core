@@ -610,9 +610,9 @@ impl Meta {
     }
 }
 
-/// The labels counted for the sidebar: the system mailboxes, then every label (Gmail counts
-/// only its first few: `gmail::Client::counts`). Spam's unread are counted, so a real
-/// message caught there is seen; Trash, Sent and All Mail have no count.
+/// The labels counted for the sidebar: the system mailboxes, then every label. Spam's
+/// unread are counted, so a real message caught there is seen; Trash, Sent and All Mail
+/// have no count.
 pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     [
         "INBOX",
@@ -627,6 +627,47 @@ pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     .chain(labels)
     .map(String::from)
     .collect()
+}
+
+/// How long the sidebar's counts stand when nothing changed: past it, they are asked for
+/// again with the next check (`counts_due`), so a change the feed does not tell of (a
+/// label's count on another device, a folder IMAP looks at less often) still shows.
+pub const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// When a connection last counted each label for the sidebar (`Provider::count_clock`),
+/// in memory: a new connection (a launch, a sign-in) has counted none, so every label is
+/// counted once even when its feed brings no change.
+#[derive(Debug, Default)]
+pub struct CountClock {
+    counted: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+}
+
+impl CountClock {
+    /// The server settled these ids, including those absent from a complete listing.
+    pub fn counted<'a>(&self, ids: impl IntoIterator<Item = &'a String>) {
+        let now = std::time::Instant::now();
+        let mut counted = self.counted.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            counted.insert(id.clone(), now);
+        }
+    }
+
+    /// Whether any of `ids` was never counted, or not within `every`.
+    pub fn due(&self, ids: &[String], every: std::time::Duration) -> bool {
+        let counted = self.counted.lock().unwrap_or_else(|e| e.into_inner());
+        ids.iter()
+            .any(|id| counted.get(id).is_none_or(|at| at.elapsed() >= every))
+    }
+}
+
+/// Whether the sidebar's counts of `ids` are wanted even though nothing changed: the
+/// connection never counted one of them, or not for `COUNT_EVERY` (`CountClock`). False
+/// for none asked, and where the connection keeps no clock. Not blocking.
+pub fn counts_due(client: &mail::Client, ids: &[String]) -> bool {
+    !ids.is_empty()
+        && client
+            .count_clock()
+            .is_some_and(|clock| clock.due(ids, COUNT_EVERY))
 }
 
 // ------------------------------------------------------------------ fetching
@@ -711,7 +752,8 @@ pub struct Synced {
     pub latest: String,
     /// Each changed thread with its row now; `None` when it is gone.
     pub updates: Vec<(String, Option<Summary>)>,
-    /// The sidebar counts, when asked for and something changed.
+    /// The sidebar counts, when asked for and something changed or they were due
+    /// (`counts_due`).
     pub counts: Option<HashMap<String, (u32, u32)>>,
     /// Where the page after the `listed` rows starts, when asked for (`Some(None)`: there
     /// is none).
@@ -742,7 +784,9 @@ pub fn sync(
     let rows = client.summaries(&changes.threads, recipient)?;
     let updates: Vec<(String, Option<Summary>)> =
         changes.threads.iter().cloned().zip(rows).collect();
-    let counts = (counts_wanted && !updates.is_empty()).then(|| client.counts(count_ids));
+    // When something changed, and once a session (and every `COUNT_EVERY`) when not.
+    let counts = (counts_wanted && (!updates.is_empty() || counts_due(client, count_ids)))
+        .then(|| client.counts(count_ids));
     let page = if !find_page {
         None
     } else if (1..=500).contains(&listed) {
@@ -1405,6 +1449,39 @@ pub fn moved_inside(old: &str, new: &str, labels: &[crate::mail::Label]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_is_due_until_counted_and_again_after_a_while() {
+        let clock = CountClock::default();
+        let ids = count_ids(["Label_1"]);
+        assert!(clock.due(&ids, COUNT_EVERY));
+        // Some answered: the rest are still due.
+        clock.counted(ids.iter().take(3));
+        assert!(clock.due(&ids, COUNT_EVERY));
+        clock.counted(&ids);
+        assert!(!clock.due(&ids, COUNT_EVERY));
+        assert!(!clock.due(&ids[..1], COUNT_EVERY));
+        // Past its time, due again.
+        assert!(clock.due(&ids, std::time::Duration::ZERO));
+        // A connection with no clock never says so; nor is anything due for no ids.
+        let fake = crate::testing::Fake::new("me@example.com");
+        assert!(counts_due(&*fake, &ids));
+        crate::mail::Provider::counts(&*fake, &ids);
+        assert!(!counts_due(&*fake, &ids));
+        assert!(!counts_due(&*fake, &[]));
+    }
+
+    #[test]
+    fn a_sync_with_no_change_counts_once_a_session() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        fake.add(crate::testing::Fake::thread("a", &["INBOX", "UNREAD"], 1));
+        let ids = count_ids([]);
+        let synced = |wanted| sync(&*fake, "1", View::Inbox, None, false, 1, wanted, &ids);
+        // Not wanted: never counted.
+        assert!(synced(false).unwrap().counts.is_none());
+        assert_eq!(synced(true).unwrap().counts.unwrap()["INBOX"], (1, 1));
+        assert!(synced(true).unwrap().counts.is_none());
+    }
 
     #[test]
     fn spam_counts_its_unread_and_trash_sent_and_all_mail_nothing() {

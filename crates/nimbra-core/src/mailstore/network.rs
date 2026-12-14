@@ -47,6 +47,7 @@ pub fn initial_page(
     label_id: Option<&str>,
     count: usize,
 ) -> Result<Option<(crate::listing::Snapshot, Page)>> {
+    let _foreground = super::foreground();
     if stored_name(view, label_id).is_none()
         || db.history()?.is_some()
         || !db.read(mailboxes)?.is_empty()
@@ -63,7 +64,7 @@ pub fn initial_page(
         label_id,
         None,
         count,
-        Some(&snapshot.history_id),
+        PageSource::Initial(&snapshot.history_id),
     )?;
     Ok(Some((snapshot, page)))
 }
@@ -83,7 +84,35 @@ pub fn page(
     cursor: Option<&str>,
     count: usize,
 ) -> Result<Page> {
-    page_at(client, db, view, label_id, cursor, count, None)
+    let _foreground = super::foreground();
+    page_at(client, db, view, label_id, cursor, count, PageSource::Full)
+}
+
+/// List rows only. Message bodies stay on disk until a conversation is opened.
+pub fn summary_page(
+    client: &mail::Client,
+    db: &MailStore,
+    view: View,
+    label_id: Option<&str>,
+    cursor: Option<&str>,
+    count: usize,
+) -> Result<Page> {
+    let _foreground = super::foreground();
+    page_at(
+        client,
+        db,
+        view,
+        label_id,
+        cursor,
+        count,
+        PageSource::Summary,
+    )
+}
+
+enum PageSource<'a> {
+    Full,
+    Summary,
+    Initial(&'a str),
 }
 
 fn page_at(
@@ -93,8 +122,13 @@ fn page_at(
     label_id: Option<&str>,
     cursor: Option<&str>,
     count: usize,
-    initial_state: Option<&str>,
+    source: PageSource<'_>,
 ) -> Result<Page> {
+    let (initial_state, mode) = match source {
+        PageSource::Full => (None, super::PageRead::Full),
+        PageSource::Summary => (None, super::PageRead::Summary),
+        PageSource::Initial(point) => (Some(point), super::PageRead::Full),
+    };
     let count = count.clamp(1, 500);
     let Some(name) = stored_name(view, label_id) else {
         let (threads, next) = client.threads_page(view, label_id, count, cursor)?;
@@ -115,7 +149,7 @@ fn page_at(
     let mut pages = 0;
     let mut fetched = false;
     loop {
-        let stored = db.page(view, label_id, cursor, count)?;
+        let stored = db.read_page(view, label_id, cursor, count, mode)?;
         if !stored.at_edge || stored.end || pages >= MOST_PAGES {
             return Ok(Page {
                 more: !stored.end,
@@ -124,11 +158,58 @@ fn page_at(
                 fetched,
             });
         }
+        // A budget eviction can leave a gap before older, protected rows. Do
+        // not extend and immediately evict the same page on every scroll.
+        if db.budget_full()? {
+            let prefix = {
+                let name = name.clone();
+                db.read(move |db| {
+                    let Some(kept) = mailbox(db, &name)? else {
+                        return Ok(0);
+                    };
+                    let (floor, _) = super::shown_down_to(db, &kept)?;
+                    count_prefix(db, &name, floor)
+                })?
+            };
+            let remote = || -> Result<Page> {
+                let token = if prefix == 0 {
+                    None
+                } else {
+                    let Some(next) = client.page_after(view, label_id, prefix)? else {
+                        return Ok(Page {
+                            rows: stored.rows.clone(),
+                            fetched: true,
+                            ..Default::default()
+                        });
+                    };
+                    Some(next)
+                };
+                past_window(
+                    client,
+                    db,
+                    &name,
+                    view,
+                    label_id,
+                    token.as_deref(),
+                    stored.rows.clone(),
+                    count,
+                )
+            };
+            return match remote() {
+                Err(_) if !stored.rows.is_empty() => Ok(Page {
+                    more: true,
+                    rows: stored.rows,
+                    cursor: stored.cursor,
+                    fetched,
+                }),
+                other => other,
+            };
+        }
         match extend(client, db, &name, view, label_id, FETCH, initial_state) {
             Ok(Extended::More | Extended::End) => {}
             Ok(Extended::AtWindow(token)) => {
                 // What the store has now (the page just kept), then the server's past it.
-                let stored = db.page(view, label_id, cursor, count)?;
+                let stored = db.read_page(view, label_id, cursor, count, mode)?;
                 return past_window(
                     client,
                     db,
@@ -173,12 +254,18 @@ fn past_window(
     let listed: HashSet<String> = {
         let name = name.to_string();
         db.read(move |db| {
+            let Some(kept) = mailbox(db, &name)? else {
+                return Ok(HashSet::new());
+            };
+            let (floor, _) = super::shown_down_to(db, &kept)?;
             let mut statement = db.prepare_cached(
                 "SELECT t.id FROM members m JOIN threads t ON t.rowid = m.thread
-                 WHERE m.mailbox = ?1",
+                 WHERE m.mailbox = ?1 AND (m.timestamp_ms,m.thread) >= (?2,?3)",
             )?;
             let ids = statement
-                .query_map(params![name], |r| r.get::<_, String>(0))?
+                .query_map(params![name, floor.timestamp_ms, floor.thread], |r| {
+                    r.get::<_, String>(0)
+                })?
                 .collect::<rusqlite::Result<HashSet<String>>>()?;
             Ok(ids)
         })?
@@ -278,6 +365,9 @@ pub(crate) fn extend(
     let name = name.to_string();
     let label_id = label_id.map(String::from);
     db.write(move |tx| {
+        // A shorter retention window may have been committed while the
+        // server answered. Apply the current cutoff before keeping any rows.
+        let cutoff = cutoff_of(tx)?;
         if let Some(point) = point
             && get_value::<String>(tx, HISTORY)?.is_none()
         {
@@ -485,14 +575,16 @@ fn finish_check(tx: &Transaction, name: &str, edge: Option<Cursor>) -> Result<()
 fn listed_count(db: &MailStore, kept: &Mailbox) -> Result<usize> {
     let name = kept.name.clone();
     let edge = kept.edge.unwrap_or(Cursor::TOP);
-    db.read(move |db| {
-        let count: i64 = db.query_row(
-            "SELECT count(*) FROM members WHERE mailbox = ?1 AND (timestamp_ms, thread) >= (?2, ?3)",
-            params![name, edge.timestamp_ms, edge.thread],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(0) as usize)
-    })
+    db.read(move |db| count_prefix(db, &name, edge))
+}
+
+fn count_prefix(db: &rusqlite::Connection, name: &str, edge: Cursor) -> Result<usize> {
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM members WHERE mailbox = ?1 AND (timestamp_ms, thread) >= (?2, ?3)",
+        params![name, edge.timestamp_ms, edge.thread],
+        |r| r.get(0),
+    )?;
+    Ok(count.max(0) as usize)
 }
 
 // ---------------------------------------------------------------- the change feed
@@ -506,11 +598,86 @@ pub struct Synced {
     pub gone: Vec<String>,
     /// Threads that received a new unread message in the inbox (for notifications).
     pub new_unread_inbox: Vec<String>,
-    /// The sidebar counts of `count_ids`, when anything changed and some were asked for.
+    /// The sidebar counts of `count_ids`, when some were asked for and anything changed or
+    /// they were due (`listing::counts_due`).
     pub counts: Option<HashMap<String, (u32, u32)>>,
     /// The feed had expired: every kept mailbox's first page was listed afresh, and what
     /// is past it is checked again as it is paged through.
     pub relisted: bool,
+}
+
+/// A short-lived handoff from the notification watcher to one mailbox refresh.
+/// The weak reference identifies the connection without keeping it signed in.
+pub struct Observed {
+    client: std::sync::Weak<mail::Client>,
+    start: String,
+    writes: u64,
+    at: std::time::Instant,
+    changes: mail::Changes,
+    rows: Vec<Option<Summary>>,
+    recipients: HashMap<String, (String, String)>,
+    counts: HashMap<String, (u32, u32)>,
+    counted: Vec<String>,
+}
+
+impl Observed {
+    /// Only the bounded set of notification candidates, in memory.
+    pub fn arrivals(&self) -> HashMap<String, Summary> {
+        self.rows
+            .iter()
+            .flatten()
+            .filter(|row| {
+                self.changes.new_unread_inbox.contains(&row.id)
+                    || self.changes.new_unread_elsewhere.contains(&row.id)
+            })
+            .take(64)
+            .map(|row| (row.id.clone(), row.clone()))
+            .collect()
+    }
+    pub fn counts(&self) -> &HashMap<String, (u32, u32)> {
+        &self.counts
+    }
+
+    fn current(&self, client: &mail::Client, point: &str) -> bool {
+        self.start == point
+            && std::ptr::addr_eq(self.client.as_ptr(), client)
+            && self.writes == client.writes()
+            && self.at.elapsed() < std::time::Duration::from_secs(3)
+    }
+}
+
+/// Read the notification feed. A small JMAP change can also serve the store and
+/// notifications. On any incomplete read, leave the regular sync path intact.
+pub fn observe(
+    client: &std::sync::Arc<mail::Client>,
+    start: &str,
+    count_ids: &[String],
+) -> Result<(mail::Changes, Option<Observed>)> {
+    let writes = client.writes();
+    let changes = client.history(start)?;
+    if client.as_jmap().is_none() || changes.threads.is_empty() || changes.threads.len() > 64 {
+        return Ok((changes, None));
+    }
+    let mut recipients = HashMap::new();
+    let counts = client.counts(count_ids);
+    let Ok(rows) = client.sync_summaries(&changes.threads, &mut recipients) else {
+        return Ok((changes, None));
+    };
+    if rows.len() != changes.threads.len() || client.writes() != writes {
+        return Ok((changes, None));
+    }
+    let read = Observed {
+        client: std::sync::Arc::downgrade(client),
+        start: start.into(),
+        writes,
+        at: std::time::Instant::now(),
+        changes: changes.clone(),
+        rows,
+        recipients,
+        counts,
+        counted: count_ids.to_vec(),
+    };
+    Ok((changes, Some(read)))
 }
 
 /// Brings the whole store up to date from the account's change feed: every thread that
@@ -520,14 +687,32 @@ pub struct Synced {
 /// has expired, nothing kept is dropped: each kept mailbox's first page is listed afresh
 /// and the rest checked as it is paged. Then the store is kept within its window and
 /// budget (`MailStore::prune`). `count_ids` are counted for the sidebar when anything
-/// changed. Blocking (network).
+/// changed, or when they are due (`listing::counts_due`). Blocking (network).
 pub fn sync(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Result<Synced> {
-    let synced = changes(client, db, count_ids)?;
+    sync_observed(client, db, count_ids, None)
+}
+
+/// As `sync`, reusing the watcher's read only at exactly the store's checkpoint.
+/// A different account, intervening write or delayed refresh falls back to the feed.
+pub fn sync_observed(
+    client: &mail::Client,
+    db: &MailStore,
+    count_ids: &[String],
+    observed: Option<Observed>,
+) -> Result<Synced> {
+    let _foreground = super::foreground();
+    let synced = changes(client, db, count_ids, observed, true)?;
     db.prune()?;
     Ok(synced)
 }
 
-fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Result<Synced> {
+fn changes(
+    client: &mail::Client,
+    db: &MailStore,
+    count_ids: &[String],
+    observed: Option<Observed>,
+    retry: bool,
+) -> Result<Synced> {
     let kept = db.read(mailboxes)?;
     let Some(point) = db.history()? else {
         if kept.is_empty() {
@@ -535,37 +720,33 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
         }
         return relist(client, db, kept, count_ids);
     };
-    let changes = match client.history(&point) {
-        Ok(changes) => changes,
-        Err(error) if error.is::<HistoryExpired>() => return relist(client, db, kept, count_ids),
-        Err(error) => return Err(error),
-    };
-    let rows: Vec<(String, Option<Summary>)> = changes
-        .threads
-        .iter()
-        .cloned()
-        .zip(summaries(client, &changes.threads, false)?)
-        .collect();
-    // Sent and Drafts name the recipient: their threads' rows that way too, when kept.
-    let named: Vec<String> = if kept.iter().any(|m| names_recipient(m.view)) {
-        rows.iter()
-            .filter_map(|(id, row)| {
-                let row = row.as_ref()?;
-                row.labels
-                    .iter()
-                    .any(|l| l == "SENT" || l == "DRAFT")
-                    .then(|| id.clone())
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let recipients: HashMap<String, (String, String)> = named
-        .iter()
-        .cloned()
-        .zip(summaries(client, &named, true)?)
-        .filter_map(|(id, row)| row.map(|r| (id, (r.sender, r.sender_address))))
-        .collect();
+    let mut ready_counts = None;
+    let (changes, summaries, recipients) =
+        if let Some(read) = observed.filter(|r| r.current(client, &point)) {
+            if read.counted == count_ids && !read.counts.is_empty() {
+                ready_counts = Some(read.counts);
+            }
+            (read.changes, read.rows, read.recipients)
+        } else {
+            let changes = match client.history(&point) {
+                Ok(changes) => changes,
+                Err(error) if error.is::<HistoryExpired>() => {
+                    return relist(client, db, kept, count_ids);
+                }
+                Err(error) => return Err(error),
+            };
+            let mut recipients = HashMap::new();
+            let ids = &changes.threads;
+            let summaries = if !ids.is_empty() && kept.iter().any(|m| names_recipient(m.view)) {
+                client.sync_summaries(ids, &mut recipients)?
+            } else {
+                summaries(client, ids, false)?
+            };
+            (changes, summaries, recipients)
+        };
+    let ids = &changes.threads;
+    anyhow::ensure!(summaries.len() == ids.len(), "incomplete sync response");
+    let rows: Vec<_> = ids.iter().cloned().zip(summaries).collect();
     let mut synced = Synced {
         new_unread_inbox: changes.new_unread_inbox.clone(),
         ..Default::default()
@@ -577,17 +758,34 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
         }
     }
     let latest = changes.latest.clone();
-    db.write(move |tx| {
-        let all = mailboxes(tx)?;
-        let cutoff = cutoff_of(tx)?;
-        for (id, row) in rows {
-            let named = recipients.get(&id).map(|(n, a)| (n.as_str(), a.as_str()));
-            apply(tx, &id, row.as_ref(), named, &all, cutoff)?;
+    if !rows.is_empty() || latest != point {
+        let applied = db.write(move |tx| {
+            if get_value::<String>(tx, HISTORY)?.as_deref() != Some(&point) {
+                return Ok(false);
+            }
+            let all = mailboxes(tx)?;
+            let cutoff = cutoff_of(tx)?;
+            for (id, row) in rows {
+                let named = recipients.get(&id).map(|(n, a)| (n.as_str(), a.as_str()));
+                apply(tx, &id, row.as_ref(), named, &all, cutoff)?;
+            }
+            move_point(tx, &latest)?;
+            Ok(true)
+        })?;
+        if !applied && retry {
+            return self::changes(client, db, count_ids, None, false);
         }
-        move_point(tx, &latest)
-    })?;
-    if !count_ids.is_empty() && !changes.threads.is_empty() {
-        synced.counts = Some(client.counts(count_ids));
+        // Two other checks already advanced the store. Read their page and
+        // leave this stale response (including its counts) out of the result.
+        if !applied {
+            return Ok(Synced::default());
+        }
+    }
+    // When something changed, and once a session (and every `COUNT_EVERY`) when not.
+    if !count_ids.is_empty()
+        && (!changes.threads.is_empty() || crate::listing::counts_due(client, count_ids))
+    {
+        synced.counts = Some(ready_counts.unwrap_or_else(|| client.counts(count_ids)));
     }
     Ok(synced)
 }
@@ -618,6 +816,7 @@ fn apply(
 /// said a row is out of date (Edit draft on a draft that is gone). Its row now, `None` when
 /// gone. Blocking (network).
 pub fn recheck(client: &mail::Client, db: &MailStore, thread_id: &str) -> Result<Option<Summary>> {
+    let _foreground = super::foreground();
     let ids = [thread_id.to_string()];
     let row = summaries(client, &ids, false)?.pop().flatten();
     let kept = db.read(mailboxes)?;
@@ -735,6 +934,7 @@ pub fn attachment_flags(
     ids: &[String],
     newest_ms: i64,
 ) -> Result<Vec<Option<bool>>> {
+    let _foreground = super::foreground();
     let flags = client.attachment_flags(view, label_id, ids, newest_ms)?;
     if let Some(db) = db {
         let known: Vec<(String, bool)> = ids

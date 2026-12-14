@@ -16,6 +16,7 @@ pub struct SharedMailbox {
     pub name: String,
     pub read_only: bool,
     pub can_send: bool,
+    pub can_share: bool,
     max_mailboxes: Option<u64>,
 }
 
@@ -37,6 +38,8 @@ pub(super) fn mailboxes(value: &Value, primary: &str) -> Vec<SharedMailbox> {
                 name: if name.is_empty() { id.clone() } else { name },
                 read_only,
                 can_send: !read_only && capabilities[SUBMISSION].is_object(),
+                can_share: value["capabilities"][MAIL_SHARE].is_object()
+                    && capabilities[MAIL_SHARE].is_object(),
                 max_mailboxes: mail.get("maxMailboxesPerEmail").and_then(Value::as_u64),
             })
         })
@@ -126,6 +129,10 @@ impl Session {
         self.can_send &= mailbox.can_send;
         self.read_only = mailbox.read_only;
         self.extension_accounts.clear();
+        if mailbox.can_share {
+            self.extension_accounts
+                .insert(MAIL_SHARE.into(), mailbox.id.clone());
+        }
         self.shared_mailboxes.clear();
         Ok(())
     }
@@ -154,3 +161,6 @@ impl Session {
         Ok(())
     }
 }
+
+mod permissions;
+pub use permissions::{MAIL_SHARE, MailboxPermissions, MailboxSharing, RIGHTS, ShareRights};

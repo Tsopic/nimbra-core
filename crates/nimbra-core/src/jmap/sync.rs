@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,22 @@ const CHANGES_AT_ONCE: usize = 500;
 /// Pages of changes read in one sync before the feed is taken as expired and the
 /// mailboxes are listed afresh instead.
 const MOST_PAGES: usize = 40;
+/// How long the counts read with the change feed stand in for the `counts` that follows a
+/// sync (`SyncedCounts`). Past it, the counts are fetched afresh.
+const SYNCED_COUNTS_FOR: Duration = Duration::from_secs(2);
+
+/// The mailboxes (with their counts) a sync read in the same request as the whole of its
+/// change feed: as fresh as the sync point it returned. The next `count_labels` takes them
+/// instead of a `Mailbox/get` of its own, once, and only while nothing could have moved
+/// them since: no other fetch started, no mailbox forgotten, no change asked of the
+/// server, and not past `SYNCED_COUNTS_FOR`.
+pub(crate) struct SyncedCounts {
+    mailboxes: Arc<Mailboxes>,
+    /// `mailbox_generation` when they were taken up: any fetch or forget since moves it.
+    generation: u64,
+    writes: u64,
+    at: Instant,
+}
 
 /// What is known of the account's messages, kept in its store.
 #[derive(Default, Serialize, Deserialize)]
@@ -214,7 +231,20 @@ impl Client {
         if label_ids.is_empty() {
             return Ok(HashMap::new());
         }
+        if let Some(mailboxes) = self.synced_mailboxes() {
+            return Ok(mailboxes.counts(label_ids));
+        }
         Ok(self.fresh_mailboxes()?.counts(label_ids))
+    }
+
+    /// The mailboxes the last sync read with its change feed, when they still stand for
+    /// now (`SyncedCounts`). Taken once: a later caller fetches them again.
+    fn synced_mailboxes(&self) -> Option<Arc<Mailboxes>> {
+        let synced = self.watch.synced_counts.lock().unwrap().take()?;
+        let still = self.mailbox_generation.load(Ordering::SeqCst) == synced.generation
+            && self.writes.load(Ordering::SeqCst) == synced.writes
+            && synced.at.elapsed() < SYNCED_COUNTS_FOR;
+        still.then_some(synced.mailboxes)
     }
 
     /// The point in the change feed now: the server's state of its messages. Blocking
@@ -240,7 +270,8 @@ impl Client {
         let labels = mailboxes.labels();
         let ids = crate::listing::count_ids(labels.iter().map(|label| label.id.as_str()));
         let counts = mailboxes.counts(&ids);
-        *self.mailbox_state.lock().unwrap() = answer["state"].as_str().map(str::to_owned);
+        self.clock.counted(&ids);
+
         self.keep_mailboxes(generation, &mailboxes);
         Ok(crate::listing::Snapshot {
             email: self.email.clone(),
@@ -263,6 +294,8 @@ impl Client {
             return Err(HistoryExpired.into());
         }
         let account = self.account_id()?;
+        // Counts an earlier sync left are not for this one.
+        self.watch.synced_counts.lock().unwrap().take();
         let mailboxes = self.mailboxes()?;
         let inbox = mailboxes.role_id("inbox").map(str::to_string);
         let mut since = start.to_string();
@@ -273,12 +306,18 @@ impl Client {
             }
         }
         let at_once = CHANGES_AT_ONCE.min(self.session()?.limits.get);
-        let mut boxes_changed = false;
+
+        // The mailboxes the first page read, the generation of that fetch, and the changes
+        // asked of the server before it went out.
+        let mut fetched: Option<(u64, u64, Arc<Mailboxes>)> = None;
+        let mut pages = 0;
         for page in 0.. {
             if page == MOST_PAGES {
                 return Err(HistoryExpired.into());
             }
             let mut batch = Batch::new();
+            // The complete sidebar is unbounded, so this batch goes over HTTP.
+            // Use the advertised get limit even when push listens on WebSocket.
             let changed = batch.add(
                 "Email/changes",
                 json!({ "accountId": account, "sinceState": since, "maxChanges": at_once }),
@@ -295,13 +334,18 @@ impl Client {
                     "#ids": back(&changed, "Email/changes", "/updated"),
                     "properties": ["id", "threadId"] }),
             );
-            let boxes = (page == 0).then(|| {
-                batch.add(
-                    "Mailbox/get",
-                    json!({ "accountId": account, "ids": [], "properties": ["id"] }),
-                )
+            // The whole sidebar with the first page, not only its state: the `counts` that
+            // usually follows a sync then needs no request of its own (`SyncedCounts`).
+            // Held as `load_mailboxes` holds it, so this is the one fetch out.
+            let loading = (page == 0).then(|| locked(&self.loading_mailboxes));
+            let boxes = loading.as_ref().map(|_| {
+                let writes = self.writes.load(Ordering::SeqCst);
+                let generation = self.mailbox_fetch_started();
+                let call = batch.add("Mailbox/get", mailbox_query(&account));
+                (call, generation, writes)
             });
             let answers = self.call(&batch)?;
+            pages += 1;
             let feed = match answers.of(&changed, "Email/changes") {
                 Ok(feed) => feed,
                 Err(error) if refused_for(&error, "cannotCalculateChanges") => {
@@ -350,15 +394,16 @@ impl Client {
                     index.forget(id);
                 }
             }
-            if let Some(boxes) = boxes {
-                let state = answers
-                    .of(&boxes, "Mailbox/get")?
-                    .get("state")
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string);
-                boxes_changed = state != self.mailbox_state.lock().unwrap().clone();
-                *self.mailbox_state.lock().unwrap() = state;
+            if let Some((boxes, generation, writes)) = boxes {
+                let answer = answers.of(&boxes, "Mailbox/get")?;
+                // This is a complete listing, including changes to names and roles.
+                // Keep it for hydrating changed threads unless a concurrent mutation
+                // invalidated this generation while the request was in flight.
+                let read = Arc::new(Mailboxes::from_answer(answer));
+                self.keep_mailboxes(generation, &read);
+                fetched = Some((generation, writes, read));
             }
+            drop(loading);
             since = feed
                 .get("newState")
                 .and_then(|s| s.as_str())
@@ -368,14 +413,29 @@ impl Client {
                 break;
             }
         }
-        if boxes_changed {
-            self.forget_mailboxes();
+        // One page: the counts are as of `latest`. More: they are older than it.
+        if pages == 1
+            && let Some((generation, writes, mailboxes)) = fetched
+            && self.mailbox_generation.load(Ordering::SeqCst) == generation
+        {
+            *self.watch.synced_counts.lock().unwrap() = Some(SyncedCounts {
+                mailboxes,
+                generation,
+                writes,
+                at: Instant::now(),
+            });
         }
         // Once: new in the inbox too, it is the inbox's.
         let inbox = &changes.new_unread_inbox;
         changes.new_unread_elsewhere.retain(|t| !inbox.contains(t));
         self.save_index();
         changes.latest = since;
+        if !changes.new_unread_inbox.is_empty() {
+            self.watch.inbox_arrived(&changes.latest);
+        }
         Ok(changes)
     }
 }
+
+#[cfg(test)]
+mod tests;

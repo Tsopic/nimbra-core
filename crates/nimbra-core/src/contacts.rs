@@ -590,6 +590,17 @@ pub fn wrap_sharing<P: Provider + 'static>(inner: P, contacts: Arc<Contacts>) ->
 
 impl<P: Provider> Learning<P> {
     /// Learns from list rows: each message's people, but not a draft's (it was not sent).
+    fn learn_summaries(&self, rows: &[Option<Summary>]) {
+        let learnt: Vec<Summary> = rows
+            .iter()
+            .flatten()
+            .filter(|row| !row.labels.iter().any(|l| l == "SPAM"))
+            .cloned()
+            .collect();
+        if !learnt.is_empty() {
+            self.rows(&learnt);
+        }
+    }
     fn rows(&self, rows: &[Summary]) {
         let mets: Vec<Met> = rows
             .iter()
@@ -646,6 +657,30 @@ impl<P: Provider> Provider for Learning<P> {
     fn wait_for_change(&self, timeout: Duration) -> bool {
         self.inner.wait_for_change(timeout)
     }
+    fn push_status(&self) -> Option<mail::PushStatus> {
+        self.inner.push_status()
+    }
+    /// Last successful account change check in this session.
+    fn last_sync(&self) -> Option<std::time::SystemTime> {
+        self.inner.last_sync()
+    }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        self.inner.as_jmap()
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        self.inner.jmap_capabilities()
+    }
+    fn collaboration_generation(&self) -> u64 {
+        self.inner.collaboration_generation()
+    }
+    fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        let messages = self.inner.prefetch_thread(id, bytes)?;
+        if let Some(messages) = &messages {
+            self.contacts.learn(&thread_mets(messages));
+        }
+        Ok(messages)
+    }
     fn threads_page(
         &self,
         view: View,
@@ -689,15 +724,28 @@ impl<P: Provider> Provider for Learning<P> {
     }
     fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
         let rows = self.inner.summaries(ids, recipient)?;
-        let learnt: Vec<Summary> = rows
-            .iter()
-            .flatten()
-            .filter(|row| !row.labels.iter().any(|l| l == "SPAM"))
-            .cloned()
-            .collect();
-        if !learnt.is_empty() {
-            self.rows(&learnt);
+        self.learn_summaries(&rows);
+        Ok(rows)
+    }
+    fn thread_progressive(
+        &self,
+        id: &str,
+        first: usize,
+        on_batch: &mut dyn FnMut(&[Message]) -> std::ops::ControlFlow<()>,
+    ) -> Result<Option<Vec<Message>>> {
+        let messages = self.inner.thread_progressive(id, first, on_batch)?;
+        if let Some(messages) = &messages {
+            self.contacts.learn(&thread_mets(messages));
         }
+        Ok(messages)
+    }
+    fn sync_summaries(
+        &self,
+        ids: &[String],
+        recipients: &mut HashMap<String, (String, String)>,
+    ) -> Result<Vec<Option<Summary>>> {
+        let rows = self.inner.sync_summaries(ids, recipients)?;
+        self.learn_summaries(&rows);
         Ok(rows)
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
@@ -739,6 +787,15 @@ impl<P: Provider> Provider for Learning<P> {
     }
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.inner.send_saved_draft(id)
+    }
+    fn schedule_saved_draft(&self, id: &str, at_ms: i64) -> Result<bool> {
+        self.inner.schedule_saved_draft(id, at_ms)
+    }
+    fn scheduled_delivery(&self, id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        self.inner.scheduled_delivery(id)
+    }
+    fn cancel_scheduled_draft(&self, id: &str) -> Result<bool> {
+        self.inner.cancel_scheduled_draft(id)
     }
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.inner.delete_draft(id)
@@ -792,6 +849,9 @@ impl<P: Provider> Provider for Learning<P> {
     }
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
         self.inner.counts(label_ids)
+    }
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        self.inner.count_clock()
     }
     fn unread_elsewhere(&self) -> Result<u32> {
         self.inner.unread_elsewhere()

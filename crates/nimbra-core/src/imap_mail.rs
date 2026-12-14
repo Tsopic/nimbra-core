@@ -71,6 +71,9 @@ const HEDGE_AFTER: Duration = Duration::from_secs(10);
 const MAX_LABEL_FOLDERS: usize = 60;
 /// The newest matches of a search taken from each folder.
 const SEARCH_MATCHES: usize = 200;
+/// The most replies to an old thread found in Sent or Drafts below what they are indexed
+/// back to, each time the thread is opened (`Client::older_replies`).
+const OLDER_REPLIES: usize = 50;
 /// How long a search's total stands for its count (`SearchTotals`).
 const SEARCH_TOTAL_FRESH: Duration = Duration::from_secs(2 * 60);
 /// The connections a search uses side by side: the account's own, and spare ones kept
@@ -261,7 +264,8 @@ struct Indexed {
     uid_validity: u32,
     /// The UID the next message will get: anything at or over it is new.
     uid_next: u32,
-    /// The oldest UID indexed; everything from it up is.
+    /// The oldest UID indexed; everything from it up is. Below it are only the replies an
+    /// old thread found when it was opened (`Client::older_replies`).
     oldest: u32,
     /// Indexed back to its first message.
     complete: bool,
@@ -277,6 +281,181 @@ struct Indexed {
     /// launch does not look at every folder again at once. (None in an index saved before.)
     #[serde(default)]
     synced: Option<u64>,
+}
+
+impl Indexed {
+    /// Indexed back to its first message.
+    fn whole(&self) -> bool {
+        self.complete || self.oldest <= 1
+    }
+
+    /// The date of the oldest message indexed from `oldest` up (replies found below it
+    /// aside): the folder may hold older mail not indexed yet. None when none is.
+    fn edge_ms(&self) -> Option<i64> {
+        self.messages
+            .range(self.oldest..)
+            .map(|(_, entry)| entry.timestamp_ms)
+            .min()
+    }
+
+    /// The UIDs a look at the folder asks about, for their flags and whether they went:
+    /// everything from `oldest` up, and the replies found below it (`older_replies`), which
+    /// would otherwise be taken for gone. Those are at most `UIDS_AT_ONCE` (`cap_below`),
+    /// so the set stays one short command.
+    fn looked_at(&self) -> String {
+        let below: Vec<u32> = self
+            .messages
+            .range(..self.oldest)
+            .map(|(uid, _)| *uid)
+            .collect();
+        if below.is_empty() {
+            format!("{}:*", self.oldest)
+        } else {
+            format!("{},{}:*", uid_set(&below), self.oldest)
+        }
+    }
+
+    /// Keeps at most `most` of the replies found below `oldest`: those of the thread just
+    /// searched (`keep`) last of all, the others' oldest (lowest UID) first. The threads
+    /// whose replies were taken out, other than `keep`, to be searched again when opened.
+    fn cap_below(&mut self, most: usize, keep: &str) -> HashSet<String> {
+        let mut below: Vec<(bool, u32)> = self
+            .messages
+            .range(..self.oldest)
+            .map(|(uid, entry)| (entry.thread == keep, *uid))
+            .collect();
+        below.sort_unstable();
+        let over = below.len().saturating_sub(most);
+        below[..over]
+            .iter()
+            .filter_map(|(_, uid)| self.messages.remove(uid))
+            .map(|entry| entry.thread)
+            .filter(|thread| thread != keep)
+            .collect()
+    }
+
+    /// Whether replies to a thread whose oldest message we have is from `first_ms` may be
+    /// here but not indexed: the folder is not indexed whole, nor back to that date.
+    fn behind(&self, first_ms: i64) -> bool {
+        !self.whole() && self.edge_ms().is_none_or(|edge| first_ms < edge)
+    }
+}
+
+/// Whether opening a thread searches Sent and Drafts for its old replies (`older_replies`):
+/// not on Gmail's servers, whose All Mail has them and is what lists, nor for the
+/// background fill, which indexes Sent as it lists All Mail. `gmail_way` is whether the
+/// account reads Gmail's All Mail (`Client::gmail_way`).
+fn searches_replies(gmail_way: bool, priority: crate::quota::Priority) -> bool {
+    !gmail_way && priority != crate::quota::Priority::Background
+}
+
+/// The searches `older_replies` made, by thread, folder, UIDVALIDITY and the oldest UID
+/// indexed then: one is not made again until the folder's index moves. Memory only.
+#[derive(Debug, Default)]
+struct RepliesSearched {
+    made: HashSet<(String, String, u32, u32)>,
+}
+
+/// The most searches `RepliesSearched` remembers before it starts again.
+const SEARCHES_KEPT: usize = 10_000;
+
+impl RepliesSearched {
+    /// Whether this search was not made yet; it is remembered as made.
+    fn first(&mut self, thread: &str, folder: &str, validity: u32, oldest: u32) -> bool {
+        if self.made.len() >= SEARCHES_KEPT {
+            self.made.clear();
+        }
+        self.made
+            .insert((thread.to_string(), folder.to_string(), validity, oldest))
+    }
+
+    /// Forgets the search made for a thread in a folder (it was cut short), to make it again.
+    fn forget_in(&mut self, thread: &str, folder: &str) {
+        self.made.retain(|(t, f, ..)| !(t == thread && f == folder));
+    }
+
+    /// Forgets the searches made for these threads (their replies were taken out).
+    fn forget(&mut self, threads: &HashSet<String>) {
+        self.made.retain(|(thread, ..)| !threads.contains(thread));
+    }
+}
+
+/// The threads that messages just `found` join with a message not indexed before: those
+/// with messages among `indexed`, when the one found is not another copy of one of them
+/// (Gmail's All Mail beside the inbox, a message in two folders). Their rows count more.
+fn joined<'a>(found: &[(u32, Entry)], indexed: impl Iterator<Item = &'a Entry>) -> HashSet<String> {
+    let wanted: HashSet<&str> = found.iter().map(|(_, e)| e.thread.as_str()).collect();
+    let mut known: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for entry in indexed {
+        if wanted.contains(entry.thread.as_str()) {
+            known
+                .entry(entry.thread.as_str())
+                .or_default()
+                .insert(entry.message_id.as_str());
+        }
+    }
+    found
+        .iter()
+        .filter(|(_, e)| {
+            known
+                .get(e.thread.as_str())
+                .is_some_and(|ids| !ids.contains(e.message_id.as_str()))
+        })
+        .map(|(_, e)| e.thread.clone())
+        .collect()
+}
+
+/// How far back a list may go (`listed`): the newest of the dates the folders shown are
+/// indexed back to (`Indexed::edge_ms`), each `(whole, edge)`, among those not indexed
+/// whole; one with nothing indexed holds every row back. A row older than it may lack
+/// messages (your replies in Sent) or sort among rows not indexed yet. None when every
+/// folder is whole.
+fn horizon(edges: &[(bool, Option<i64>)]) -> Option<i64> {
+    edges
+        .iter()
+        .filter(|(whole, _)| !whole)
+        .map(|(_, edge)| edge.unwrap_or(i64::MAX))
+        .max()
+}
+
+/// The rows no older than the `horizon` of the folders' `edges`. A row at the horizon's
+/// very time stays: a message found later at that time, sorting above a page's cursor, is
+/// told by the feed (`extend_folder`), and holding such rows back would index a folder
+/// of messages of one date (an import) whole before its first page.
+fn settled(rows: Vec<Summary>, edges: &[(bool, Option<i64>)]) -> Vec<Summary> {
+    let Some(horizon) = horizon(edges) else {
+        return rows;
+    };
+    rows.into_iter()
+        .filter(|row| row.timestamp_ms >= horizon)
+        .collect()
+}
+
+/// Whether a pass of `listed` moved anything, for the rows to be made again: a folder
+/// indexed further back (`extended`), or one's edge or wholeness changed, as when the
+/// last look finds it has no more (`extend_folder` says false then, though the horizon
+/// moved). Nothing moved means every folder extended is whole, so `listed` never spins.
+fn progressed(
+    extended: bool,
+    before: &[(bool, Option<i64>)],
+    after: &[(bool, Option<i64>)],
+) -> bool {
+    extended || before != after
+}
+
+/// The folders (by place in `edges`) `listed` extends in one pass, for rows down to
+/// `target`, the time of the row a page needs last were every folder indexed that far
+/// (none when fewer rows are indexed at all): every one not indexed whole that is not
+/// back to it yet. Never none while the horizon holds back a row the page needs.
+fn to_extend(edges: &[(bool, Option<i64>)], target: Option<i64>) -> Vec<usize> {
+    edges
+        .iter()
+        .enumerate()
+        .filter(|(_, (whole, edge))| {
+            !whole && target.is_none_or(|target| edge.unwrap_or(i64::MAX) > target)
+        })
+        .map(|(at, _)| at)
+        .collect()
 }
 
 /// The index and the change feed, kept in the account's store.
@@ -920,6 +1099,36 @@ pub struct Client {
     /// The user's own folders are looked at each time for new mail too, not only every
     /// `SLOW_SYNC` (`Provider::watch_elsewhere`): mail filed there notifies.
     elsewhere: std::sync::atomic::AtomicBool,
+    /// When each label was last counted (`Provider::count_clock`).
+    clock: crate::listing::CountClock,
+    /// The log already said Gmail's All Mail is not shown in IMAP (`unread_elsewhere`).
+    no_all_mail_said: std::sync::atomic::AtomicBool,
+    /// The last count of Gmail's unread outside the inbox without All Mail
+    /// (`gmail_elsewhere_by_folder`), which is not counted again until due.
+    elsewhere_kept: Mutex<ElsewhereKept>,
+    /// The searches for old threads' replies made (`older_replies`).
+    replies_searched: Mutex<RepliesSearched>,
+}
+
+/// A count of the unread outside the inbox, kept so that the next ones return it until it
+/// is due again: never counted on this connection, the change feed moved since (`seq`, the
+/// index's change log), or older than `listing::COUNT_EVERY`.
+#[derive(Debug, Default)]
+struct ElsewhereKept {
+    /// When it was counted, the change log's point then, and the count.
+    last: Option<(Instant, u64, u32)>,
+}
+
+impl ElsewhereKept {
+    /// The kept count, while it is not due at `now`, with the change log at `seq`.
+    fn fresh(&self, now: Instant, seq: u64, every: Duration) -> Option<u32> {
+        let (at, at_seq, unread) = self.last?;
+        (seq == at_seq && now.saturating_duration_since(at) < every).then_some(unread)
+    }
+
+    fn keep(&mut self, at: Instant, seq: u64, unread: u32) {
+        self.last = Some((at, seq, unread));
+    }
 }
 
 /// How many messages the last few searches found in all the folders they looked in
@@ -1083,6 +1292,10 @@ impl Client {
             watch: Arc::default(),
             inbox_heard: Mutex::new(None),
             elsewhere: std::sync::atomic::AtomicBool::new(false),
+            clock: crate::listing::CountClock::default(),
+            no_all_mail_said: std::sync::atomic::AtomicBool::new(false),
+            elsewhere_kept: Mutex::default(),
+            replies_searched: Mutex::default(),
         }
     }
 
@@ -1445,7 +1658,7 @@ impl Client {
                 }
             }
             if known.oldest > 0 && !known.messages.is_empty() {
-                let range = format!("{}:*", known.oldest);
+                let range = known.looked_at();
                 // On Gmail's servers a label added or taken off is a change too.
                 let flags = if self.servers.is_gmail() {
                     "(UID FLAGS X-GM-LABELS)"
@@ -1685,19 +1898,33 @@ impl Client {
         }
         Self::select(connection, &folder.name)?;
         let (uids, whole) = uids_before(&mut connection.session, known.oldest, MORE)?;
+        // What was indexed reached back to this date. A message found now that is newer
+        // (moved or imported: an old UID's slot, a later date) sorts among rows already
+        // listed, above where paging has got to: the feed says so, so the lists and the
+        // apps' stores take it in rather than miss it; one of that very time too, which may
+        // sort above a page's cursor (`settled`). So does one joining a thread already
+        // indexed (your old reply to it in Sent): its row counts one more message.
+        let reached = known.edge_ms();
         known.complete = whole;
         if let Some(first) = uids.first() {
             known.oldest = *first;
         }
         let rows = self.fetch_rows(connection, &folder.name, &uids)?;
-        // What was indexed reached back to this date. A message found now that is newer
-        // (moved or imported: an old UID's slot, a later date) sorts among rows already
-        // listed, above where paging has got to: the feed says so, so the lists and the
-        // apps' stores take it in rather than miss it.
-        let reached = known.messages.values().map(|e| e.timestamp_ms).min();
         let mut state = self.state.lock().unwrap();
+        let mut noted = joined(
+            &rows,
+            state
+                .folders
+                .values()
+                .flat_map(|other| other.messages.values()),
+        );
+        for thread in &noted {
+            state.note(thread, Arrival::No);
+        }
         for (uid, entry) in rows {
-            if reached.is_some_and(|reached| entry.timestamp_ms > reached) {
+            if reached.is_some_and(|reached| entry.timestamp_ms >= reached)
+                && noted.insert(entry.thread.clone())
+            {
                 state.note(&entry.thread, Arrival::No);
             }
             known.messages.insert(uid, entry);
@@ -1924,7 +2151,14 @@ impl Client {
                 .filter(|f| Some(f.label().as_str()) == label_id)
                 .cloned()
                 .collect(),
-            View::Starred | View::AllMail | View::Search => capped(
+            // Every folder: the background fill keeps All Mail, so nothing is left out of
+            // the mail kept on the device, however many folders there are.
+            View::AllMail => folders
+                .iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
+                .cloned()
+                .collect(),
+            View::Starred | View::Search => capped(
                 &folders
                     .iter()
                     .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
@@ -1991,6 +2225,200 @@ impl Client {
     fn files_mail(&self, folder: &Folder) -> bool {
         folder.role == Role::Label
             && !crate::blocking::is_label(&self.hierarchy.lock().unwrap().path(&folder.name))
+    }
+
+    /// Finds the replies to an old thread that Sent and Drafts (`folders`) are not indexed
+    /// back to, and indexes them: a folder is searched below its oldest UID indexed when the
+    /// thread's oldest message we have (`copies`) is older than it is indexed back to
+    /// (`Indexed::behind`), once while its index stays as it is (`RepliesSearched`). The
+    /// server is asked for the messages naming the thread's root (References, In-Reply-To,
+    /// Message-ID), at most `OLDER_REPLIES` a folder; those that are in the thread stay, and
+    /// the thread goes in the feed, for its row to count them. Whether any was found.
+    ///
+    /// Only an extra: a search the server refuses is passed over (and not made again while
+    /// the index stays), and the thread opens with what the index has. One cut short by the
+    /// connection (a timeout) leaves it mid-reply: it is opened again, and the search is
+    /// made at the next open. Only when it cannot be opened again is that the error.
+    fn older_replies(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+        thread: &str,
+        copies: &[(Folder, u32, Entry)],
+    ) -> Result<bool> {
+        let Some(first) = copies.iter().map(|(_, _, e)| e.timestamp_ms).min() else {
+            return Ok(false);
+        };
+        let behind: Vec<&Folder> = {
+            let state = self.state.lock().unwrap();
+            folders
+                .iter()
+                .filter(|folder| {
+                    state
+                        .folders
+                        .get(&folder.name)
+                        .is_some_and(|known| known.behind(first))
+                })
+                .collect()
+        };
+        if behind.is_empty() {
+            return Ok(false);
+        }
+        let mut found = false;
+        let mut root = None;
+        for folder in behind {
+            let Err(error) = self
+                .replies_in(connection, folder, thread, copies, &mut root)
+                .map(|any| found |= any)
+            else {
+                continue;
+            };
+            // Never the error itself: it may repeat the search, a Message-ID.
+            eprintln!(
+                "nimbra: a search of {} for an old conversation's replies failed, \
+                 so it was passed over",
+                folder_kind(folder)
+            );
+            if broken(&error) {
+                self.replies_searched
+                    .lock()
+                    .unwrap()
+                    .forget_in(thread, &folder.name);
+                match self.open() {
+                    Ok(fresh) => *connection = fresh,
+                    Err(_) => return Err(error),
+                }
+            }
+            break;
+        }
+        Ok(found)
+    }
+
+    /// `older_replies` in one folder. `root` is the thread's root, quoted, once read.
+    fn replies_in(
+        &self,
+        connection: &mut Connection,
+        folder: &Folder,
+        thread: &str,
+        copies: &[(Folder, u32, Entry)],
+        root: &mut Option<Option<String>>,
+    ) -> Result<bool> {
+        let lock = self.folder_lock(&folder.name);
+        let _indexing = lock.lock().unwrap();
+        let Some(known) = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if known.whole() {
+            return Ok(false);
+        }
+        let first = self.replies_searched.lock().unwrap().first(
+            thread,
+            &folder.name,
+            known.uid_validity,
+            known.oldest,
+        );
+        if !first {
+            return Ok(false);
+        }
+        if root.is_none() {
+            let read = self.thread_root(connection, thread, copies)?;
+            *root = Some(read.map(|r| quote(&r)).transpose()?);
+        }
+        let Some(Some(root)) = root.as_ref() else {
+            return Ok(false);
+        };
+        Self::select(connection, &folder.name)?;
+        if connection.validity != known.uid_validity {
+            return Ok(false);
+        }
+        let mut uids: Vec<u32> = connection
+            .session
+            .uid_search(format!(
+                "UID 1:{} OR HEADER References {root} \
+                 OR HEADER In-Reply-To {root} HEADER Message-ID {root}",
+                known.oldest - 1
+            ))?
+            .into_iter()
+            .filter(|uid| *uid < known.oldest && !known.messages.contains_key(uid))
+            .collect();
+        uids.sort_unstable();
+        let uids = uids.split_off(uids.len().saturating_sub(OLDER_REPLIES));
+        let rows: Vec<(u32, Entry)> = self
+            .fetch_rows(connection, &folder.name, &uids)?
+            .into_iter()
+            .filter(|(_, entry)| entry.thread == thread)
+            .collect();
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(known) = state
+            .folders
+            .get_mut(&folder.name)
+            .filter(|known| known.uid_validity == connection.validity)
+        else {
+            return Ok(false);
+        };
+        known.messages.extend(rows);
+        // Other threads' replies found before go when there are too many to look at in one
+        // command: those threads find them again when opened.
+        let dropped = known.cap_below(UIDS_AT_ONCE, thread);
+        self.replies_searched.lock().unwrap().forget(&dropped);
+        for other in &dropped {
+            state.note(other, Arrival::No);
+        }
+        state.note(thread, Arrival::No);
+        Ok(true)
+    }
+
+    /// The Message-ID a thread is named after (`thread_id_for`): a copy's own, when it is
+    /// the first message, else read from the References and In-Reply-To of its oldest copy.
+    /// None when it cannot be had, or is not a Message-ID (it is searched for).
+    fn thread_root(
+        &self,
+        connection: &mut Connection,
+        thread: &str,
+        copies: &[(Folder, u32, Entry)],
+    ) -> Result<Option<String>> {
+        if let Some((_, _, entry)) = copies
+            .iter()
+            .find(|(_, _, entry)| thread_id(&entry.message_id) == thread)
+        {
+            let root = entry.message_id.trim();
+            return Ok(crate::mail::is_message_id(root).then(|| root.to_string()));
+        }
+        let Some((folder, uid, _)) = copies.iter().min_by_key(|(_, _, entry)| entry.timestamp_ms)
+        else {
+            return Ok(None);
+        };
+        Self::select(connection, &folder.name)?;
+        let fetched = connection.session.uid_fetch(
+            uid.to_string(),
+            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES IN-REPLY-TO)])",
+        )?;
+        let Some(headers) = fetched
+            .iter()
+            .find(|fetch| fetch.uid == Some(*uid))
+            .and_then(|fetch| crate::mime::headers(fetch.header()?))
+        else {
+            return Ok(None);
+        };
+        let root = headers
+            .references
+            .first()
+            .map(String::as_str)
+            .or(headers.in_reply_to.as_deref())
+            .unwrap_or(&headers.message_id)
+            .trim()
+            .to_string();
+        Ok((thread_id(&root) == thread && crate::mail::is_message_id(&root)).then_some(root))
     }
 
     /// The thread a message in the index is in.
@@ -2095,17 +2523,25 @@ impl Client {
         Ok(wanted)
     }
 
-    /// The rows of a mailbox, enough of them for `needed`: older messages are indexed
-    /// until there are, or the folders have no more.
+    /// The rows of a mailbox after `after` (`row_key`; from the top without one), enough of
+    /// them for `needed`: older messages are indexed until there are, or the folders have no
+    /// more. None older than the folders shown are all indexed back to (`horizon`): a folder
+    /// indexed further back (an archive) would otherwise page past what another (Sent) has,
+    /// and list its rows without your replies, or before rows of the other's not found yet.
     fn listed(
         &self,
         connection: &mut Connection,
         view: View,
         label_id: Option<&str>,
+        after: Option<(i64, &str)>,
         needed: usize,
     ) -> Result<Vec<Summary>> {
         if view == View::Search {
-            return self.search(connection, label_id.unwrap_or_default());
+            let rows = self.search(connection, label_id.unwrap_or_default())?;
+            return Ok(rows
+                .into_iter()
+                .filter(|row| after.is_none_or(|after| row_key(row) < after))
+                .collect());
         }
         let shown = self.view_folders(connection, view, label_id)?;
         if shown.is_empty() {
@@ -2118,20 +2554,42 @@ impl Client {
         // none holds up the page (each is a few round trips, a large account has dozens).
         self.ensure_indexed(connection, &shown)?;
         let recipient = matches!(view, View::Sent | View::Drafts);
+        let edges_now = || -> Vec<(bool, Option<i64>)> {
+            let state = self.state.lock().unwrap();
+            shown
+                .iter()
+                .map(|folder| {
+                    state
+                        .folders
+                        .get(&folder.name)
+                        .map_or((false, None), |known| (known.whole(), known.edge_ms()))
+                })
+                .collect()
+        };
         loop {
+            let edges = edges_now();
             let rows: Vec<Summary> = self
                 .rows(&all, recipient)
                 .into_iter()
                 .filter(|row| self.in_view(row, view, label_id, &shown))
+                .filter(|row| after.is_none_or(|after| row_key(row) < after))
                 .collect();
-            if rows.len() >= needed {
+            // The time of the row the page needs last, were every folder indexed that far.
+            let target = rows
+                .get(needed.saturating_sub(1))
+                .map(|row| row.timestamp_ms);
+            let rows = settled(rows, &edges);
+            if rows.len() >= needed || horizon(&edges).is_none() {
                 return Ok(rows);
             }
+            // The folders the list waits for, each once in a pass, then the rows again: each
+            // indexes further back, or is found to have no more (whole), so the horizon moves
+            // on. Nothing moved: every one is whole, and the rows are all there are.
             let mut more = false;
-            for folder in &shown {
-                more |= self.extend_folder(connection, folder)?;
+            for at in to_extend(&edges, target) {
+                more |= self.extend_folder(connection, &shown[at])?;
             }
-            if !more {
+            if !progressed(more, &edges, &edges_now()) {
                 return Ok(rows);
             }
         }
@@ -2152,24 +2610,12 @@ impl Client {
     ) -> Result<Vec<Summary>> {
         match from {
             PageFrom::Offset(offset) => Ok(self
-                .listed(connection, view, label_id, offset + needed)?
+                .listed(connection, view, label_id, None, offset + needed)?
                 .into_iter()
                 .skip(*offset)
                 .collect()),
-            PageFrom::After(after) => {
-                let mut asked = needed;
-                loop {
-                    let rows = self.listed(connection, view, label_id, asked)?;
-                    let reached = rows.len() < asked;
-                    let past: Vec<Summary> = rows
-                        .into_iter()
-                        .filter(|row| row_key(row) < (after.0, after.1.as_str()))
-                        .collect();
-                    if past.len() >= needed || reached {
-                        return Ok(past.into_iter().take(needed).collect());
-                    }
-                    asked += needed;
-                }
+            PageFrom::After((at, id)) => {
+                self.listed(connection, view, label_id, Some((*at, id.as_str())), needed)
             }
         }
     }
@@ -3522,7 +3968,7 @@ impl Provider for Client {
         count: usize,
     ) -> Result<Option<String>> {
         let rows = self.with(true, |connection| {
-            self.listed(connection, view, label_id, count + 1)
+            self.listed(connection, view, label_id, None, count + 1)
         })?;
         Ok((rows.len() > count).then(|| PageFrom::after(&rows[count - 1])))
     }
@@ -3621,14 +4067,24 @@ impl Provider for Client {
         if !is_thread_id(id) {
             bail!("unexpected thread id");
         }
-        let copies = self.with_free(|connection| {
+        let (copies, found) = self.with_free(|connection| {
             // A thread's replies are in Sent and Drafts, which the first page did not wait
             // for: indexed now when the feed has not yet.
             let folders = self.folders(connection)?;
             let replies: Vec<Folder> = first_folders(&[], &folders);
             self.ensure_indexed(connection, &replies)?;
-            Ok(self.copies_in(&folders, id))
+            let copies = self.copies_in(&folders, id);
+            // An old thread's replies may be older than Sent and Drafts are indexed back to.
+            let searches =
+                searches_replies(self.gmail_way(&folders).is_some(), crate::quota::current());
+            if searches && self.older_replies(connection, &replies, id, &copies)? {
+                return Ok((self.copies_in(&folders, id), true));
+            }
+            Ok((copies, false))
         })?;
+        if found {
+            self.save();
+        }
         // The account's own copies: any copy of them is in Sent or Drafts (Gmail's
         // `[Gmail]/Sent Mail` too, as a message is in every mailbox it is labelled with).
         let own: HashSet<String> = copies
@@ -4048,22 +4504,23 @@ impl Provider for Client {
         self.relabel_all(&items)
     }
 
+    /// Each folder's STATUS (MESSAGES UNSEEN), one folder at a time (`folder_by_folder`):
+    /// a request someone is waiting for goes between two.
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
-        let result = self.with(true, |connection| {
-            let folders = self.folders(connection)?;
-            let mut counts = HashMap::new();
-            for id in label_ids {
-                let Some(folder) = folders.iter().find(|f| &f.label() == id) else {
-                    continue;
-                };
-                if connection.selected.as_deref() == Some(folder.name.as_str()) {
-                    // STATUS is not for the selected folder (RFC 3501).
-                    connection.selected = None;
-                    let _ = connection.session.close();
-                }
-                let Ok(status) = connection.session.status(&folder.name, "(MESSAGES UNSEEN)")
-                else {
-                    continue;
+        let Ok(folders) = self.with(true, |connection| self.folders(connection)) else {
+            return HashMap::new();
+        };
+        let asked: Vec<(&String, &Folder)> = label_ids
+            .iter()
+            .filter_map(|id| Some((id, folders.iter().find(|f| &f.label() == id)?)))
+            .collect();
+        let mut counts = HashMap::new();
+        self.folder_by_folder(
+            asked.iter().map(|(_, folder)| *folder),
+            "(MESSAGES UNSEEN)",
+            |folder, status| {
+                let Some((id, _)) = asked.iter().find(|(_, f)| f.name == folder.name) else {
+                    return;
                 };
                 let counted = match status.unseen.unwrap_or(0) {
                     _ if folder.role == Role::Drafts => (0, status.exists),
@@ -4076,70 +4533,182 @@ impl Provider for Client {
                         0,
                     ),
                 };
-                counts.insert(id.clone(), counted);
-            }
-            Ok(counts)
-        });
-        result.unwrap_or_default()
+                counts.insert((*id).clone(), counted);
+            },
+        );
+        self.clock.counted(counts.keys());
+        counts
+    }
+
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        Some(&self.clock)
     }
 
     /// The user's own folders' unread (STATUS UNSEEN, as threads where they are indexed):
     /// a message is in one folder, so none is counted twice. The inbox, Sent, Drafts, Trash,
     /// Junk and Archive are not the user's own, and Blocked's mail is put away. On Gmail's
     /// servers a message is in the folder of each of its labels, so there it is one search
-    /// of All Mail instead.
+    /// of All Mail instead; without All Mail (unticked in Gmail's "Show in IMAP"), the same
+    /// search in each label's folder (`gmail_elsewhere_by_folder`). One folder at a time:
+    /// a request someone is waiting for goes between two.
     fn unread_elsewhere(&self) -> Result<u32> {
-        self.with(true, |connection| {
-            if self.servers.is_gmail() {
-                let Some(all) = self.folder(connection, Role::All)? else {
-                    return Ok(0);
-                };
-                let hierarchy = self.hierarchy.lock().unwrap().clone();
-                let names: Vec<String> = self
-                    .folders(connection)?
-                    .iter()
-                    .filter(|f| f.role == Role::Label)
-                    .map(|f| hierarchy.path(&f.name))
-                    .filter(|name| crate::blocking::is_label(name))
-                    .collect();
-                let query = crate::gmail::elsewhere_query(names.iter().map(String::as_str));
-                let criteria = gmail_search(&query)?;
-                let uids = Self::search_uids(connection, &all, &criteria)?;
-                return Ok(threads_of(&uids, |uid| self.thread_of(&all.name, uid)));
-            }
-            let folders = self.folders(connection)?;
-            let hierarchy = self.hierarchy.lock().unwrap().clone();
-            // The Blocked folder's mail is put away: never counted.
-            let own = folders
+        let (folders, hierarchy) = self.with(true, |connection| {
+            Ok((
+                self.folders(connection)?,
+                self.hierarchy.lock().unwrap().clone(),
+            ))
+        })?;
+        let own = own_folders(&folders, &hierarchy);
+        if self.servers.is_gmail() {
+            let blocked: Vec<String> = folders
                 .iter()
                 .filter(|f| f.role == Role::Label)
-                .filter(|f| !crate::blocking::is_label(&hierarchy.path(&f.name)));
-            let mut unread = 0u32;
-            for folder in own {
+                .map(|f| hierarchy.path(&f.name))
+                .filter(|name| crate::blocking::is_label(name))
+                .collect();
+            let query = crate::gmail::elsewhere_query(blocked.iter().map(String::as_str));
+            let criteria = gmail_search(&query)?;
+            if let Some(all) = folders.iter().find(|f| f.role == Role::All) {
+                return self.with(true, |connection| {
+                    let uids = Self::search_uids(connection, all, &criteria)?;
+                    Ok(threads_of(&uids, |uid| self.thread_of(&all.name, uid)))
+                });
+            }
+            if !self
+                .no_all_mail_said
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                eprintln!(
+                    "nimbra: All Mail not shown in IMAP; counting each label's folder instead"
+                );
+            }
+            // Every label's folder is selected and searched: only when due, else the last.
+            let (now, seq) = (Instant::now(), self.state.lock().unwrap().seq);
+            let kept =
+                self.elsewhere_kept
+                    .lock()
+                    .unwrap()
+                    .fresh(now, seq, crate::listing::COUNT_EVERY);
+            if let Some(unread) = kept {
+                return Ok(unread);
+            }
+            let unread = self.gmail_elsewhere_by_folder(&own, &criteria)?;
+            self.elsewhere_kept.lock().unwrap().keep(now, seq, unread);
+            return Ok(unread);
+        }
+        let mut unread = 0u32;
+        self.folder_by_folder(own.iter().copied(), "(UNSEEN)", |folder, status| {
+            let unseen = status.unseen.unwrap_or(0);
+            if unseen > 0 {
+                let threads =
+                    unread_threads(self.state.lock().unwrap().folders.get(&folder.name), unseen);
+                unread = unread.saturating_add(threads);
+            }
+        });
+        Ok(unread)
+    }
+}
+
+impl Client {
+    /// STATUS `items` of each of `folders`, handed to `found` as it comes: each folder's on
+    /// the connection on its own (`with`), so a request someone is waiting for (the next
+    /// page, a change) goes between two folders rather than after all of them; opening a
+    /// message does not wait at all (`with_free`). A folder whose STATUS fails is left out;
+    /// a connection that fails stops it (what was found stays).
+    fn folder_by_folder<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a Folder>,
+        items: &str,
+        mut found: impl FnMut(&Folder, &::imap::types::Mailbox),
+    ) {
+        for folder in folders {
+            let status = self.with(true, |connection| {
                 if connection.selected.as_deref() == Some(folder.name.as_str()) {
                     // STATUS is not for the selected folder (RFC 3501).
                     connection.selected = None;
                     let _ = connection.session.close();
                 }
-                let Ok(status) = connection.session.status(&folder.name, "(UNSEEN)") else {
-                    continue;
-                };
-                let unseen = status.unseen.unwrap_or(0);
-                if unseen > 0 {
-                    let threads = unread_threads(
-                        self.state.lock().unwrap().folders.get(&folder.name),
-                        unseen,
-                    );
-                    unread = unread.saturating_add(threads);
+                match connection.session.status(&folder.name, items) {
+                    Ok(status) => Ok(Some(status)),
+                    Err(error) => {
+                        let error = anyhow::Error::new(error);
+                        if broken(&error) { Err(error) } else { Ok(None) }
+                    }
                 }
+            });
+            match status {
+                Ok(Some(status)) => found(folder, &status),
+                Ok(None) => {}
+                Err(_) => return,
             }
-            Ok(unread)
-        })
+            // Lets a request waiting for the connection take it first.
+            std::thread::yield_now();
+        }
+    }
+
+    /// Gmail's unread outside the inbox without All Mail: `criteria` (`elsewhere_query`)
+    /// searched in each of the user's label folders, one at a time (`folder_by_folder`'s
+    /// way), the threads found counted once where they are indexed (a thread with two
+    /// labels is in both folders). A message not indexed yet counts on its own, so one in
+    /// two labels' folders, not indexed in either, is counted twice. A folder whose search
+    /// fails is left out; a connection that fails stops the count.
+    fn gmail_elsewhere_by_folder(&self, own: &[&Folder], criteria: &str) -> Result<u32> {
+        let mut found: Vec<(&str, HashSet<u32>)> = Vec::new();
+        for folder in own {
+            let uids = self.with(true, |connection| {
+                match Self::search_uids(connection, folder, criteria) {
+                    Ok(uids) => Ok(Some(uids)),
+                    Err(error) if broken(&error) => Err(error),
+                    Err(_) => Ok(None),
+                }
+            })?;
+            if let Some(uids) = uids {
+                found.push((folder.name.as_str(), uids));
+            }
+            std::thread::yield_now();
+        }
+        Ok(threads_across(&found, |folder, uid| {
+            self.thread_of(folder, uid)
+        }))
     }
 }
 
 /// How many threads these messages are in: one each where the index knows its thread
 /// (`thread`), and a thread of its own for each message not indexed yet.
+/// The user's own folders, whose unread count outside the inbox (`unread_elsewhere`):
+/// those of no role, but Blocked, whose mail is put away and never counted.
+fn own_folders<'a>(folders: &'a [Folder], hierarchy: &Hierarchy) -> Vec<&'a Folder> {
+    folders
+        .iter()
+        .filter(|f| f.role == Role::Label)
+        .filter(|f| !crate::blocking::is_label(&hierarchy.path(&f.name)))
+        .collect()
+}
+
+/// The threads of the UIDs found in several folders (`found`: each folder's name and
+/// UIDs), each counted once however many folders hold it (`thread`: its thread where it
+/// is indexed); a UID not indexed counts on its own.
+fn threads_across(
+    found: &[(&str, HashSet<u32>)],
+    thread: impl Fn(&str, u32) -> Option<String>,
+) -> u32 {
+    let mut threads = HashSet::new();
+    let mut unknown = 0u32;
+    for (folder, uids) in found {
+        for &uid in uids {
+            match thread(folder, uid) {
+                Some(id) => {
+                    threads.insert(id);
+                }
+                None => unknown = unknown.saturating_add(1),
+            }
+        }
+    }
+    u32::try_from(threads.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(unknown)
+}
+
 fn threads_of(uids: &HashSet<u32>, thread: impl Fn(u32) -> Option<String>) -> u32 {
     let mut threads = HashSet::new();
     let mut unknown = 0u32;
@@ -6654,6 +7223,59 @@ mod tests {
     }
 
     #[test]
+    fn without_all_mail_the_folders_are_searched_again_only_when_due() {
+        let every = crate::listing::COUNT_EVERY;
+        let start = Instant::now();
+        let mut kept = ElsewhereKept::default();
+        // Never counted on this connection.
+        assert_eq!(kept.fresh(start, 7, every), None);
+        kept.keep(start, 7, 3);
+        // Soon after, the feed quiet: the last count, nothing searched.
+        assert_eq!(
+            kept.fresh(start + Duration::from_secs(60), 7, every),
+            Some(3)
+        );
+        // The feed brought changes: due.
+        assert_eq!(kept.fresh(start + Duration::from_secs(60), 8, every), None);
+        // Older than the window: due.
+        assert_eq!(kept.fresh(start + every, 7, every), None);
+    }
+
+    #[test]
+    fn without_all_mail_each_labels_folder_is_counted_and_a_thread_in_two_once() {
+        let folder = |name: &str, role: Role| Folder {
+            name: name.into(),
+            role,
+        };
+        let folders = [
+            folder("INBOX", Role::Inbox),
+            folder("[Gmail]/Sent Mail", Role::Sent),
+            folder("Work", Role::Label),
+            folder("Travel", Role::Label),
+            folder("Blocked", Role::Label),
+        ];
+        // The user's own folders, Blocked left out: what the fallback searches, in turn.
+        let own: Vec<&str> = own_folders(&folders, &Hierarchy::default())
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(own, ["Work", "Travel"]);
+        // The unread outside the inbox each search found: thread a is in both labels, so in
+        // both folders (by their own UIDs); b only in Work; UID 9 in Travel is not indexed.
+        let found = [
+            ("Work", HashSet::from([1, 2])),
+            ("Travel", HashSet::from([5, 9])),
+        ];
+        let thread = |folder: &str, uid: u32| match (folder, uid) {
+            ("Work", 1) | ("Travel", 5) => Some("a".to_string()),
+            ("Work", 2) => Some("b".to_string()),
+            _ => None,
+        };
+        assert_eq!(threads_across(&found, thread), 3);
+        assert_eq!(threads_across(&[], thread), 0);
+    }
+
+    #[test]
     fn gmails_servers_search_the_unread_elsewhere_in_gmails_own_words() {
         assert_eq!(
             gmail_search(&crate::gmail::elsewhere_query(["Blocked"])).unwrap(),
@@ -7350,6 +7972,232 @@ mod tests {
     }
 
     #[test]
+    fn the_horizon_is_the_newest_edge_of_the_folders_not_indexed_whole() {
+        assert_eq!(horizon(&[]), None);
+        assert_eq!(horizon(&[(true, Some(5)), (true, None)]), None);
+        // An archive indexed back to 2022 waits for Sent, indexed back to last month.
+        assert_eq!(
+            horizon(&[(false, Some(2022)), (false, Some(2026))]),
+            Some(2026)
+        );
+        // A whole folder holds nothing back, however recent its oldest message.
+        assert_eq!(
+            horizon(&[(false, Some(2022)), (true, Some(2026))]),
+            Some(2022)
+        );
+        // One with nothing indexed yet holds every row back.
+        assert_eq!(
+            horizon(&[(false, Some(2022)), (false, None)]),
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn a_list_never_goes_past_a_folder_not_indexed_that_far() {
+        let folder = Folder {
+            name: "Old".into(),
+            role: Role::Label,
+        };
+        let rows = || -> Vec<Summary> {
+            (1..=10)
+                .map(|at| {
+                    let e = entry(&format!("<m{at}@x>"), &format!("t{at:02}"), at * 100, true);
+                    summary(&e.thread, &[(&folder, &e)], false)
+                })
+                .collect()
+        };
+        let cases: [&[(bool, Option<i64>)]; 5] = [
+            &[(false, Some(450)), (false, Some(100))],
+            &[(false, Some(100)), (false, Some(450))],
+            &[(true, Some(900)), (false, Some(300))],
+            &[(false, None), (false, Some(100))],
+            &[(true, Some(900)), (true, Some(1000))],
+        ];
+        for edges in cases {
+            let kept = settled(rows(), edges);
+            for (whole, edge) in edges.iter() {
+                if !whole {
+                    let edge = edge.unwrap_or(i64::MAX);
+                    assert!(kept.iter().all(|r| r.timestamp_ms >= edge), "{edges:?}");
+                }
+            }
+            // Only those: every row at or after the horizon stays.
+            let expected = rows()
+                .iter()
+                .filter(|r| horizon(edges).is_none_or(|h| r.timestamp_ms >= h))
+                .count();
+            assert_eq!(kept.len(), expected, "{edges:?}");
+        }
+        assert_eq!(settled(rows(), &[(false, Some(450))]).len(), 6);
+        assert_eq!(settled(rows(), &[(true, Some(450))]).len(), 10);
+    }
+
+    #[test]
+    fn a_row_at_the_horizons_time_stays_and_the_folders_behind_the_page_extend() {
+        let folder = Folder {
+            name: "Old".into(),
+            role: Role::Label,
+        };
+        let row = |at: i64, thread: &str| {
+            let e = entry(&format!("<{thread}@x>"), thread, at, true);
+            summary(&e.thread, &[(&folder, &e)], false)
+        };
+        // Same time, either thread id: kept (one found later at that time is fed).
+        let kept = settled(
+            vec![row(500, "ffff"), row(500, "0000")],
+            &[(false, Some(500))],
+        );
+        assert_eq!(kept.len(), 2);
+        // Every folder not back to the page's last row extends in the same pass.
+        let edges = [
+            (false, Some(900)),
+            (true, Some(950)),
+            (false, Some(400)),
+            (false, None),
+            (false, Some(700)),
+        ];
+        assert_eq!(to_extend(&edges, Some(600)), [0, 3, 4]);
+        assert_eq!(to_extend(&edges, Some(700)), [0, 3]);
+        // Fewer rows than the page needs: every folder not whole.
+        assert_eq!(to_extend(&edges, None), [0, 2, 3, 4]);
+        assert!(to_extend(&[(true, Some(1)), (true, None)], None).is_empty());
+    }
+
+    #[test]
+    fn a_found_copy_of_a_message_indexed_is_no_new_message_of_its_thread() {
+        let indexed = [entry("<a@x>", "t1", 1, true), entry("<b@x>", "t2", 2, true)];
+        let found = vec![
+            // Another copy of a message indexed (All Mail beside the inbox).
+            (10, entry("<a@x>", "t1", 1, true)),
+            // A reply to a thread indexed.
+            (11, entry("<c@x>", "t2", 3, true)),
+            // A thread not indexed at all.
+            (12, entry("<d@x>", "t3", 4, true)),
+        ];
+        let joined = joined(&found, indexed.iter());
+        assert_eq!(joined, HashSet::from(["t2".to_string()]));
+    }
+
+    #[test]
+    fn an_old_threads_replies_are_searched_once_while_the_index_stays() {
+        use crate::quota::Priority;
+        assert!(searches_replies(false, Priority::Foreground));
+        assert!(searches_replies(false, Priority::Interactive));
+        // Gmail's All Mail has them; the fill indexes Sent as it lists.
+        assert!(!searches_replies(true, Priority::Foreground));
+        assert!(!searches_replies(false, Priority::Background));
+
+        let mut searched = RepliesSearched::default();
+        assert!(searched.first("t", "Sent", 7, 500));
+        assert!(!searched.first("t", "Sent", 7, 500));
+        assert!(searched.first("t", "Drafts", 7, 500));
+        // Indexed further back, or numbered anew: searched again.
+        assert!(searched.first("t", "Sent", 7, 400));
+        assert!(searched.first("t", "Sent", 8, 400));
+        // Its replies taken out (`cap_below`): searched again.
+        searched.forget(&HashSet::from(["t".to_string()]));
+        assert!(searched.first("t", "Sent", 7, 500));
+        assert!(!searched.first("t", "Sent", 7, 500));
+        // Cut short by the connection: made again, in that folder only.
+        assert!(searched.first("t", "Drafts", 7, 500));
+        searched.forget_in("t", "Sent");
+        assert!(searched.first("t", "Sent", 7, 500));
+        assert!(!searched.first("t", "Drafts", 7, 500));
+
+        let mut known = Indexed {
+            oldest: 500,
+            ..Default::default()
+        };
+        known
+            .messages
+            .insert(500, entry("<a@x>", "new", 2_000, true));
+        assert!(known.behind(1_000));
+        assert!(!known.behind(2_000));
+        known.complete = true;
+        assert!(!known.behind(1_000));
+    }
+
+    #[test]
+    fn replies_found_below_the_index_are_looked_at_and_not_its_edge() {
+        let mut known = Indexed {
+            oldest: 500,
+            ..Default::default()
+        };
+        known.messages.insert(500, entry("<a@x>", "t", 2_000, true));
+        known.messages.insert(501, entry("<b@x>", "t", 3_000, true));
+        assert_eq!(known.looked_at(), "500:*");
+        assert_eq!(known.edge_ms(), Some(2_000));
+        // An old reply found when its thread was opened.
+        known.messages.insert(12, entry("<r@x>", "t", 1_000, true));
+        known.messages.insert(13, entry("<s@x>", "t", 1_100, true));
+        assert_eq!(known.looked_at(), "12:13,500:*");
+        assert_eq!(known.edge_ms(), Some(2_000));
+        // At most so many are kept below.
+        known.messages.insert(20, entry("<u@x>", "u", 1_200, true));
+        assert_eq!(known.cap_below(2, "u"), HashSet::from(["t".to_string()]));
+        assert_eq!(known.looked_at(), "13,20,500:*");
+        assert!(known.cap_below(2, "u").is_empty());
+        assert!(!known.whole());
+        known.oldest = 1;
+        assert!(known.whole());
+    }
+
+    #[test]
+    fn the_thread_just_searched_keeps_its_replies_and_others_go_oldest_first() {
+        let mut known = Indexed {
+            oldest: 1_000,
+            ..Default::default()
+        };
+        // Replies of threads opened before (2023, 2024), then of a 2019 one, lower UIDs.
+        for uid in [600, 601] {
+            known
+                .messages
+                .insert(uid, entry(&format!("<a{uid}@x>"), "a", 3, true));
+        }
+        for uid in [700, 701] {
+            known
+                .messages
+                .insert(uid, entry(&format!("<b{uid}@x>"), "b", 4, true));
+        }
+        for uid in [5, 6, 7] {
+            known
+                .messages
+                .insert(uid, entry(&format!("<n{uid}@x>"), "now", 1, true));
+        }
+        known.messages.insert(1_000, entry("<e@x>", "e", 9, true));
+        let dropped = known.cap_below(4, "now");
+        // The others' oldest went (all of a's, one of b's); the thread just searched kept
+        // every reply.
+        assert_eq!(dropped, HashSet::from(["a".to_string(), "b".to_string()]));
+        let kept: Vec<u32> = known.messages.keys().copied().collect();
+        assert_eq!(kept, [5, 6, 7, 701, 1_000]);
+        // Too many of its own: its oldest go too, and it is not to be searched again.
+        let dropped = known.cap_below(2, "now");
+        assert!(dropped.contains("b") && !dropped.contains("now"));
+        let kept: Vec<u32> = known.messages.keys().copied().collect();
+        assert_eq!(kept, [6, 7, 1_000]);
+    }
+
+    #[test]
+    fn a_pass_that_only_finds_a_folder_whole_moves_the_list_on() {
+        let before = [(false, Some(500)), (true, None)];
+        assert!(progressed(true, &before, &before));
+        // Extended to no more messages: nothing indexed, but whole now.
+        assert!(progressed(
+            false,
+            &before,
+            &[(true, Some(500)), (true, None)]
+        ));
+        assert!(progressed(
+            false,
+            &before,
+            &[(false, Some(400)), (true, None)]
+        ));
+        // Nothing moved: the list is all there is.
+        assert!(!progressed(false, &before, &before));
+    }
+
+    #[test]
     fn a_feed_kept_before_filed_mail_reads_as_it_was() {
         let saved = r#"[[1,"t1",false],[2,"t2",true],[3,"t3","elsewhere"],[4,"t4","later"]]"#;
         let log: VecDeque<(u64, String, Arrival)> = serde_json::from_str(saved).unwrap();
@@ -8013,6 +8861,44 @@ mod live {
         c.rename_label(&moved.id, "Customers").unwrap();
         let listed = names(&c);
         assert!(listed.contains(&"Customers/Acme".to_string()), "{listed:?}");
+    }
+
+    /// The background fill keeps mail in every folder, past the first sixty-odd, with its
+    /// messages: it opens and is found by its words on the device.
+    #[test]
+    #[ignore]
+    fn live_the_fill_keeps_every_folders_mail_with_its_messages() {
+        use crate::mailstore::{MailStore, Step, backfill_step};
+        let user = format!("k{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        for n in 0..MAX_LABEL_FOLDERS + 10 {
+            c.create_label(&format!("F{n:03}")).unwrap();
+        }
+        let last = format!("F{:03}", MAX_LABEL_FOLDERS + 9);
+        put(
+            &c,
+            &last,
+            &mail("<far@x>", "Far away", "", "Tangerine."),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &mail("<near@x>", "Close by", "", "Hello."),
+            true,
+        );
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        let mut steps = 0;
+        while backfill_step(&c, &db).unwrap() == Step::More {
+            steps += 1;
+            assert!(steps < 20);
+        }
+        let found = db.search("Tangerine", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].loaded);
+        assert_eq!(db.counts().unwrap(), (2, 2));
+        std::fs::remove_file(db.path()).ok();
     }
 
     #[test]
@@ -8880,6 +9766,265 @@ mod live {
             ids.len(),
             all.len()
         );
+    }
+
+    /// An old conversation, as desktop#476 had it: seven messages received in October 2022,
+    /// kept in a folder of their own ("Old", 120 messages from 2022), and the nine replies
+    /// sent then, the first messages of Sent, under 150 sent since. Sent's newest `FIRST`
+    /// leave the replies out. A few messages in the inbox. The conversation's thread id.
+    fn old_conversation(c: &Client) -> String {
+        let me = "me@example.org";
+        let message = |from: &str, id: &str, refs: &str, subject: &str, date: &str| {
+            format!(
+                "From: {from}\r\nTo: other@example.com\r\nSubject: {subject}\r\n\
+                 Date: {date}\r\nMessage-ID: {id}\r\n{refs}\
+                 MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nHi\r\n"
+            )
+        };
+        c.create_label("Old").unwrap();
+        for n in 0..113 {
+            let date = format!(
+                "{:02} {} 2022 09:00:00 +0000",
+                1 + n % 28,
+                ["Jan", "Mar", "May", "Jul"][n / 29]
+            );
+            put(
+                c,
+                "Old",
+                &message(
+                    "Bo <bo@example.com>",
+                    &format!("<filler{n}@x>"),
+                    "",
+                    &format!("Filler {n}"),
+                    &date,
+                ),
+                true,
+            );
+        }
+        for k in 0..7 {
+            let (id, refs) = if k == 0 {
+                ("<root@x>".to_string(), String::new())
+            } else {
+                (
+                    format!("<old{k}@x>"),
+                    format!(
+                        "In-Reply-To: <reply{}@x>\r\nReferences: <root@x> <reply{}@x>\r\n",
+                        k - 1,
+                        k - 1
+                    ),
+                )
+            };
+            let date = format!("{:02} Oct 2022 10:00:00 +0000", 1 + 2 * k);
+            put(
+                c,
+                "Old",
+                &message("Ana <ana@example.com>", &id, &refs, "Plans", &date),
+                true,
+            );
+        }
+        for k in 0..9 {
+            let parent = if k == 0 {
+                "<root@x>".to_string()
+            } else {
+                format!("<old{}@x>", k.min(6))
+            };
+            let refs = format!("In-Reply-To: {parent}\r\nReferences: <root@x> {parent}\r\n");
+            let date = format!("{:02} Oct 2022 12:00:00 +0000", 2 + 2 * k);
+            put(
+                c,
+                "Sent",
+                &message(me, &format!("<reply{k}@x>"), &refs, "Re: Plans", &date),
+                true,
+            );
+        }
+        for n in 0..150 {
+            let date = format!("{:02} Nov 2026 {:02}:00:00 +0000", 1 + n / 6, 8 + n % 6);
+            put(
+                c,
+                "Sent",
+                &message(me, &format!("<note{n}@x>"), "", &format!("Note {n}"), &date),
+                true,
+            );
+        }
+        for n in 0..3 {
+            let date = format!("{:02} Dec 2026 10:00:00 +0000", 1 + n);
+            put(
+                c,
+                "INBOX",
+                &message(
+                    "Cy <cy@example.com>",
+                    &format!("<new{n}@x>"),
+                    "",
+                    &format!("New {n}"),
+                    &date,
+                ),
+                true,
+            );
+        }
+        thread_id("<root@x>")
+    }
+
+    /// desktop#476: an old conversation opened shows your replies, older than Sent is
+    /// indexed back to, and its row counts them; they stay through the next looks at Sent.
+    #[test]
+    #[ignore]
+    fn live_an_old_conversation_has_your_replies_sent_long_ago() {
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        let (rows, _) = c.threads_page(View::AllMail, None, 30, None).unwrap();
+        assert!(rows.iter().all(|r| r.timestamp_ms > 1_700_000_000_000));
+        let sent_oldest = || c.state.lock().unwrap().folders["Sent"].oldest;
+        let before = sent_oldest();
+        assert!(before > 9, "Sent is not indexed back to the replies");
+        assert_eq!(c.summary(&id, false).unwrap().message_count, 7);
+        let seq = c.state.lock().unwrap().seq;
+
+        let messages = c.thread(&id).unwrap();
+        assert_eq!(messages.len(), 16);
+        assert_eq!(messages.iter().filter(|m| m.own_copy).count(), 9);
+        // Found by the search alone: Sent is indexed back no further.
+        assert_eq!(sent_oldest(), before);
+        assert_eq!(c.summary(&id, false).unwrap().message_count, 16);
+        let fed = c
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|(at, thread, _)| *at > seq && *thread == id);
+        assert!(fed, "the thread's row is told of its replies");
+        // Opened again: nothing found twice.
+        assert_eq!(c.thread(&id).unwrap().len(), 16);
+
+        // Sent changes elsewhere (a reply starred, a newer message deleted): the replies
+        // found are looked at with the rest, and not taken for gone.
+        let other = client(&user);
+        other
+            .with(false, |x| {
+                Client::select(x, "Sent")?;
+                x.session.uid_store("1", "+FLAGS (\\Flagged)")?;
+                x.session.uid_store("100", "+FLAGS (\\Deleted)")?;
+                x.session.expunge()?;
+                Ok(())
+            })
+            .unwrap();
+        c.with(false, |x| {
+            let sent = c.folder(x, Role::Sent)?.expect("Sent");
+            c.sync_folder(x, &sent)
+        })
+        .unwrap();
+        let summary = c.summary(&id, false).unwrap();
+        assert_eq!(summary.message_count, 16);
+        assert!(summary.starred);
+        assert!(
+            !c.state.lock().unwrap().folders["Sent"]
+                .messages
+                .contains_key(&100)
+        );
+    }
+
+    /// A reply search the server refuses (here Sent is a folder it does not have, as
+    /// when one goes after it was indexed: Dovecot makes its own Sent again) is passed
+    /// over: the conversation opens with what the index has, and is not searched again.
+    #[test]
+    #[ignore]
+    fn live_an_old_conversation_opens_when_its_reply_search_fails() {
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        c.threads_page(View::AllMail, None, 30, None).unwrap();
+        {
+            let mut folders = c.folders.lock().unwrap();
+            let sent = folders
+                .iter_mut()
+                .flatten()
+                .find(|f| f.role == Role::Sent)
+                .expect("Sent");
+            sent.name = "Gone".into();
+            let mut state = c.state.lock().unwrap();
+            let known = state.folders["Sent"].clone();
+            state.folders.insert("Gone".into(), known);
+        }
+        assert_eq!(c.thread(&id).unwrap().len(), 7);
+        // Refused: not asked again while the index stays.
+        let made = c.replies_searched.lock().unwrap().made.len();
+        assert_eq!(made, 1);
+        assert_eq!(c.thread(&id).unwrap().len(), 7);
+    }
+
+    /// A reply search cut short by the connection (a timeout, here the socket shut under
+    /// it) leaves no reply half read: the connection is opened again, the conversation
+    /// opens with what the index has, and the search is made at the next open.
+    #[test]
+    #[ignore]
+    fn live_an_old_conversation_opens_when_its_connection_breaks_mid_search() {
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        c.threads_page(View::AllMail, None, 30, None).unwrap();
+        // Sent and Drafts indexed, so the search is the first command after the break.
+        c.with(false, |x| {
+            let replies = first_folders(&[], &c.folders(x)?);
+            c.ensure_indexed(x, &replies)
+        })
+        .unwrap();
+        c.connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|x| x.socket.as_ref())
+            .expect("a socket")
+            .shutdown(Shutdown::Both)
+            .unwrap();
+        assert_eq!(c.thread(&id).unwrap().len(), 7);
+        assert!(c.replies_searched.lock().unwrap().made.is_empty());
+        // The next open, on the connection opened again, finds them.
+        assert_eq!(c.thread(&id).unwrap().len(), 16);
+    }
+
+    /// desktop#476: All Mail, paged to its end, never passes what Sent is indexed back to,
+    /// though an archive is indexed further: every thread once, newest first, and the old
+    /// conversation listed with your replies. And the fill keeps it so.
+    #[test]
+    #[ignore]
+    fn live_all_mail_pages_wait_for_sent_and_keep_an_old_conversations_replies() {
+        use crate::mailstore::{MailStore, Step, backfill_step};
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        let mut token: Option<String> = None;
+        let mut seen: Vec<Summary> = Vec::new();
+        loop {
+            let (rows, next) = c
+                .threads_page(View::AllMail, None, 50, token.as_deref())
+                .unwrap();
+            seen.extend(rows);
+            match next {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        let ids: HashSet<&str> = seen.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), seen.len(), "a thread was listed twice");
+        // 113 + 1 in Old, 150 sent, 3 received.
+        assert_eq!(seen.len(), 267);
+        assert!(seen.windows(2).all(|w| row_key(&w[0]) > row_key(&w[1])));
+        let row = seen.iter().find(|r| r.id == id).expect("listed");
+        assert_eq!(row.message_count, 16);
+
+        // The fill, from the start, on another device.
+        let c = client(&user);
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        let mut steps = 0;
+        while backfill_step(&c, &db).unwrap() == Step::More {
+            steps += 1;
+            assert!(steps < 200);
+        }
+        let row = db.thread(&id).unwrap().expect("kept");
+        assert_eq!(row.message_count, 16);
+        std::fs::remove_file(db.path()).ok();
     }
 
     /// How many messages each folder holds, by name.

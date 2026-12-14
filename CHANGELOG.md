@@ -5,9 +5,66 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- Schedule JMAP submissions with FUTURERELEASE, confirm cancellations and track recipient delivery. **Breaking** for exhaustive Rust matches on `scheduled::Outcome`, which adds `Undelivered`, `Kept` and `Unavailable`.
+- Read negotiated account features, patch mailbox permissions with a state guard and manage verified notification bridges for this installation.
+- Reuse the JMAP WebSocket for small read-only requests. Report the last successful change check and coalesce contact and calendar notifications.
+- Read supported messages with Email/get body values, open attachments on demand and cap speculative reads by raw size. Complex MIME and original exports use the original blob.
+- Use Email/queryChanges for repeat listings, anchor older pages and ask for search snippets with search results.
+- Limit the live size of an account’s mail database. Drafts and pending moves stay protected. New settings retain 30 days by default and existing time windows carry over.
+- `Backfill::start_limited` stops automatic history downloads at a conversation count or the local time window. Desktop preferences support on-demand loading and independent account overrides.
+- `Provider::push_status` reports the current JMAP transport and the time of the last Email push on this stream that matched new unread inbox mail.
 - JMAP browser sign-in with PKCE and token renewal, and shared mailboxes using the owner's sign-in.
 - JMAP APIs for address books and contacts, calendars and events, Sieve scripts, vacation responses and quotas.
 - The optional `jmap-shared` feature adds `Server::shared` for desktop delegation. The default build keeps the original three-field `Server` literals. Shared display names are kept separate from sending identities.
+
+### Changed
+- Reuse small JMAP notification reads during mailbox refresh and reuse parsed messages with matching account, email and blob ids.
+- Pace history downloads with foreground activity, power, network conditions and response cost. Prune expired mail in batches. **Breaking** for Rust literals of `mailstore::Progress`, which gains `waiting`.
+- **Breaking** for exhaustive Rust matches on `mailstore::Window`. Retention now includes 1, 7 and 30 days. Idle databases reclaim disk space after large trims. Older desktop builds read a short default as three months.
+
+### Fixed
+- Avoid repeat JMAP sidebar count requests for categories absent from a complete mailbox listing.
+- Avoid an extra Keychain read when saving or removing whole credentials. Add `Store::try_names` so clients can stop a protocol switch if pending work cannot be checked.
+- Scope agenda limits to the requested calendar and report an expired shared sign-in against the mailbox that made the request.
+
+## [0.1.72] - 2026-12-13
+
+### Breaking
+- **The window is the only limit on what is kept.** Messages no longer have a cap of 1 GB per account: `CONTENT_BUDGET` is gone, and inside "Keep mail on this Mac for" everything stays. `backfill::Progress::done` now also needs every thread's messages kept (`listed` is what `done` meant before), and `Progress` has three new fields. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+- **"Keep mail on this Mac for" can differ by account.** `Settings::keep_mail_of(account)` is the account's own choice (`set_keep_mail_of`, kept in `keep_mail_for`), else `keep_mail` as before. Removing an account forgets its choice. Settings kept before it have none of their own. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `backfill::Progress` says how far the messages are: `listed` (All Mail's rows are kept down to the window), `with_messages` and `without_messages`. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+- **The background fill keeps every thread's messages, not only its row.** Once All Mail is kept down to the window, `Backfill` (and `backfill_step`) fetches the messages of each thread kept without them, ten a step, newest first, and keeps them: a thread opens at once, offline too, and `MailStore::search` finds the words in its messages, not only its subject, people and preview. On IMAP it uses the background connection, so opening a message never waits behind it. A thread the server no longer has is passed over until the next run, never kept without its messages. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A mailbox never opened opens from the device once the fill has All Mail.** `MailStore::page` (and `page`) keeps a mailbox that is part of All Mail from the threads already kept, as far down as All Mail, instead of asking the server for its first page: a folder or label opened for the first time shows at once, offline too. `sync` keeps it up to date as any other. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- A JMAP mailbox's first page, asked for again, is brought up to date with `Email/queryChanges` and `Email/changes` where the server can, reading again only the threads that changed: one request when nothing did. Older pages are anchored on the last message before them, so new mail doesn't shift or repeat them. A page whose ids the server answers malformed (repeated, or not valid ids) is an error instead of being shown. Thanks, [Tsopic](https://github.com/Tsopic).
+
+### Fixed
+- **A shorter window gives the space back.** `MailStore::set_window` took out what is older but left the file at its size; the database is now rebuilt without its free pages, as a clear does. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Clearing the mail kept on the device keeps its window.** `MailStore::clear_soon` forgot it too, so the fill went back a year (the default) until the next launch. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On an IMAP server without All Mail, the fill keeps mail in every folder.** All Mail read only the first 66 folders, so mail in the others was never kept on the device, opened offline or found by search there. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Saving or forgetting a secret no longer reads the old one from the Keychain first, which could ask the user for a separate Keychain authorization. Only Windows, which saves a long secret in parts, still reads it to clean them up. Thanks, [Tsopic](https://github.com/Tsopic).
+- **On IMAP, an old conversation shows the replies you sent.** Opening a thread older than Sent and Drafts are indexed back to now searches them on the server for its replies (at most 50 a folder) and adds them, and its row counts them. A list page never goes past what any of its folders is indexed back to, so All Mail and the fill no longer jump past Sent's older mail when an archive folder is indexed further back. A message that joins a thread already listed, as older mail is indexed, now updates its row. Thanks, [rvb38](https://github.com/rvb38), for the report.
+
+## [0.1.71] - 2026-12-13
+
+### Added
+- `listing::CountClock`, `listing::COUNT_EVERY` and `listing::counts_due`: when a connection last counted each label for the sidebar, in memory. `Provider::count_clock` gives a connection's (Gmail, IMAP and JMAP keep one; the default is `None`), and `Provider::counts` notes every label it answered for.
+
+### Changed
+- `listing::sync` (with `counts_wanted`) and `mailstore::sync` count the sidebar also when the feed brings no change, when its labels are due: never counted on this connection (so once a session, from launch), or not for `COUNT_EVERY` (5 minutes). Before, an account whose feed was quiet was never counted.
+- Gmail's counts come from each label's own `threadsUnread` (`labels.get`, 1 quota unit each) in one batch request for every label, instead of a paged `threads.list` per label (10 units a page). The inbox's tabs (unread in the inbox) and Drafts (every thread in its list) are still counted from a list, as the first page in the same batch. A label's count is now its unread threads wherever they are, archived ones too, as on every other kind of account and in Gmail's own sidebar; Spam's and the inbox's are as before.
+- IMAP counts (`counts`, `unread_elsewhere`) ask one folder at a time, each on the connection on its own, so a page or a change asked for meanwhile goes between two folders instead of waiting for all of them.
+
+### Fixed
+- Gmail counted only the first eight of the user's labels: every one is counted now.
+- On Gmail over IMAP with All Mail unticked in "Show in IMAP", `unread_elsewhere` was always 0. It now searches each label's folder for the same unread outside the inbox, a thread in two labels counted once where it is indexed, and says once in the log that All Mail is not shown. That search runs only when due (never on this connection, the feed moved since, or older than `COUNT_EVERY`); in between, the last count is returned.
+
+## [0.1.70] - 2026-12-13
+
+### Added
 - `Provider::listing_snapshot` and `listing::Snapshot`: the point in the change feed, the account's address, its labels and their counts in one request, for a provider that can batch them (JMAP does; the default is `None`, and `listing::first_page` then asks as before).
 - `mailstore::initial_page`: starts an empty store from a provider's `listing_snapshot` and the first page of a mailbox, so a cold inbox takes two requests. `None` for a store that already has a sync point or mailboxes, which go through `sync` so no change is skipped.
 - `Backfill::start_adaptive`: `Backfill::start` for a provider with its own request scheduler (JMAP): after each page it pauses as long as the page took, from 150 ms up to the pace's pause, and at least 5 s after a rate limit.
@@ -17,10 +74,6 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 - A JMAP request the server is too busy to take (`mail::Busy`) is retried like offline work instead of failing: `apply` and `applyMany` queue the change (`Queued`), `outbox::catch_up` keeps it and a server's rate limit queued for the next pass (stopping there, never counted towards `Stuck`, never dropped), and a send waits (`Stage::Held`, `outbox::Failed::Offline`, `SendOutcome.waitingForConnection`) instead of being refused, since nothing left. Other calls report it as `NimbraError.busy`.
 - JMAP batches the initial sync point, folders and counts. API requests share the server's `maxConcurrentRequests` (at most 4) across clients for the same account, with a slot kept for what the user is waiting on, and opening a conversation can download two messages at once. Downloads take no request slot, so a large attachment no longer holds up lists and syncs; a request that waits 30 s for a slot fails with "The mail server is busy; try again in a moment.", not as `Offline`, and older mail (backfill) waits it out without showing an error. Thanks, [Tsopic](https://github.com/Tsopic).
-
-### Fixed
-- Avoid an extra Keychain read when saving or removing whole credentials. Add `Store::try_names` so clients can stop a protocol switch if pending work cannot be checked.
-- Scope agenda limits to the requested calendar and report an expired shared sign-in against the mailbox that made the request.
 
 ## [0.1.69] - 2026-12-13
 

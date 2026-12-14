@@ -379,10 +379,14 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
     client.forget_rows();
 }
 
-/// Takes an account out of the settings: its entry, its signatures, its label colours, and
-/// its place as the default account.
+/// Takes an account out of the settings: its entry, its signatures, its label colours, its
+/// own "Keep mail on this Mac for", and its place as the default account.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
+    settings.account_budget.remove(id);
+    settings.background_push.remove(id);
+    settings.account_sync.remove(id);
+    settings.account_keep_mail.remove(id);
     settings.forget_signatures(id);
     settings.forget_label_colors(id);
     if settings.default_account.as_deref() == Some(id) {

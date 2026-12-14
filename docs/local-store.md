@@ -13,9 +13,11 @@ moves to it next, the iOS app after.
   page token it gives is kept, so "load more" works after a relaunch.
 - What changes elsewhere (deleted, moved, relabeled, read) changes the store, in every
   mailbox it is listed in, with no "more than 40 changes: list again and drop the rest".
-- Older mail fills in the background: a resumable, rate-limited job the app starts, stops
-  and reads progress from. The app owns the scheduling and the Settings row.
-- Search covers what is kept, offline.
+- Older mail fills in the background, rows first, then every thread's messages: a
+  resumable, rate-limited job the app starts, stops and reads progress from. The app owns
+  the scheduling and the Settings row.
+- Search covers what is kept, offline, the text of every message too once the fill has
+  kept it.
 
 Not goals here: the desktop's list (Wave 2), the Settings row, notifications.
 
@@ -132,7 +134,7 @@ CREATE TABLE mailboxes (
   listed_ms  INTEGER NOT NULL              -- when its first page was last listed
 );
 
--- A thread's messages, once opened: what `Row::fill` makes of them (headers, blocks,
+-- A thread's messages, once opened or filled in: what `Row::fill` makes of them (headers, blocks,
 -- each message's HTML), as one record per thread. Valid while the thread's snippet and
 -- message count are the ones it was kept with (the rule `listing::merge` has).
 CREATE TABLE contents (
@@ -141,8 +143,8 @@ CREATE TABLE contents (
   message_count INTEGER NOT NULL,
   data          BLOB NOT NULL,             -- JSON: participants, header, body, earlier…
   html          TEXT,                      -- the latest message's HTML
-  bytes         INTEGER NOT NULL,          -- for the retention budget
-  opened_ms     INTEGER NOT NULL           -- last read, for the retention budget
+  bytes         INTEGER NOT NULL,          -- its size
+  opened_ms     INTEGER NOT NULL           -- when kept (read by nothing now)
 );
 
 -- Search: subject, people and text of every kept thread. Contentless (the text is in
@@ -256,10 +258,21 @@ change feed, which `mailstore::sync` reads like Gmail's. What changes there:
 ## Background fill
 
 `mailstore::Backfill`: walks the account's All Mail (Gmail and IMAP alike, through
-`threads_page(View::AllMail, …)`), newest to oldest, from where it last stopped.
+`threads_page(View::AllMail, …)`), newest to oldest, from where it last stopped. On an
+IMAP server without an All Mail folder, that is every folder but Trash, Junk and Drafts,
+however many. Once All Mail is kept down to the window, it fetches the messages of every
+thread kept without them, `THREADS_A_STEP` (10) a step, newest first, as opening would
+(`Provider::thread`), and keeps them (`contents`): each thread then opens at once, offline
+too, and search finds the words in its messages.
 
 - **Resumable**: its cursor (All Mail's `next_page` and the oldest date reached) is kept in
-  the database after every page, in the same transaction as the page.
+  the database after every page, in the same transaction as the page. The messages still
+  to fetch are the threads without a `contents` row.
+- **Out of the way**: on IMAP its requests go on a connection of their own (the
+  background one), so opening a message never waits behind it. A thread that changed while
+  its messages were on their way is left for the next step; one the server no longer has
+  (or cannot give) is passed over until the next run. Offline, signed out or the rate
+  limit stop the step, which is tried again as below.
 - **Bounded by Gmail's rate limit** (below): the fill's requests run at background
   priority, so they wait for quota units and give way to everything else. `Pace::pause`
   (1 s) only spaces out providers without a limiter (IMAP). Any failure waits twice as
@@ -301,16 +314,19 @@ answered "too many requests". `quota.rs` keeps the limit on this side:
   is done.
 - **Controls**: `Backfill::start(client, db, pace)` (a thread of its own),
   `pause`/`resume`, `stop` (ends the thread; the cursor stays), `progress()` (threads
-  kept, oldest date reached, done, paused, the last error), `backfill_step(client, db)`
-  (one page, for an app that schedules it itself) and `backfill_progress(db)`.
-- Summaries only: bodies are fetched when a thread is opened, as today.
+  kept, oldest date reached, whether the rows are all kept, how many threads are kept
+  with their messages and how many still without, done, paused, the last error),
+  `backfill_step(client, db)` (one step, for an app that schedules it itself) and
+  `backfill_progress(db)`.
 
 ## Retention and disk use
 
-**The window** (`Window`, the setting "Keep mail on this Mac for"): `ThreeMonths`,
+**The window** (`Window`, the setting "Keep mail on this Mac for"): `OneDay`,
+`SevenDays`, `ThirtyDays`, `ThreeMonths`,
 `SixMonths`, `OneYear` (the default), `TwoYears`, `FiveYears`, `Everything`.
 `MailStore::window()` and `set_window(window)` read and change it. It is kept in the
-database. `Window::ALL` lists the choices in order for the Settings row.
+database. `Window::ALL` lists the choices in order for the Settings row. Each account
+has its own (`Settings::keep_mail_of`): the one chosen for it, else `Settings::keep_mail`.
 
 - A thread is kept when its latest message is inside the window, so a thread with any
   message inside it is kept whole. Drafts are kept whatever their age. The outbox,
@@ -322,13 +338,16 @@ database. `Window::ALL` lists the choices in order for the Settings row.
   threads older than the window (rows, messages, search entries; memberships cascade)
   and moves each mailbox past it up to the window (`at_window`, the token found again
   from the top).
-- Messages (bodies) have a safety cap inside the window: `CONTENT_BUDGET`, 1 GB per
-  account. Past it, the least recently opened threads lose their messages, oldest first
-  (never a draft's).
-  Their rows stay, and the messages are fetched again when opened. It is a constant for
-  now, not a setting.
+- The window limits retention. A separate account budget can evict older local copies
+  sooner. Only unlimited background history fills all message bodies. The app shows
+  how much the account's folder takes (`Store::size_on_disk`).
 - Rows: about 1 KB each with the index, so 100,000 threads is about 100 MB.
-- Not done yet: `VACUUM` after a large prune (SQLite reuses the freed pages meanwhile).
+- A shorter window, like a clear, rebuilds the database without its free pages
+  (`VACUUM`, on the writer), so the space it says it frees is given back.
+- SQLite reuses freed pages for incoming mail. After 10 seconds without a write,
+  the writer compacts the encrypted database if at least 256 pages and a quarter
+  of the file are free. It checkpoints and truncates the write-ahead log when
+  readers permit. A failed compaction can retry after an hour of backoff.
 
 ## Migration
 
@@ -428,7 +447,7 @@ the Swift bindings regenerated then.
 - Not refetching a row whose Gmail `historyId` has not moved: `Provider::threads_page`
   already skips those inside the Gmail client (its row cache); the store does not keep
   the id yet.
-- The IMAP index moving into the database; the FFI calls; `VACUUM`.
+- The IMAP index moving into the database; the FFI calls.
 
 ## Decisions
 

@@ -50,6 +50,11 @@ impl Call {
         Call { path, json: None }
     }
 
+    /// Its path, with its query: what its quota cost is told by (`quota::cost_of`).
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// A POST of `body` to `path`. Gmail refuses a POST without a body (HTTP 411), so
     /// there always is one, `{}` at least.
     pub(crate) fn post(path: String, body: &serde_json::Value) -> Self {

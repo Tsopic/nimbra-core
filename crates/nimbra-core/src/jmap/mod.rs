@@ -47,6 +47,21 @@ use crate::store::Store;
 
 pub mod address_book;
 pub mod calendar;
+mod capabilities;
+static HTTP_BATCHES: AtomicU64 = AtomicU64::new(0);
+static SOCKET_BATCHES: AtomicU64 = AtomicU64::new(0);
+static BLOB_DOWNLOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Process totals only. No account identifiers, URLs or request data.
+pub fn request_counts() -> (u64, u64, u64) {
+    (
+        HTTP_BATCHES.load(Ordering::Relaxed),
+        SOCKET_BATCHES.load(Ordering::Relaxed),
+        BLOB_DOWNLOADS.load(Ordering::Relaxed),
+    )
+}
+
+pub use capabilities::Capabilities;
 mod discover;
 mod events;
 mod list;
@@ -54,11 +69,12 @@ mod mapping;
 pub mod oauth;
 mod read;
 mod scheduler;
-mod send;
+pub mod send;
 pub mod settings;
-mod shared;
+pub mod shared;
 pub use shared::{Delegation, SharedMailbox};
 pub mod sieve;
+pub mod subscriptions;
 mod sync;
 mod websocket;
 mod write;
@@ -257,6 +273,9 @@ pub(crate) struct Session {
     pub(crate) max_mailboxes: Option<u64>,
     /// The token may send (`urn:ietf:params:jmap:submission`).
     pub(crate) can_send: bool,
+    max_delayed_send: u64,
+    future_release: bool,
+    sieve_extensions: Vec<String>,
 }
 
 impl Session {
@@ -425,7 +444,36 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
             extension_accounts.insert(capability.clone(), target.to_owned());
         }
     }
+    let submission = &account["accountCapabilities"][SUBMISSION];
+    let extension = submission["submissionExtensions"]
+        .as_object()
+        .or_else(|| submission["smtpExtensions"].as_object())
+        .and_then(|ext| {
+            ext.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("FUTURERELEASE"))
+        })
+        .map(|(_, value)| value);
+    let future_release = capabilities.contains_key(SUBMISSION) && extension.is_some();
+    let advertised = submission["maxDelayedSend"].as_u64().unwrap_or_default();
+    let max_delayed_send = extension
+        .and_then(|values| values.get(0))
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .map_or(advertised, |interval| interval.min(advertised));
+    let sieve_extensions = extension_accounts
+        .get(sieve::CAPABILITY)
+        .and_then(|id| {
+            value["accounts"][id]["accountCapabilities"][sieve::CAPABILITY]["sieveExtensions"]
+                .as_array()
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
     Ok(Session {
+        future_release,
+        max_delayed_send,
+        sieve_extensions,
         api_url,
         web_socket_url,
         extension_accounts,
@@ -656,6 +704,7 @@ pub(crate) struct Email {
     pub(crate) id: String,
     pub(crate) thread_id: String,
     pub(crate) blob_id: String,
+    pub(crate) size: Option<u64>,
     pub(crate) mailbox_ids: Vec<String>,
     pub(crate) keywords: HashSet<String>,
     pub(crate) received_ms: i64,
@@ -666,6 +715,8 @@ pub(crate) struct Email {
     pub(crate) subject: String,
     pub(crate) preview: String,
     pub(crate) has_attachment: Option<bool>,
+    /// A body that can be read without fetching the files (thread reads only).
+    projection: Option<Box<read::Projection>>,
     /// Its `Authentication-Results`, topmost first.
     pub(crate) authentication: Vec<String>,
     /// Its Message-ID, without angle brackets (`messageId`), when asked for and it has one.
@@ -750,6 +801,7 @@ impl Email {
             id,
             thread_id: text("threadId"),
             blob_id: text("blobId"),
+            size: value["size"].as_u64(),
             mailbox_ids: set("mailboxIds")
                 .into_iter()
                 .filter(|id| is_id(id))
@@ -766,6 +818,10 @@ impl Email {
             subject: crate::mail::one_line(&text("subject")),
             preview: crate::mail::one_line(&text("preview")),
             has_attachment: value.get("hasAttachment").and_then(Value::as_bool),
+            projection: value
+                .get("bodyStructure")
+                .and_then(read::Projection::plan)
+                .map(Box::new),
             authentication: value
                 .get("header:Authentication-Results:asText:all")
                 .and_then(Value::as_array)
@@ -863,6 +919,23 @@ pub(crate) fn bin_of(
     }
 }
 
+/// A failed optional request can fall back to a full read, except when the same
+/// problem would affect both paths or the background operation has been paused.
+fn reported<T>(found: Result<T>) -> Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error)
+            if crate::mail::retry_later(&error)
+                || error
+                    .chain()
+                    .any(|c| c.is::<crate::mail::SignedOut>() || c.is::<crate::quota::Held>()) =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 /// The messages in a `*/get` answer's list.
 pub(crate) fn emails_in(answer: &Value) -> Vec<Email> {
     answer
@@ -925,8 +998,6 @@ pub struct Client {
     /// list fetched before a change is never taken for one fetched after it
     /// (`fresh_mailboxes`).
     mailbox_generation: AtomicU64,
-    /// The mailboxes' state at the last sync, to tell when they changed.
-    mailbox_state: Mutex<Option<String>>,
     /// The identities the account sends as, as last fetched.
     identities: Mutex<Option<Vec<send::Identity>>>,
     /// Threads learnt and where trashed mail came from, kept in the store (`sync::Index`).
@@ -934,8 +1005,14 @@ pub struct Client {
     store: Mutex<Option<Arc<Store>>>,
     raw: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
     writes: AtomicU64,
+    /// When each label was last counted (`Provider::count_clock`).
+    clock: crate::listing::CountClock,
     /// Shared with the event stream's thread.
     watch: Arc<events::Watch>,
+    last_sync: Mutex<Option<std::time::SystemTime>>,
+    parts: Mutex<read::Parts>,
+    parsed: Mutex<read::Parsed>,
+    query_pages: Mutex<list::QueryPages>,
 }
 
 struct Credentials {
@@ -984,13 +1061,17 @@ impl Client {
             session: Mutex::new(None),
             mailboxes: Mutex::new(None),
             mailbox_generation: AtomicU64::new(0),
-            mailbox_state: Mutex::new(None),
             identities: Mutex::new(None),
             index: Mutex::new(sync::Index::default()),
             store: Mutex::new(None),
             raw: Mutex::new(VecDeque::new()),
             writes: AtomicU64::new(0),
+            clock: crate::listing::CountClock::default(),
             watch: Arc::default(),
+            last_sync: Mutex::default(),
+            parts: Mutex::default(),
+            parsed: Mutex::default(),
+            query_pages: Mutex::default(),
         }
     }
 
@@ -1010,7 +1091,21 @@ impl Client {
         )?;
         if let Some(shared) = self.server.delegation() {
             session.select_shared(&shared.account_id)?;
+            session.future_release = false;
+            session.max_delayed_send = 0;
         }
+        let mut subscriptions = Vec::new();
+        for (capability, types) in [
+            (address_book::CAPABILITY, ["AddressBook", "ContactCard"]),
+            (calendar::CAPABILITY, ["Calendar", "CalendarEvent"]),
+        ] {
+            if let Some(id) = session.extension_accounts.get(capability) {
+                subscriptions.extend(types.map(|kind| (kind, id.as_str())));
+            }
+        }
+        let kinds: Vec<_> = subscriptions.iter().map(|(kind, _)| *kind).collect();
+        self.watch.set_collaboration_accounts(&subscriptions);
+        self.watch.set_collaboration_types(&kinds);
         let session = Arc::new(session);
         *self.session.lock().unwrap() = Some(session.clone());
         Ok(session)
@@ -1047,15 +1142,23 @@ impl Client {
             bail!("That request is larger than the mail server takes.");
         }
         let permit = self.scheduler.acquire(session.limits.concurrent)?;
-        let answer = crate::http::direct()
-            .post(&session.api_url)
-            .timeout(TIMEOUT)
-            .set("Authorization", &self.authorization.header()?)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .send_bytes(&body);
-        let response = answer.map_err(|error| failed(error, &self.account))?;
-        let body = read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?;
+        // A reconnect or missing response may only replay idempotent reads.
+        // The socket dispatcher accepts a strict allowlist of read methods.
+        let body = if let Some(reply) = self.watch.request(&body) {
+            SOCKET_BATCHES.fetch_add(1, Ordering::Relaxed);
+            reply
+        } else {
+            HTTP_BATCHES.fetch_add(1, Ordering::Relaxed);
+            let answer = crate::http::direct()
+                .post(&session.api_url)
+                .timeout(TIMEOUT)
+                .set("Authorization", &self.authorization.header()?)
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json")
+                .send_bytes(&body);
+            let response = answer.map_err(|error| failed(error, &self.account))?;
+            read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?
+        };
         drop(permit);
         let value: Value = serde_json::from_slice(&body)
             .context("reading the mail server's answer")
@@ -1133,6 +1236,7 @@ impl Client {
         // No request slot: the server's limit counts API requests, and a large blob held for
         // its whole download would keep lists and syncs waiting behind it. Callers bound
         // their own downloads (`read::ordered_downloads`).
+        BLOB_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
         let answer = crate::http::direct()
             .get(&url)
             .timeout(UPLOAD_TIMEOUT)
@@ -1207,6 +1311,8 @@ impl Provider for Client {
 
     fn forget_rows(&self) {
         self.raw.lock().unwrap().clear();
+        self.parts.lock().unwrap().clear();
+        self.parsed.lock().unwrap().clear();
         self.forget_mailboxes();
     }
 
@@ -1216,11 +1322,38 @@ impl Provider for Client {
     }
 
     fn history(&self, start: &str) -> Result<Changes> {
-        self.changes_since(start)
+        let changes = self.changes_since(start)?;
+        *self.last_sync.lock().unwrap() = Some(std::time::SystemTime::now());
+        Ok(changes)
     }
 
     fn wait_for_change(&self, timeout: Duration) -> bool {
         self.wait(timeout)
+    }
+
+    fn push_status(&self) -> Option<crate::mail::PushStatus> {
+        Some(self.watch.status())
+    }
+    /// Last successful account change check in this session.
+    fn last_sync(&self) -> Option<std::time::SystemTime> {
+        *self.last_sync.lock().unwrap()
+    }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        Some(self)
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        self.session
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map(Capabilities::from)
+    }
+    fn collaboration_generation(&self) -> u64 {
+        self.watch.collaboration_generation()
+    }
+    fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        self.prefetch_within(id, bytes)
     }
 
     fn threads_page(
@@ -1249,6 +1382,31 @@ impl Provider for Client {
             .ok_or_else(|| gone("conversation"))
     }
 
+    fn sync_summaries(
+        &self,
+        ids: &[String],
+        recipients: &mut HashMap<String, (String, String)>,
+    ) -> Result<Vec<Option<Summary>>> {
+        for id in ids {
+            checked(id, "thread")?;
+        }
+        let mailboxes = self.mailboxes()?;
+        let found = self.threads_emails(ids, ROW)?;
+        let receiver = self.receiver();
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let emails = found.get(id).filter(|e| !e.is_empty())?;
+                let summary = list::row(id, emails, false, &mailboxes, &receiver);
+                if summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT") {
+                    let sent = list::row(id, emails, true, &mailboxes, &receiver);
+                    recipients.insert(id.clone(), (sent.sender, sent.sender_address));
+                }
+                Some(summary)
+            })
+            .collect())
+    }
+
     fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
         self.rows_of(ids, recipient)
     }
@@ -1263,17 +1421,21 @@ impl Provider for Client {
         self.people(sent, page)
     }
 
+    fn thread_progressive(
+        &self,
+        id: &str,
+        first: usize,
+        on_batch: &mut dyn FnMut(&[Message]) -> std::ops::ControlFlow<()>,
+    ) -> Result<Option<Vec<Message>>> {
+        self.read_thread_progressive(id, first, on_batch)
+    }
+
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         self.read_thread(id)
     }
 
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
-        let raw = self.raw(message_id)?;
-        if attachment_id == crate::mail::ORIGINAL {
-            return Ok(raw.to_vec());
-        }
-        crate::mime::attachment(&raw, attachment_id)
-            .ok_or_else(|| anyhow!("That attachment is not in the message any more."))
+        self.read_attachment(message_id, attachment_id)
     }
 
     fn change(&self, id: &str, change: Change) -> Result<()> {
@@ -1299,8 +1461,10 @@ impl Provider for Client {
     }
 
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
+        checked(id, "draft")?;
+        let _claim = self.guard_draft(id)?;
         self.send_message(outgoing)?;
-        if let Err(error) = self.delete_draft(id)
+        if let Err(error) = self.destroy_draft(id)
             && !crate::mail::is_gone(&error)
         {
             eprintln!("nimbra: a sent message's draft was left in Drafts");
@@ -1315,8 +1479,19 @@ impl Provider for Client {
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.send_draft_as_saved(id)
     }
+    fn schedule_saved_draft(&self, id: &str, at_ms: i64) -> Result<bool> {
+        self.schedule_saved_draft(id, at_ms)
+    }
+    fn scheduled_delivery(&self, id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        self.scheduled_delivery(id)
+    }
+    fn cancel_scheduled_draft(&self, id: &str) -> Result<bool> {
+        self.cancel_scheduled_draft(id)
+    }
 
     fn delete_draft(&self, id: &str) -> Result<()> {
+        checked(id, "draft")?;
+        let _claim = self.guard_draft(id)?;
         self.destroy_draft(id)
     }
 
@@ -1376,7 +1551,17 @@ impl Provider for Client {
     }
 
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
-        self.count_labels(label_ids).unwrap_or_default()
+        let Ok(counts) = self.count_labels(label_ids) else {
+            return HashMap::new();
+        };
+        // A complete Mailbox/get also settles ids with no corresponding mailbox
+        // (including the sidebar's Gmail categories). Leave their counts absent.
+        self.clock.counted(label_ids);
+        counts
+    }
+
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        Some(&self.clock)
     }
 
     fn unread_elsewhere(&self) -> Result<u32> {

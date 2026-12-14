@@ -1,0 +1,180 @@
+name: Release
+
+# Runs ./scripts/release on a Mac runner, so a release can be started from anywhere:
+# Actions > Release > Run workflow, from main. docs/releasing.md has the details.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, X.Y.Z (no v)
+        required: true
+        type: string
+      dry_run:
+        description: Dry run (steps 1 to 6 only, nothing committed, tagged, pushed or published)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One release at a time, and never cancel one halfway (it may have pushed already).
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  inputs:
+    if: >-
+      github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    name: Check the inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Version is X.Y.Z and the run is from main
+        env:
+          VERSION: ${{ inputs.version }}
+          REF: ${{ github.ref }}
+        run: |
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::The version must be X.Y.Z, like 0.2.0 (no v)."
+            exit 1
+          fi
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error::Run the release from main, not $REF."
+            exit 1
+          fi
+
+  release:
+    if: >-
+      github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    name: ${{ inputs.dry_run && format('Dry run of v{0}', inputs.version) || format('Release v{0}', inputs.version) }}
+    needs: inputs
+    runs-on: macos-latest
+    timeout-minutes: 120
+    # Holds RELEASE_TOKEN; the owner can require approval and limit it to main.
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: RELEASE_TOKEN is set
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::error::Add the RELEASE_TOKEN secret to the release environment (docs/releasing.md)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          # The whole history and the tags: the script compares with the last tag and may
+          # draft notes from the commits since it.
+          fetch-depth: 0
+          # The owner's token, which may push the release commit to main (the ruleset lets
+          # admins bypass) and the tag. GITHUB_TOKEN can't.
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: The changelog has notes for this version
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          version = os.environ["VERSION"]
+          dry = os.environ["DRY_RUN"] == "true"
+          text = open("CHANGELOG.md").read()
+          if re.search(rf"^## \[{re.escape(version)}\]", text, re.M):
+              print(f"CHANGELOG.md has a {version} section: the release uses it.")
+              sys.exit()
+          m = re.search(r"^## \[Unreleased\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+          if not m:
+              print("::error::CHANGELOG.md has no ## [Unreleased] section.")
+              sys.exit(1)
+          if m.group(1).strip():
+              print(f"Unreleased has entries: the release turns them into {version}.")
+              sys.exit()
+          # The script would draft notes from the commits and wait for a review, which a
+          # runner can't give. A dry run may still show the draft; a release never goes
+          # out without notes someone wrote.
+          if dry:
+              print("::warning::Unreleased is empty: the dry run drafts notes from the commits. Write them under ## [Unreleased] on main before releasing.")
+              sys.exit()
+          print("::error::CHANGELOG.md has nothing under ## [Unreleased]. Write the notes there (through a pull request), then run the release again.")
+          sys.exit(1)
+          PY
+
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Xcode 26 or newer
+        run: |
+          xcodebuild -version
+          major="$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\).*/\1/p')"
+          [ "${major:-0}" -ge 26 ] || { echo "::error::Xcode 26 or newer is needed, found ${major:-none}."; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release
+
+      - name: cargo-ndk
+        run: cargo install --locked cargo-ndk --version 4.1.2
+
+      # Homebrew's Rust has no iOS or Android targets. The scripts already call rustup's
+      # cargo and rustc by name; this makes sure the ones first on PATH are rustup's too.
+      # Only rustup's proxies take a `+toolchain` argument, wherever they are installed
+      # (~/.cargo/bin, or Homebrew's rustup in /opt/homebrew/opt/rustup/bin).
+      - name: rustup's Rust, not Homebrew's
+        run: |
+          rustup show
+          for tool in cargo rustc; do
+            if ! "$tool" +stable --version >/dev/null 2>&1; then
+              echo "::error::$tool on PATH is $(command -v "$tool"), not rustup's."
+              exit 1
+            fi
+          done
+          cargo ndk --version
+
+      - name: Android NDK
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            echo "::error::The runner has no Android NDK (ANDROID_NDK_LATEST_HOME, ANDROID_NDK_HOME and ANDROID_NDK_ROOT are unset or missing)."
+            exit 1
+          fi
+          echo "Using $ndk"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+
+      # The script refreshes Cargo.lock with `cargo metadata --offline`, which needs every
+      # crate already downloaded, as it is on a Mac that has built the workspace.
+      - name: Download the crates
+        run: cargo fetch --locked
+
+      - name: Git identity
+        run: |
+          git config user.name "Luan Gjokaj"
+          git config user.email "6809696+luangjokaj@users.noreply.github.com"
+
+      - name: ./scripts/release ${{ inputs.version }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            ./scripts/release "$VERSION" --dry-run
+          else
+            ./scripts/release "$VERSION"
+          fi

@@ -1,0 +1,115 @@
+name: Mail performance
+
+# The encrypted mail store at 1k, 50k and 250k synthetic conversations (no real mail):
+# cached folders and switching, stored conversations, local search, and all of it under
+# background writes. Each run is compared with the last baseline of the same system and
+# fails on a regression or a blown budget. The benchmark itself and its settings are in
+# crates/nimbra-core/src/mailstore/tests/scale.rs.
+#
+# Run it from Actions > Mail performance > Run workflow. The weekly schedule runs on the
+# fork only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: Conversations per store, comma separated (1k, 50k, 250000, ...)
+        required: false
+        type: string
+        default: 1k,50k,250k
+      samples:
+        description: Samples per metric
+        required: false
+        type: string
+        default: "200"
+      regression:
+        description: On a regression or a blown budget
+        required: false
+        type: choice
+        options: [fail, warn]
+        default: fail
+  schedule:
+    - cron: "23 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mail-performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    if: >-
+      github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    name: Mail store at scale (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux: OpenSSL's SQLCipher. macOS: CommonCrypto, as the apps ship.
+        os: [ubuntu-24.04, macos-latest]
+    env:
+      NIMBRA_SCALE_SIZES: ${{ inputs.sizes || '1k,50k,250k' }}
+      NIMBRA_SCALE_SAMPLES: ${{ inputs.samples || '200' }}
+      NIMBRA_SCALE_REGRESSION: ${{ inputs.regression || 'fail' }}
+      NIMBRA_SCALE_REPORT: ${{ github.workspace }}/mail-perf-results/report.json
+      NIMBRA_SCALE_BASELINE: ${{ github.workspace }}/mail-perf-results/baseline.json
+      NIMBRA_SCALE_NEXT_BASELINE: ${{ github.workspace }}/mail-perf-results/next-baseline.json
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install OpenSSL
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: mail-performance-${{ matrix.os }}
+      # The newest baseline this system saved; the default branch's are visible from any.
+      - name: Restore the baseline
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: mail-perf-results/baseline.json
+          key: mail-perf-baseline-${{ matrix.os }}-${{ github.run_id }}
+          restore-keys: mail-perf-baseline-${{ matrix.os }}-
+      - name: Build the benchmark
+        run: cargo test --release -p nimbra-core --lib --no-run
+      - name: Benchmark
+        run: |
+          NIMBRA_SCALE_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            cargo test --release -p nimbra-core --lib scale_benchmark \
+            -- --ignored --nocapture --test-threads=1
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: mail-performance-${{ matrix.os }}
+          path: mail-perf-results/
+          if-no-files-found: error
+          retention-days: 90
+      # Only a passing run on the default branch, with regressions failing, moves the
+      # baseline, so a slower build never becomes the bar.
+      - name: Promote the baseline
+        if: >-
+          success()
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          && env.NIMBRA_SCALE_REGRESSION == 'fail'
+        run: cp mail-perf-results/next-baseline.json mail-perf-results/baseline.json
+      - name: Save the baseline
+        if: >-
+          success()
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          && env.NIMBRA_SCALE_REGRESSION == 'fail'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: mail-perf-results/baseline.json
+          key: mail-perf-baseline-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -59,6 +59,29 @@ it (a stop puts the versions and `Package.swift` back).
 `./scripts/release 0.2.0 --dry-run` does steps 1 to 6 and stops: nothing is committed, tagged, pushed or published,
 and the versions and `Package.swift` are put back. `CHANGELOG.md` keeps the new section, so a real run uses it as it is.
 
+## Releasing from GitHub
+
+The **Release** workflow (`.github/workflows/release.yml`) runs the same `./scripts/release` on a Mac runner, so a
+release can be started from anywhere: **Actions > Release > Run workflow**, on `main`, with the version (`0.2.0`, no
+`v`). Tick **Dry run** for `./scripts/release <version> --dry-run`. Only one release runs at a time.
+
+The notes must already be under `## [Unreleased]` on `main` (or in a `## [<version>]` section): with nothing there, the
+workflow stops before building, because nobody can review drafted notes on a runner. A dry run with an empty Unreleased
+goes on and shows the draft in its log.
+
+It needs, once:
+
+- **A `release` environment** (Settings > Environments > New environment, named `release`). Add yourself under
+  **Required reviewers** so every run waits for your approval, and set **Deployment branches and tags** to **Selected
+  branches and tags** with `main`.
+- **A `RELEASE_TOKEN` secret in that environment:** a fine-grained personal access token of the owner's account
+  (Settings > Developer settings > Fine-grained tokens), resource owner `nimbra-mail`, only the `nimbra-mail/core`
+  repository, permission **Contents: Read and write** (Metadata: Read comes with it), with an expiry. The workflow
+  checks out, pushes the release commit and tag, and publishes the GitHub Release with it. `GITHUB_TOKEN` can't push
+  the release commit: the `main` ruleset requires pull requests and lets only admins bypass it.
+
+The release commit and tag are made as the owner's GitHub noreply address. The changelog date is the runner's (UTC).
+
 ## How the apps pick up a version
 
 **macOS** (`desktop/Cargo.toml`, both the dependency and the dev-dependency with `test-support`):
