@@ -26,6 +26,10 @@ concurrency:
 
 jobs:
   inputs:
+    if: >-
+      github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
     name: Check the inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -45,6 +49,10 @@ jobs:
           fi
 
   release:
+    if: >-
+      github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
     name: ${{ inputs.dry_run && format('Dry run of v{0}', inputs.version) || format('Release v{0}', inputs.version) }}
     needs: inputs
     runs-on: macos-latest
