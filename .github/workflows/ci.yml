@@ -12,9 +12,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Keep all jobs on standard GitHub-hosted runners in this public fork.
 jobs:
   check:
     if: >-
+      github.event.repository.visibility == 'public' &&
       github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
       github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
@@ -40,6 +42,7 @@ jobs:
 
   linux:
     if: >-
+      github.event.repository.visibility == 'public' &&
       github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
       github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
@@ -70,6 +73,7 @@ jobs:
 
   ios:
     if: >-
+      github.event.repository.visibility == 'public' &&
       github.repository == 'Tsopic/nimbra-core' && github.repository_id == '1493811669' &&
       github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
