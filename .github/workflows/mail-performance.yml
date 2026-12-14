@@ -55,9 +55,9 @@ jobs:
       NIMBRA_SCALE_SIZES: ${{ inputs.sizes || '1k,50k,250k' }}
       NIMBRA_SCALE_SAMPLES: ${{ inputs.samples || '200' }}
       NIMBRA_SCALE_REGRESSION: ${{ inputs.regression || 'fail' }}
-      NIMBRA_SCALE_REPORT: ${{ github.workspace }}/.mail-perf/report.json
-      NIMBRA_SCALE_BASELINE: ${{ github.workspace }}/.mail-perf/baseline.json
-      NIMBRA_SCALE_NEXT_BASELINE: ${{ github.workspace }}/.mail-perf/next-baseline.json
+      NIMBRA_SCALE_REPORT: ${{ github.workspace }}/mail-perf-results/report.json
+      NIMBRA_SCALE_BASELINE: ${{ github.workspace }}/mail-perf-results/baseline.json
+      NIMBRA_SCALE_NEXT_BASELINE: ${{ github.workspace }}/mail-perf-results/next-baseline.json
     steps:
       - uses: actions/checkout@v5
       - name: Install OpenSSL
@@ -73,7 +73,7 @@ jobs:
       - name: Restore the baseline
         uses: actions/cache/restore@v4
         with:
-          path: .mail-perf/baseline.json
+          path: mail-perf-results/baseline.json
           key: mail-perf-baseline-${{ matrix.os }}-${{ github.run_id }}
           restore-keys: mail-perf-baseline-${{ matrix.os }}-
       - name: Build the benchmark
@@ -88,8 +88,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mail-performance-${{ matrix.os }}
-          path: .mail-perf/
-          if-no-files-found: ignore
+          path: mail-perf-results/
+          if-no-files-found: error
           retention-days: 90
       # Only a passing run on the default branch, with regressions failing, moves the
       # baseline, so a slower build never becomes the bar.
@@ -98,7 +98,7 @@ jobs:
           success()
           && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
           && env.NIMBRA_SCALE_REGRESSION == 'fail'
-        run: cp .mail-perf/next-baseline.json .mail-perf/baseline.json
+        run: cp mail-perf-results/next-baseline.json mail-perf-results/baseline.json
       - name: Save the baseline
         if: >-
           success()
@@ -106,5 +106,5 @@ jobs:
           && env.NIMBRA_SCALE_REGRESSION == 'fail'
         uses: actions/cache/save@v4
         with:
-          path: .mail-perf/baseline.json
+          path: mail-perf-results/baseline.json
           key: mail-perf-baseline-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
