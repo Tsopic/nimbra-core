@@ -26,7 +26,7 @@ mod network;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,8 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 #[derive(Default)]
 struct Tickets {
     counts: Mutex<(u64, u64)>,
+    /// A preview may bypass background work, but must include earlier user edits.
+    last_edit: AtomicU64,
     done: Condvar,
 }
 
@@ -291,6 +293,10 @@ impl MailStore {
     /// Hands `work` to the writer and returns at once. A failure is reported (without its
     /// data) and rolled back.
     pub fn write_soon(&self, work: impl FnOnce(&Transaction) -> Result<()> + Send + 'static) {
+        self.enqueue_write(work);
+    }
+
+    fn enqueue_write(&self, work: impl FnOnce(&Transaction) -> Result<()> + Send + 'static) -> u64 {
         self.hand_over(Box::new(move |connection| {
             if let Err(error) = in_transaction(connection, work) {
                 eprintln!(
@@ -298,7 +304,7 @@ impl MailStore {
                     error.root_cause()
                 );
             }
-        }));
+        }))
     }
 
     /// Runs `look` on a read connection, after the writes handed over before. Blocking.
@@ -467,8 +473,9 @@ impl MailStore {
         self.read_page(view, label_id, cursor, count, PageRead::Full)
     }
 
-    /// The last committed summaries for immediate display. Does not wait for queued
-    /// writes or adopt a mailbox. Follow with an ordered page to reconcile pending work.
+    /// The last committed summaries for immediate display. Wait only through the
+    /// latest user relabel. Later background work and mailbox adoption can wait
+    /// for the ordered refresh.
     pub fn preview_page(
         &self,
         view: View,
@@ -476,6 +483,10 @@ impl MailStore {
         cursor: Option<&str>,
         count: usize,
     ) -> Result<StoredPage> {
+        let edit = self.tickets.last_edit.load(Ordering::Acquire);
+        if edit != 0 && !ON_WRITER.get() && !self.tickets.wait_for(edit, READ_WAIT) {
+            bail!("The last mailbox edit is still pending");
+        }
         self.read_page(view, label_id, cursor, count, PageRead::Preview)
     }
 
@@ -637,7 +648,8 @@ impl MailStore {
     /// then unstar, archive then undo). For the main thread.
     pub fn relabel_soon(&self, thread_id: &str, add: Vec<String>, remove: Vec<String>) {
         let id = thread_id.to_string();
-        self.write_soon(move |tx| relabel_in(tx, &id, &add, &remove));
+        let ticket = self.enqueue_write(move |tx| relabel_in(tx, &id, &add, &remove));
+        self.tickets.last_edit.fetch_max(ticket, Ordering::Release);
     }
 
     /// Adds and takes off labels of a kept thread, as a change the app just asked the

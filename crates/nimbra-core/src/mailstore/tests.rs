@@ -1670,6 +1670,7 @@ fn preview_reads_committed_summaries_while_a_writer_is_busy() {
     db.keep_thread("t0", fake.thread("t0").unwrap()).unwrap();
     let full = db.page(View::Inbox, None, None, 3).unwrap();
     assert!(full.rows[0].loaded);
+    db.relabel_soon("t0", vec!["STARRED".into()], vec![]);
     let (started, ready) = channel();
     let (release, wait) = channel();
     db.write_soon(move |_| {
@@ -1683,6 +1684,7 @@ fn preview_reads_committed_summaries_while_a_writer_is_busy() {
     assert_eq!(ids(&full.rows), ids(&preview.rows));
     assert_eq!(full.cursor, preview.cursor);
     assert!(!preview.rows[0].loaded);
+    assert!(preview.rows[0].starred);
     let listed = summary_page(&*fake, &db, View::Inbox, None, None, 3).unwrap();
     assert_eq!(ids(&listed.rows), ids(&preview.rows));
     assert!(!listed.rows[0].loaded);
@@ -1730,5 +1732,16 @@ fn benchmark_cached_pages() {
             );
         }
     }
+    remove_db(&db);
+}
+
+#[test]
+fn preview_honours_a_local_move_before_reopening_the_folder() {
+    let db = MailStore::temp();
+    let fake = inbox(3);
+    page(&*fake, &db, View::Inbox, None, None, 3).unwrap();
+    db.relabel_soon("t0", Vec::new(), vec!["INBOX".to_string()]);
+    let rows = db.preview_page(View::Inbox, None, None, 3).unwrap().rows;
+    assert_eq!(ids(&rows), ["t1", "t2"]);
     remove_db(&db);
 }
