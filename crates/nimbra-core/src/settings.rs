@@ -117,10 +117,14 @@ pub struct Settings {
     pub language: Option<String>,
     /// "Keep mail on this Mac for": how long each account's mail database keeps mail and
     /// how far back the background fill goes (`MailStore::set_window` with it). One year
-    /// unless chosen (settings kept before it too).
+    /// on older installs, thirty days for new ones.
+    #[serde(default)]
     pub keep_mail: crate::mailstore::Window,
     /// Device-local download preferences. An older installation starts on
     /// demand without changing how long existing mail is kept.
+    pub cache_budget: crate::mailstore::CacheBudget,
+    pub account_budget: std::collections::BTreeMap<String, crate::mailstore::CacheBudget>,
+    pub background_push: std::collections::BTreeSet<String>,
     pub background_sync: crate::mailstore::SyncLimit,
     pub account_sync: std::collections::BTreeMap<String, crate::mailstore::SyncLimit>,
     pub account_keep_mail: std::collections::BTreeMap<String, crate::mailstore::Window>,
@@ -794,6 +798,27 @@ impl Settings {
             .unwrap_or(self.background_sync)
     }
 
+    pub fn budget_for(&self, account: &str) -> crate::mailstore::CacheBudget {
+        self.account_budget
+            .get(account)
+            .copied()
+            .unwrap_or(self.cache_budget)
+    }
+    /// On demand opens only the selected conversation. Otherwise keep
+    /// speculative reads small even when local storage is unlimited.
+    pub fn automatic_read_bytes(&self, account: &str) -> u64 {
+        use crate::mailstore::{CacheBudget, SyncLimit};
+        if self.sync_for(account) == SyncLimit::OnDemand {
+            return 0;
+        }
+        match self.budget_for(account) {
+            CacheBudget::Mb100 => 512 << 10,
+            CacheBudget::Mb500 => 2 << 20,
+            CacheBudget::Gb1 => 4 << 20,
+            CacheBudget::Gb5 | CacheBudget::Unlimited => 8 << 20,
+        }
+    }
+
     pub fn keep_mail_for(&self, account: &str) -> crate::mailstore::Window {
         self.account_keep_mail
             .get(account)
@@ -845,7 +870,11 @@ impl Default for Settings {
             last_version: String::new(),
             interface_zoom: full_size(),
             language: None,
-            keep_mail: crate::mailstore::Window::default(),
+            // Missing fields in existing files use Window::default() (one year).
+            keep_mail: crate::mailstore::Window::ThirtyDays,
+            cache_budget: Default::default(),
+            account_budget: Default::default(),
+            background_push: Default::default(),
             background_sync: Default::default(),
             account_sync: Default::default(),
             account_keep_mail: Default::default(),
@@ -1701,7 +1730,12 @@ mod tests {
         let mut settings: Settings = serde_json::from_str(r#"{"keep_mail":"Everything"}"#).unwrap();
         assert_eq!(settings.sync_for("busy"), SyncLimit::OnDemand);
         assert_eq!(settings.keep_mail_for("busy"), Window::Everything);
+        settings
+            .account_budget
+            .insert("busy".into(), crate::mailstore::CacheBudget::Mb100);
+        settings.background_push.insert("busy".into());
         settings.background_sync = SyncLimit::Recent2000;
+        assert_eq!(settings.automatic_read_bytes("busy"), 512 << 10);
         settings
             .account_sync
             .insert("busy".into(), SyncLimit::OnDemand);
@@ -1710,6 +1744,12 @@ mod tests {
             .insert("busy".into(), Window::ThreeMonths);
         let mut back: Settings =
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(
+            back.budget_for("busy"),
+            crate::mailstore::CacheBudget::Mb100
+        );
+        assert_eq!(back.automatic_read_bytes("busy"), 0);
+        assert!(back.background_push.contains("busy"));
         assert_eq!(back.sync_for("busy"), SyncLimit::OnDemand);
         assert_eq!(back.sync_for("quiet"), SyncLimit::Recent2000);
         assert_eq!(back.keep_mail_for("busy"), Window::ThreeMonths);
@@ -1717,10 +1757,20 @@ mod tests {
         crate::accounts::remove(&mut back, "busy");
         assert_eq!(back.sync_for("busy"), SyncLimit::Recent2000);
         assert_eq!(back.keep_mail_for("busy"), Window::Everything);
+        assert_eq!(
+            back.budget_for("busy"),
+            crate::mailstore::CacheBudget::Mb500
+        );
+        assert_eq!(back.automatic_read_bytes("busy"), 2 << 20);
+        assert!(!back.background_push.contains("busy"));
     }
 
     #[test]
-    fn mail_is_kept_a_year_unless_chosen() {
+    fn new_settings_limit_history_but_old_settings_keep_the_previous_window() {
+        assert_eq!(
+            Settings::default().keep_mail,
+            crate::mailstore::Window::ThirtyDays
+        );
         let kept_before: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(kept_before.keep_mail, crate::mailstore::Window::OneYear);
         let chosen = Settings {

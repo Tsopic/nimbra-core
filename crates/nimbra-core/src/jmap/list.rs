@@ -8,6 +8,9 @@
 
 use std::collections::HashMap;
 
+mod query;
+pub(super) use query::QueryPages;
+
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
 
@@ -131,9 +134,12 @@ impl Client {
             .collect())
     }
 
-    /// A page of a mailbox (`Provider::threads_page`): `page` is how many threads came
-    /// before it. Blocking (network: one request, two when the threads have more messages
-    /// than the server gives at once).
+    /// A page of a mailbox (`Provider::threads_page`). The token for the next page anchors
+    /// it on this one's last message (`a1:<position>:<id>`); should the server no longer
+    /// have that message, its position is used. A bare position is still accepted.
+    /// The first page is kept and, asked for again, brought up to date by a delta
+    /// (`query::page_delta`). Blocking (network: one request, two when the threads have
+    /// more messages than the server gives at once or a delta found a changed thread).
     pub(super) fn page(
         &self,
         view: View,
@@ -141,25 +147,29 @@ impl Client {
         limit: usize,
         page: Option<&str>,
     ) -> Result<(Vec<Summary>, Option<String>)> {
-        let offset: usize = match page {
-            Some(page) => page.parse().context("unexpected page token")?,
-            None => 0,
-        };
+        let (offset, anchor) = query::cursor(page)?;
         let mailboxes = self.mailboxes()?;
         let Some(filter) = mailboxes.filter(view, label_id)? else {
             return Ok((Vec::new(), None));
         };
+        let limit = self.page_limit(limit)?;
+        if page.is_none()
+            && let Some(found) = self.page_delta(view, &filter, limit, &mailboxes)
+        {
+            return Ok(found);
+        }
         let account = self.account_id()?;
-        // The page and the one past it, which says whether there is more, are read at once.
-        let limit = limit
-            .min(self.session()?.limits.get.saturating_sub(1))
-            .max(1);
         let mut batch = Batch::new();
-        let query = batch.add(
-            "Email/query",
-            json!({ "accountId": account, "filter": filter, "sort": newest_first(),
-                "collapseThreads": true, "position": offset, "limit": limit + 1 }),
-        );
+        // The page and the one past it, which says whether there is more, are read at once.
+        let mut args = json!({ "accountId": account, "filter": filter, "sort": newest_first(),
+            "collapseThreads": true, "position": offset, "limit": limit + 1,
+            "calculateTotal": true });
+        if let Some(anchor) = anchor {
+            args.as_object_mut().unwrap().remove("position");
+            args["anchor"] = json!(anchor);
+            args["anchorOffset"] = json!(1);
+        }
+        let query = batch.add("Email/query", args);
         let found = batch.add(
             "Email/get",
             json!({ "accountId": account, "#ids": back(&query, "Email/query", "/ids"),
@@ -176,9 +186,29 @@ impl Client {
                 "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
                 "properties": ROW }),
         );
+        // A search's highlighted previews, in the same request.
+        let snippets = (view.base() == View::Search).then(|| {
+            batch.add(
+                "SearchSnippet/get",
+                json!({ "accountId": account, "filter": filter,
+                    "#emailIds": back(&query, "Email/query", "/ids") }),
+            )
+        });
         let answers = self.call(&batch)?;
-        let matched = ids_in(answers.of(&query, "Email/query")?, "ids");
-        let thread_of: HashMap<String, String> = emails_in(answers.of(&found, "Email/get")?)
+        let answer = match answers.of(&query, "Email/query") {
+            Err(error) if anchor.is_some() && refused_for(&error, "anchorNotFound") => {
+                // Read again from the position, once: that page is not anchored.
+                return self.page(view, label_id, limit, Some(&offset.to_string()));
+            }
+            answer => answer?,
+        };
+        let matched = query::strict_ids(&answer["ids"]).context("invalid query ids")?;
+        if matched.len() > limit + 1 {
+            return Err(anyhow!("too many query ids"));
+        }
+        let position = query::number(&answer["position"]).unwrap_or(offset);
+        let found = answers.of(&found, "Email/get")?;
+        let mut thread_of: HashMap<String, String> = emails_in(found)
             .into_iter()
             .map(|email| (email.id, email.thread_id))
             .collect();
@@ -208,15 +238,43 @@ impl Client {
         }
         let recipient = matches!(view.base(), View::Sent | View::Drafts);
         let receiver = self.receiver();
-        let rows = order
+        let mut rows: Vec<Summary> = order
             .iter()
             .filter_map(|id| {
                 let emails = by_thread.get(id.as_str())?;
                 Some(row(id, emails, recipient, &mailboxes, &receiver))
             })
             .collect();
-        let next = (matched.len() > limit).then(|| (offset + limit).to_string());
+        if let Some(Ok(answer)) = snippets.map(|call| answers.of(&call, "SearchSnippet/get")) {
+            let shown = &matched[..matched.len().min(limit)];
+            query::apply_snippets(answer, shown, &thread_of, &mut rows);
+        }
+        if page.is_none() {
+            // The rows are as new as the state of the first `Email/get`, read before them.
+            for email in &emails {
+                thread_of.insert(email.id.clone(), email.thread_id.clone());
+            }
+            let kept = found["state"]
+                .as_str()
+                .and_then(|state| query::Rows::new(state, &mailboxes, &rows, &matched, thread_of));
+            self.remember_query(&filter, limit, answer, kept);
+        }
+        let next = if matched.len() > limit {
+            matched
+                .get(limit - 1)
+                .map(|id| query::token(id, position.saturating_add(limit)))
+        } else {
+            None
+        };
         Ok((rows, next))
+    }
+
+    /// A page's length: what was asked, no more than one `Email/get` (less the one past
+    /// the page) and 500.
+    fn page_limit(&self, limit: usize) -> Result<usize> {
+        Ok(limit
+            .min(self.session()?.limits.get.saturating_sub(1))
+            .clamp(1, 500))
     }
 
     /// Where the page after the first `count` threads starts, when there is one. Blocking
@@ -233,10 +291,17 @@ impl Client {
         let answer = self.call_one(
             "Email/query",
             json!({ "accountId": self.account_id()?, "filter": filter,
-                "sort": newest_first(), "collapseThreads": true, "position": count,
-                "limit": 1 }),
+                "sort": newest_first(), "collapseThreads": true, "position": count.saturating_sub(1),
+                "limit": if count == 0 { 1 } else { 2 } }),
         )?;
-        Ok((!ids_in(&answer, "ids").is_empty()).then(|| count.to_string()))
+        let ids = ids_in(&answer, "ids");
+        Ok(if count == 0 {
+            (!ids.is_empty()).then(|| "0".to_string())
+        } else if ids.len() > 1 {
+            Some(query::token(&ids[0], count))
+        } else {
+            None
+        })
     }
 
     /// How many conversations a search finds (`Provider::search_count`).

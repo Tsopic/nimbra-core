@@ -5,6 +5,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- Schedule JMAP submissions with FUTURERELEASE, confirm cancellations and track recipient delivery. **Breaking** for exhaustive Rust matches on `scheduled::Outcome`, which adds `Undelivered`, `Kept` and `Unavailable`.
+- Read negotiated account features, patch mailbox permissions with a state guard and manage verified notification bridges for this installation.
+- Reuse the JMAP WebSocket for small read-only requests. Report the last successful change check and coalesce contact and calendar notifications.
+- Read supported messages with Email/get body values, open attachments on demand and cap speculative reads by raw size. Complex MIME and original exports use the original blob.
+- Use Email/queryChanges for repeat listings, anchor older pages and ask for search snippets with search results.
+- Limit the live size of an account’s mail database. Drafts and pending moves stay protected. New settings retain 30 days by default and existing time windows carry over.
 - `Backfill::start_limited` stops automatic history downloads at a conversation count or the local time window. Desktop preferences support on-demand loading and independent account overrides.
 - `Provider::push_status` reports the current JMAP transport and the time of the last Email push on this stream that matched new unread inbox mail.
 - JMAP browser sign-in with PKCE and token renewal, and shared mailboxes using the owner's sign-in.

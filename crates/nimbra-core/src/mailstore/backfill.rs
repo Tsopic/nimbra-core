@@ -196,10 +196,11 @@ pub fn progress(db: &MailStore) -> Result<Progress> {
 // count limit, since scrolling and a later larger target need its next page.
 fn progress_for(db: &MailStore, limit: Option<u64>) -> Result<Progress> {
     db.read(move |db| {
+        let full = super::budget::at_capacity(db)?;
         let name = all_mail();
         let Some(kept) = mailbox(db, &name)? else {
             return Ok(Progress {
-                done: limit == Some(0),
+                done: full || limit == Some(0),
                 ..Progress::default()
             });
         };
@@ -224,7 +225,7 @@ fn progress_for(db: &MailStore, limit: Option<u64>) -> Result<Progress> {
         Ok(Progress {
             threads,
             oldest_ms,
-            done: (!kept.stale && (kept.complete || at_window)) || at_limit,
+            done: full || (!kept.stale && (kept.complete || at_window)) || at_limit,
             ..Default::default()
         })
     })

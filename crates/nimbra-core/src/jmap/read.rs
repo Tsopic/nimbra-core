@@ -1,7 +1,5 @@
-//! Reading: a thread's messages and a draft, each from its raw message (its blob) through
-//! `mime.rs`, as IMAP reads them, so what is checked of a message (its sender's
-//! authenticity, its links and images) is the same whichever way it came. A message's key,
-//! for its attachments, is its email id.
+//! Reading through the shared MIME parser: complete JMAP text bodies and ordered raw
+//! headers when safe, otherwise the original blob. Drafts always use the original.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -12,11 +10,14 @@ use super::mapping;
 use super::{Client, Email, RAW_KEPT, RAW_KEPT_BYTES, checked, gone};
 use crate::mail::{Draft, DraftGone, Message};
 
+mod selective;
+
 /// What reading a message needs besides its blob.
 const META: &[&str] = &[
     "id",
     "threadId",
     "blobId",
+    "size",
     "mailboxIds",
     "keywords",
     "receivedAt",
@@ -122,16 +123,33 @@ impl Client {
         Ok(raw)
     }
 
-    /// A thread's messages, oldest first (`Provider::thread`). Blocking (network: the
-    /// thread, then each message's blob not kept in memory).
+    /// A thread's messages, oldest first, using complete selective bodies where safe.
     pub(super) fn read_thread(&self, id: &str) -> Result<Vec<Message>> {
         let emails = self.thread_emails(id)?;
+        self.read_emails(&emails)
+    }
+
+    /// Automatic reading first budgets the entire original messages, attachments
+    /// included. Unknown sizes and overflow decline the read before any bodies or
+    /// blobs are requested, so a later MIME fallback cannot bypass this check.
+    pub(super) fn prefetch_within(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        let emails = self.thread_emails(id)?;
+        let total = emails.iter().try_fold(0u64, |total, email| {
+            total.checked_add(email.size.filter(|size| *size > 0)?)
+        });
+        if total.is_none_or(|total| total > bytes) {
+            return Ok(None);
+        }
+        self.read_emails(&emails).map(Some)
+    }
+
+    fn read_emails(&self, emails: &[Email]) -> Result<Vec<Message>> {
         let mailboxes = self.mailboxes()?;
         let receiver = self.receiver();
         let mut messages = Vec::new();
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
-        let copies = super::by_message(&emails, mailboxes.role_id("trash"));
+        let copies = super::by_message(emails, mailboxes.role_id("trash"));
         // The metadata request loaded the session. If the server just invalidated
         // it, keep this read sequential until the new budget is known.
         let limit = self
@@ -140,13 +158,21 @@ impl Client {
             .unwrap()
             .as_ref()
             .map_or(1, |s| s.limits.concurrent);
+        let selective = std::sync::Mutex::new(self.selective_messages(&copies, &receiver)?);
         ordered_downloads(
             &copies,
             limit,
-            |copies| self.raw_of(copies[0]),
-            |copies, raw| {
+            |copies| {
                 let email = copies[0];
-                if let Some(mut message) = crate::mime::message(&raw, &email.id, &receiver) {
+                if let Some(message) = selective.lock().unwrap().remove(&email.id) {
+                    return Ok(Some(message));
+                }
+                let raw = self.raw_of(email)?;
+                Ok(crate::mime::message(&raw, &email.id, &receiver))
+            },
+            |copies, message| {
+                let email = copies[0];
+                if let Some(mut message) = message {
                     if message.timestamp_ms == 0 {
                         message.timestamp_ms = email.received_ms;
                     }
