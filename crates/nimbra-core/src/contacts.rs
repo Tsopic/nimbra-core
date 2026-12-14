@@ -649,6 +649,27 @@ impl<P: Provider> Provider for Learning<P> {
     fn push_status(&self) -> Option<mail::PushStatus> {
         self.inner.push_status()
     }
+    /// Last successful account change check in this session.
+    fn last_sync(&self) -> Option<std::time::SystemTime> {
+        self.inner.last_sync()
+    }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        self.inner.as_jmap()
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        self.inner.jmap_capabilities()
+    }
+    fn collaboration_generation(&self) -> u64 {
+        self.inner.collaboration_generation()
+    }
+    fn prefetch_thread(&self, id: &str, bytes: u64) -> Result<Option<Vec<Message>>> {
+        let messages = self.inner.prefetch_thread(id, bytes)?;
+        if let Some(messages) = &messages {
+            self.contacts.learn(&thread_mets(messages));
+        }
+        Ok(messages)
+    }
     fn threads_page(
         &self,
         view: View,
@@ -742,6 +763,15 @@ impl<P: Provider> Provider for Learning<P> {
     }
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.inner.send_saved_draft(id)
+    }
+    fn schedule_saved_draft(&self, id: &str, at_ms: i64) -> Result<bool> {
+        self.inner.schedule_saved_draft(id, at_ms)
+    }
+    fn scheduled_delivery(&self, id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        self.inner.scheduled_delivery(id)
+    }
+    fn cancel_scheduled_draft(&self, id: &str) -> Result<bool> {
+        self.inner.cancel_scheduled_draft(id)
     }
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.inner.delete_draft(id)

@@ -627,3 +627,13 @@ fn a_search_page_has_its_highlights_in_the_same_request() {
     assert_eq!(server.requests().len(), before + 1);
     assert_eq!(again[0].snippet, rows[0].snippet);
 }
+
+#[test]
+fn fake_messages_say_their_size() {
+    let server = Server::start();
+    let [ana, _, _] = people(&server);
+    let client = server.client();
+    let size = server.model().emails[&ana].raw.len() as u64;
+    let emails = client.emails(&[ana], &["id", "threadId", "size"]).unwrap();
+    assert_eq!(emails[0].size, Some(size));
+}
