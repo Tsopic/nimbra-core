@@ -90,6 +90,8 @@ pub(crate) struct Model {
     pub(crate) query_snapshots: HashMap<String, Vec<String>>,
     /// `Email/query` says it cannot calculate changes, as some servers do.
     pub(crate) no_query_changes: bool,
+    /// Optional Email/get properties for body structure and body value fixtures.
+    pub(crate) body_parts: HashMap<String, Value>,
     /// Every request: method and path.
     pub(crate) asked: Vec<(String, String, String)>,
 }
@@ -986,7 +988,17 @@ fn method(
             let mut not_found = Vec::new();
             for id in ids {
                 match model.emails.get(&id) {
-                    Some(mail) => list.push(email_json(mail, &properties)),
+                    Some(mail) => {
+                        let mut item = email_json(mail, &properties);
+                        if let Some(fields) = model.body_parts.get(&id) {
+                            for name in &properties {
+                                if let Some(value) = fields.get(name) {
+                                    item[name] = value.clone();
+                                }
+                            }
+                        }
+                        list.push(item);
+                    }
                     None => not_found.push(id),
                 }
             }

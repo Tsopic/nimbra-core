@@ -10,7 +10,7 @@
 //! more changes than one answer, a mailbox layout that changed) reads the page afresh.
 use std::collections::HashSet;
 
-use super::super::Answers;
+use super::super::{Answers, reported};
 
 use super::*;
 
@@ -262,26 +262,6 @@ fn plan(
         order,
         dirty,
     })
-}
-
-/// What a failed request in a delta means: `Ok(None)` when the delta just cannot be had
-/// (a method error such as `cannotCalculateChanges`, an answer missing), and the page is
-/// read afresh; the error itself when a full read would meet it too: signed out, a request
-/// not made that is worth making later (`mail::retry_later`: offline, rate limited, busy),
-/// or held background work (`quota::Held`).
-fn reported<T>(found: Result<T>) -> Result<Option<T>> {
-    match found {
-        Ok(found) => Ok(Some(found)),
-        Err(error)
-            if crate::mail::retry_later(&error)
-                || error
-                    .chain()
-                    .any(|c| c.is::<crate::mail::SignedOut>() || c.is::<crate::quota::Held>()) =>
-        {
-            Err(error)
-        }
-        Err(_) => Ok(None),
-    }
 }
 
 impl QueryPages {

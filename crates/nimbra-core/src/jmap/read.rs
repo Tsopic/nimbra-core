@@ -1,7 +1,9 @@
-//! Reading: a thread's messages and a draft, each from its raw message (its blob) through
-//! `mime.rs`, as IMAP reads them, so what is checked of a message (its sender's
-//! authenticity, its links and images) is the same whichever way it came. A message's key,
-//! for its attachments, is its email id.
+//! Both original messages and selective reads go through the same MIME parser as
+//! IMAP, so sender authenticity, links and images are checked the same way.
+//! Drafts, attachments and exports always use the original blob.
+
+mod selective;
+pub(super) use selective::Projection;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -36,8 +38,8 @@ fn keep_raw(kept: &mut VecDeque<(String, Arc<Vec<u8>>)>, key: &str, raw: Arc<Vec
 }
 
 /// Download only the next pair, consuming it in input order before starting another.
-/// This bounds both live downloads and completed raw messages awaiting MIME parsing:
-/// downloads take no API request slot (`Client::download_blob`), so this is their limit.
+/// This bounds both live downloads and messages being parsed. Blob downloads
+/// take no API request slot (`Client::download_blob`), so this is their limit.
 /// Background fills, and servers that take one request at a time (`limit`, at this
 /// priority), download one by one on the calling thread, which keeps its cancellation
 /// context.
@@ -122,10 +124,21 @@ impl Client {
         Ok(raw)
     }
 
-    /// A thread's messages, oldest first (`Provider::thread`). Blocking (network: the
-    /// thread, then each message's blob not kept in memory).
+    /// A thread's messages, oldest first. Ask for the structure with the usual
+    /// metadata, then read either the text values or the original for each message.
     pub(super) fn read_thread(&self, id: &str) -> Result<Vec<Message>> {
-        let emails = self.thread_emails(id)?;
+        let mut properties = META.to_vec();
+        properties.push("bodyStructure");
+        // A server can reject the extra property, or the tree can put a
+        // large thread over the response size or JSON nesting limit.
+        let result = self.thread_messages(id, &properties);
+        let emails = match result {
+            Err(error) if crate::mail::is_gone(&error) => return Err(error),
+            found => match super::reported(found)? {
+                Some(emails) => emails,
+                None => self.thread_emails(id)?,
+            },
+        };
         let mailboxes = self.mailboxes()?;
         let receiver = self.receiver();
         let mut messages = Vec::new();
@@ -143,10 +156,26 @@ impl Client {
         ordered_downloads(
             &copies,
             limit,
-            |copies| self.raw_of(copies[0]),
-            |copies, raw| {
+            |copies| {
                 let email = copies[0];
-                if let Some(mut message) = crate::mime::message(&raw, &email.id, &receiver) {
+                if let Some(plan) = &email.projection
+                    && super::is_id(&email.blob_id)
+                    && !self
+                        .raw
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(id, _)| id == &email.id)
+                    && let Some(message) = plan.read(self, email, &receiver)?
+                {
+                    return Ok(Some(message));
+                }
+                let raw = self.raw_of(email)?;
+                Ok(crate::mime::message(&raw, &email.id, &receiver))
+            },
+            |copies, message| {
+                let email = copies[0];
+                if let Some(mut message) = message {
                     if message.timestamp_ms == 0 {
                         message.timestamp_ms = email.received_ms;
                     }

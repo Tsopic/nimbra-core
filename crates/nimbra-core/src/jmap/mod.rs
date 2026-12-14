@@ -617,6 +617,8 @@ pub(crate) struct Email {
     pub(crate) subject: String,
     pub(crate) preview: String,
     pub(crate) has_attachment: Option<bool>,
+    /// A body that can be read without fetching the files (thread reads only).
+    projection: Option<Box<read::Projection>>,
     /// Its `Authentication-Results`, topmost first.
     pub(crate) authentication: Vec<String>,
     /// Its Message-ID, without angle brackets (`messageId`), when asked for and it has one.
@@ -717,6 +719,10 @@ impl Email {
             subject: crate::mail::one_line(&text("subject")),
             preview: crate::mail::one_line(&text("preview")),
             has_attachment: value.get("hasAttachment").and_then(Value::as_bool),
+            projection: value
+                .get("bodyStructure")
+                .and_then(read::Projection::plan)
+                .map(Box::new),
             authentication: value
                 .get("header:Authentication-Results:asText:all")
                 .and_then(Value::as_array)
@@ -811,6 +817,23 @@ pub(crate) fn bin_of(
         Some(Bin::Spam)
     } else {
         Some(Bin::Trash)
+    }
+}
+
+/// A failed optional request can fall back to a full read, except when the same
+/// problem would affect both paths or the background operation has been paused.
+fn reported<T>(found: Result<T>) -> Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error)
+            if crate::mail::retry_later(&error)
+                || error
+                    .chain()
+                    .any(|c| c.is::<crate::mail::SignedOut>() || c.is::<crate::quota::Held>()) =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(None),
     }
 }
 

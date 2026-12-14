@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- JMAP can open a message with a simple text or HTML body and large attachments without downloading the files first. Opening a file still downloads the original message. Thanks, [Tsopic](https://github.com/Tsopic).
+
 ## [0.1.72] - 2026-12-13
 
 ### Breaking

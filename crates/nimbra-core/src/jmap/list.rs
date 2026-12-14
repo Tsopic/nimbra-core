@@ -390,12 +390,15 @@ impl Client {
         let account = self.account_id()?;
         let mut batch = Batch::new();
         let thread = batch.add("Thread/get", json!({ "accountId": account, "ids": [id] }));
-        let emails = batch.add(
-            "Email/get",
-            json!({ "accountId": account,
-                "#ids": back(&thread, "Thread/get", "/list/*/emailIds"),
-                "properties": properties }),
-        );
+        let mut args = json!({ "accountId": account,
+            "#ids": back(&thread, "Thread/get", "/list/*/emailIds"),
+            "properties": properties });
+        if properties.contains(&"bodyStructure") {
+            // Omit blob ids and the other unused fields on every part.
+            args["bodyProperties"] =
+                json!(["partId", "type", "name", "disposition", "size", "cid"]);
+        }
+        let emails = batch.add("Email/get", args);
         let answers = self.call(&batch)?;
         let emails = match answers.of(&emails, "Email/get") {
             Ok(answer) => emails_in(answer),
