@@ -18,9 +18,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - The optional `jmap-shared` feature adds `Server::shared` for desktop delegation. The default build keeps the original three-field `Server` literals. Shared display names are kept separate from sending identities.
 
 ### Changed
+- Reuse small JMAP notification reads during mailbox refresh and reuse parsed messages with matching account, email and blob ids.
+- Pace history downloads with foreground activity, power, network conditions and response cost. Prune expired mail in batches. **Breaking** for Rust literals of `mailstore::Progress`, which gains `waiting`.
 - **Breaking** for exhaustive Rust matches on `mailstore::Window`. Retention now includes 1, 7 and 30 days. Idle databases reclaim disk space after large trims. Older desktop builds read a short default as three months.
 
 ### Fixed
+- Avoid repeat JMAP sidebar count requests for categories absent from a complete mailbox listing.
 - Avoid an extra Keychain read when saving or removing whole credentials. Add `Store::try_names` so clients can stop a protocol switch if pending work cannot be checked.
 - Scope agenda limits to the requested calendar and report an expired shared sign-in against the mailbox that made the request.
 

@@ -38,7 +38,7 @@ impl std::fmt::Display for DraftGone {
 impl std::error::Error for DraftGone {}
 
 /// What changed since a point in the change feed.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Changes {
     /// The point to sync from next time.
     pub latest: String,

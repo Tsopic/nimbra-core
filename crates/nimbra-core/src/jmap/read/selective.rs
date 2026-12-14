@@ -254,7 +254,7 @@ impl Parts {
             .cloned()
     }
 
-    fn forget(&mut self, message_id: &str) {
+    pub(super) fn forget(&mut self, message_id: &str) {
         self.0.retain(|(id, _)| id != message_id);
     }
 }

@@ -1745,3 +1745,220 @@ fn preview_honours_a_local_move_before_reopening_the_folder() {
     assert_eq!(ids(&rows), ["t1", "t2"]);
     remove_db(&db);
 }
+
+fn written(db: &MailStore) -> u64 {
+    locked(&db.tickets.counts).0
+}
+
+/// Threads at `at`, kept directly (as an older version, or time passing, leaves them).
+fn keep_rows(db: &MailStore, rows: Vec<Summary>) {
+    db.write(move |tx| {
+        for summary in &rows {
+            put_thread(tx, summary, None)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_quiet_sync_prunes_once_an_hour_and_writes_nothing_between() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    db.set_window(Window::Everything).unwrap();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert!(db.thread("a").unwrap().is_some());
+    // `set_window` just applied it: syncs within the hour prune nothing.
+    sync(&*fake, &db, &[]).unwrap();
+    db.prune().unwrap();
+    assert_eq!(
+        db.thread("a").unwrap().map(|r| r.id),
+        Some(Some("a".into()))
+    );
+    let before = written(&db);
+    db.prune().unwrap();
+    db.prune().unwrap();
+    assert_eq!(written(&db), before);
+    // Rows that aged past the window meanwhile wait for the next due prune.
+    keep_rows(&db, vec![Fake::thread("aged", &["INBOX"], now - 400 * DAY)]);
+    db.write(|tx| set_value(tx, WINDOW, &Window::OneYear))
+        .unwrap();
+    // A changed window is due at once.
+    db.prune().unwrap();
+    assert!(db.thread("aged").unwrap().is_none());
+    keep_rows(
+        &db,
+        vec![Fake::thread("aged2", &["INBOX"], now - 400 * DAY)],
+    );
+    db.prune().unwrap();
+    assert!(db.thread("aged2").unwrap().is_some(), "not due yet");
+    locked(&db.maintenance).window = Some((Instant::now() - PRUNE_EVERY, Window::OneYear));
+    db.prune().unwrap();
+    assert!(db.thread("aged2").unwrap().is_none());
+    // Due, but nothing past the window: one batch that finds nothing, and the mailboxes
+    // keep where they were (no listing again for nothing).
+    let edges = |db: &MailStore| {
+        db.read(|db| {
+            let mut s = db.prepare("SELECT name, edge_ms, next_page, complete FROM mailboxes")?;
+            let rows = s
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+    };
+    let kept = edges(&db);
+    locked(&db.maintenance).window = None;
+    let before = written(&db);
+    db.prune().unwrap();
+    assert_eq!(written(&db), before + 1);
+    assert_eq!(edges(&db), kept);
+    assert!(db.thread("a").unwrap().is_some());
+    remove_db(&db);
+}
+
+#[test]
+fn expiry_goes_in_batches_oldest_first_and_never_takes_drafts() {
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let now = now_ms();
+    let mut rows: Vec<Summary> = (0..(PRUNE_BATCH * 2 + 20))
+        .map(|n| Fake::thread(&format!("old{n}"), &["INBOX"], now - 400 * DAY - n * 1_000))
+        .collect();
+    rows.push(Fake::thread("draft", &["DRAFT"], now - 800 * DAY));
+    rows.push(Fake::thread("new", &["INBOX"], now));
+    keep_rows(&db, rows);
+    db.write(|tx| set_value(tx, WINDOW, &Window::OneYear))
+        .unwrap();
+    let before = written(&db);
+    db.prune().unwrap();
+    // Three batches (500, 500, 20), each its own transaction; `listed` was held to its
+    // size by `set_window` and is not due.
+    assert_eq!(written(&db) - before, 3);
+    assert_eq!(db.counts().unwrap().0, 2);
+    assert!(db.thread("draft").unwrap().is_some());
+    assert!(db.thread("new").unwrap().is_some());
+    remove_db(&db);
+}
+
+#[test]
+fn listed_rows_are_held_to_size_once_enough_came() {
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    db.prune().unwrap();
+    let before = written(&db);
+    let now = now_ms();
+    let rows: Vec<_> = (0..(LISTED_SLACK - 1))
+        .map(|n| {
+            let id = format!("l{n}");
+            (
+                id.clone(),
+                false,
+                "v1".to_string(),
+                Fake::thread(&id, &["INBOX"], now),
+            )
+        })
+        .collect();
+    db.keep_listed_soon(rows);
+    db.prune().unwrap();
+    // The rows' own write; no prune.
+    assert_eq!(written(&db) - before, 1);
+    db.keep_listed_soon(vec![(
+        "last".into(),
+        false,
+        "v1".into(),
+        Fake::thread("last", &["INBOX"], now),
+    )]);
+    db.prune().unwrap();
+    assert_eq!(written(&db) - before, 3);
+    assert_eq!(locked(&db.maintenance).listed, Some(0));
+    remove_db(&db);
+}
+
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn quick() -> Pace {
+    Pace {
+        pause: Duration::from_millis(1),
+        longest_wait: Duration::from_millis(5),
+    }
+}
+
+#[test]
+fn the_fill_waits_for_foreground_requests_then_goes_on() {
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let fake = inbox(120);
+    let held = foreground();
+    let nested = foreground();
+    let job = Backfill::start(fake.clone(), db.clone(), quick());
+    wait_until("held", || {
+        job.progress().waiting == Some(Waiting::Foreground)
+    });
+    drop(nested);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(job.progress().waiting, Some(Waiting::Foreground));
+    assert_eq!(db.counts().unwrap(), (0, 0));
+    drop(held);
+    wait_until("done", || !job.progress().running);
+    let done = job.progress();
+    assert!(done.done && done.waiting.is_none(), "{done:?}");
+    assert_eq!(db.counts().unwrap(), (120, 120));
+    remove_db(&db);
+}
+
+#[test]
+fn the_fill_waits_while_the_user_is_active_or_the_device_constrained() {
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let fake = inbox(120);
+    let job = Backfill::start(fake.clone(), db.clone(), quick());
+    job.pause();
+    wait_until("paused", || job.progress().waiting == Some(Waiting::Paused));
+    assert!(job.progress().paused);
+    let kept = db.counts().unwrap();
+    job.set_conditions(Conditions {
+        network_constrained: true,
+        ..Conditions::default()
+    });
+    job.resume();
+    wait_until("network", || {
+        job.progress().waiting == Some(Waiting::Network)
+    });
+    job.set_conditions(Conditions {
+        power_constrained: true,
+        ..Conditions::default()
+    });
+    wait_until("power", || job.progress().waiting == Some(Waiting::Power));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(db.counts().unwrap(), kept);
+    // Constraints gone, the user still at it: a few seconds' grace from the last input.
+    job.user_active();
+    job.set_conditions(Conditions::default());
+    wait_until("active", || {
+        job.progress().waiting == Some(Waiting::UserActive)
+    });
+    assert_eq!(db.counts().unwrap(), kept);
+    let started = Instant::now();
+    wait_until("done", || !job.progress().running);
+    assert!(started.elapsed() >= pacing::ACTIVITY_GRACE / 2);
+    assert!(job.progress().done);
+    assert_eq!(db.counts().unwrap(), (120, 120));
+    remove_db(&db);
+}
+
+mod scale;

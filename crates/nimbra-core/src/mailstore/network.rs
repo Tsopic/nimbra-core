@@ -47,6 +47,7 @@ pub fn initial_page(
     label_id: Option<&str>,
     count: usize,
 ) -> Result<Option<(crate::listing::Snapshot, Page)>> {
+    let _foreground = super::foreground();
     if stored_name(view, label_id).is_none()
         || db.history()?.is_some()
         || !db.read(mailboxes)?.is_empty()
@@ -83,6 +84,7 @@ pub fn page(
     cursor: Option<&str>,
     count: usize,
 ) -> Result<Page> {
+    let _foreground = super::foreground();
     page_at(client, db, view, label_id, cursor, count, PageSource::Full)
 }
 
@@ -95,6 +97,7 @@ pub fn summary_page(
     cursor: Option<&str>,
     count: usize,
 ) -> Result<Page> {
+    let _foreground = super::foreground();
     page_at(
         client,
         db,
@@ -603,6 +606,80 @@ pub struct Synced {
     pub relisted: bool,
 }
 
+/// A short-lived handoff from the notification watcher to one mailbox refresh.
+/// The weak reference identifies the connection without keeping it signed in.
+pub struct Observed {
+    client: std::sync::Weak<mail::Client>,
+    start: String,
+    writes: u64,
+    at: std::time::Instant,
+    changes: mail::Changes,
+    rows: Vec<Option<Summary>>,
+    recipients: HashMap<String, (String, String)>,
+    counts: HashMap<String, (u32, u32)>,
+    counted: Vec<String>,
+}
+
+impl Observed {
+    /// Only the bounded set of notification candidates, in memory.
+    pub fn arrivals(&self) -> HashMap<String, Summary> {
+        self.rows
+            .iter()
+            .flatten()
+            .filter(|row| {
+                self.changes.new_unread_inbox.contains(&row.id)
+                    || self.changes.new_unread_elsewhere.contains(&row.id)
+            })
+            .take(64)
+            .map(|row| (row.id.clone(), row.clone()))
+            .collect()
+    }
+    pub fn counts(&self) -> &HashMap<String, (u32, u32)> {
+        &self.counts
+    }
+
+    fn current(&self, client: &mail::Client, point: &str) -> bool {
+        self.start == point
+            && std::ptr::addr_eq(self.client.as_ptr(), client)
+            && self.writes == client.writes()
+            && self.at.elapsed() < std::time::Duration::from_secs(3)
+    }
+}
+
+/// Read the notification feed. A small JMAP change can also serve the store and
+/// notifications. On any incomplete read, leave the regular sync path intact.
+pub fn observe(
+    client: &std::sync::Arc<mail::Client>,
+    start: &str,
+    count_ids: &[String],
+) -> Result<(mail::Changes, Option<Observed>)> {
+    let writes = client.writes();
+    let changes = client.history(start)?;
+    if client.as_jmap().is_none() || changes.threads.is_empty() || changes.threads.len() > 64 {
+        return Ok((changes, None));
+    }
+    let mut recipients = HashMap::new();
+    let counts = client.counts(count_ids);
+    let Ok(rows) = client.sync_summaries(&changes.threads, &mut recipients) else {
+        return Ok((changes, None));
+    };
+    if rows.len() != changes.threads.len() || client.writes() != writes {
+        return Ok((changes, None));
+    }
+    let read = Observed {
+        client: std::sync::Arc::downgrade(client),
+        start: start.into(),
+        writes,
+        at: std::time::Instant::now(),
+        changes: changes.clone(),
+        rows,
+        recipients,
+        counts,
+        counted: count_ids.to_vec(),
+    };
+    Ok((changes, Some(read)))
+}
+
 /// Brings the whole store up to date from the account's change feed: every thread that
 /// changed is kept anew and listed in every kept mailbox it belongs in now (moved,
 /// labelled, read, starred, archived or trashed elsewhere), and one the server no longer
@@ -612,12 +689,30 @@ pub struct Synced {
 /// budget (`MailStore::prune`). `count_ids` are counted for the sidebar when anything
 /// changed, or when they are due (`listing::counts_due`). Blocking (network).
 pub fn sync(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Result<Synced> {
-    let synced = changes(client, db, count_ids)?;
+    sync_observed(client, db, count_ids, None)
+}
+
+/// As `sync`, reusing the watcher's read only at exactly the store's checkpoint.
+/// A different account, intervening write or delayed refresh falls back to the feed.
+pub fn sync_observed(
+    client: &mail::Client,
+    db: &MailStore,
+    count_ids: &[String],
+    observed: Option<Observed>,
+) -> Result<Synced> {
+    let _foreground = super::foreground();
+    let synced = changes(client, db, count_ids, observed, true)?;
     db.prune()?;
     Ok(synced)
 }
 
-fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Result<Synced> {
+fn changes(
+    client: &mail::Client,
+    db: &MailStore,
+    count_ids: &[String],
+    observed: Option<Observed>,
+    retry: bool,
+) -> Result<Synced> {
     let kept = db.read(mailboxes)?;
     let Some(point) = db.history()? else {
         if kept.is_empty() {
@@ -625,18 +720,31 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
         }
         return relist(client, db, kept, count_ids);
     };
-    let changes = match client.history(&point) {
-        Ok(changes) => changes,
-        Err(error) if error.is::<HistoryExpired>() => return relist(client, db, kept, count_ids),
-        Err(error) => return Err(error),
-    };
-    let mut recipients = HashMap::new();
+    let mut ready_counts = None;
+    let (changes, summaries, recipients) =
+        if let Some(read) = observed.filter(|r| r.current(client, &point)) {
+            if read.counted == count_ids && !read.counts.is_empty() {
+                ready_counts = Some(read.counts);
+            }
+            (read.changes, read.rows, read.recipients)
+        } else {
+            let changes = match client.history(&point) {
+                Ok(changes) => changes,
+                Err(error) if error.is::<HistoryExpired>() => {
+                    return relist(client, db, kept, count_ids);
+                }
+                Err(error) => return Err(error),
+            };
+            let mut recipients = HashMap::new();
+            let ids = &changes.threads;
+            let summaries = if !ids.is_empty() && kept.iter().any(|m| names_recipient(m.view)) {
+                client.sync_summaries(ids, &mut recipients)?
+            } else {
+                summaries(client, ids, false)?
+            };
+            (changes, summaries, recipients)
+        };
     let ids = &changes.threads;
-    let summaries = if !ids.is_empty() && kept.iter().any(|m| names_recipient(m.view)) {
-        client.sync_summaries(ids, &mut recipients)?
-    } else {
-        summaries(client, ids, false)?
-    };
     anyhow::ensure!(summaries.len() == ids.len(), "incomplete sync response");
     let rows: Vec<_> = ids.iter().cloned().zip(summaries).collect();
     let mut synced = Synced {
@@ -651,21 +759,33 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
     }
     let latest = changes.latest.clone();
     if !rows.is_empty() || latest != point {
-        db.write(move |tx| {
+        let applied = db.write(move |tx| {
+            if get_value::<String>(tx, HISTORY)?.as_deref() != Some(&point) {
+                return Ok(false);
+            }
             let all = mailboxes(tx)?;
             let cutoff = cutoff_of(tx)?;
             for (id, row) in rows {
                 let named = recipients.get(&id).map(|(n, a)| (n.as_str(), a.as_str()));
                 apply(tx, &id, row.as_ref(), named, &all, cutoff)?;
             }
-            move_point(tx, &latest)
+            move_point(tx, &latest)?;
+            Ok(true)
         })?;
+        if !applied && retry {
+            return self::changes(client, db, count_ids, None, false);
+        }
+        // Two other checks already advanced the store. Read their page and
+        // leave this stale response (including its counts) out of the result.
+        if !applied {
+            return Ok(Synced::default());
+        }
     }
     // When something changed, and once a session (and every `COUNT_EVERY`) when not.
     if !count_ids.is_empty()
         && (!changes.threads.is_empty() || crate::listing::counts_due(client, count_ids))
     {
-        synced.counts = Some(client.counts(count_ids));
+        synced.counts = Some(ready_counts.unwrap_or_else(|| client.counts(count_ids)));
     }
     Ok(synced)
 }
@@ -696,6 +816,7 @@ fn apply(
 /// said a row is out of date (Edit draft on a draft that is gone). Its row now, `None` when
 /// gone. Blocking (network).
 pub fn recheck(client: &mail::Client, db: &MailStore, thread_id: &str) -> Result<Option<Summary>> {
+    let _foreground = super::foreground();
     let ids = [thread_id.to_string()];
     let row = summaries(client, &ids, false)?.pop().flatten();
     let kept = db.read(mailboxes)?;
@@ -813,6 +934,7 @@ pub fn attachment_flags(
     ids: &[String],
     newest_ms: i64,
 ) -> Result<Vec<Option<bool>>> {
+    let _foreground = super::foreground();
     let flags = client.attachment_flags(view, label_id, ids, newest_ms)?;
     if let Some(db) = db {
         let known: Vec<(String, bool)> = ids

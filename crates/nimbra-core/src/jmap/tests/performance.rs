@@ -316,3 +316,88 @@ fn sync_benchmark_quiet_new_mail_and_sent_across_accounts() {
         assert_eq!(shape(run), first, "requests scale with mailbox size");
     }
 }
+
+#[test]
+fn notification_then_mailbox_share_one_feed_and_summary_batch() {
+    let fake = Fake::start();
+    seed(&fake, 10);
+    let client: std::sync::Arc<crate::mail::Client> = std::sync::Arc::new(fake.client());
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let (snapshot, _) = mailstore::initial_page(&*client, &db, View::Inbox, None, 30)
+        .unwrap()
+        .unwrap();
+    let ids = listing::count_ids(snapshot.labels.iter().map(|l| l.id.as_str()));
+    let before = fake.requests().len();
+    fake.deliver(
+        &message("new@bench.test", "a@example.org", ME, "Hello", "", "New"),
+        "inbox",
+        &[],
+        1_800_000_000_000,
+    );
+    let (changes, observed) = mailstore::observe(&client, &snapshot.history_id, &ids).unwrap();
+    assert_eq!(changes.new_unread_inbox.len(), 1);
+    let ready = observed.as_ref().unwrap();
+    assert_eq!(
+        ready.arrivals()[&changes.new_unread_inbox[0]].subject,
+        "Hello"
+    );
+    let counts = ready.counts().clone();
+    let update = mailstore::sync_observed(&*client, &db, &ids, observed).unwrap();
+    assert_eq!(update.changed, changes.threads);
+    assert_eq!(update.counts, Some(counts));
+    assert_eq!(db.history().unwrap().unwrap(), changes.latest);
+    assert_eq!(fake.requests().len() - before, 2);
+    assert_eq!(
+        db.preview_page(View::Inbox, None, None, 30)
+            .unwrap()
+            .rows
+            .len(),
+        11
+    );
+    db.close();
+}
+
+#[test]
+fn notification_read_is_discarded_after_an_edit_or_a_different_checkpoint_or_connection() {
+    use crate::mail::Provider;
+    let fake = Fake::start();
+    seed(&fake, 10);
+    let original = std::sync::Arc::new(fake.client());
+    let client: std::sync::Arc<crate::mail::Client> = original.clone();
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let (snapshot, _) = mailstore::initial_page(&*client, &db, View::Inbox, None, 30)
+        .unwrap()
+        .unwrap();
+    let ids = listing::count_ids([]);
+    fake.deliver(
+        &message("a@bench.test", "a@example.org", ME, "First", "", "One"),
+        "inbox",
+        &[],
+        1_800_000_000_000,
+    );
+    let (_, read) = mailstore::observe(&client, &snapshot.history_id, &ids).unwrap();
+    assert!(read.is_some());
+    original.wrote();
+    let before = fake.requests().len();
+    mailstore::sync_observed(&*client, &db, &ids, read).unwrap();
+    assert!(fake.requests().len() > before);
+    let (_, stale) = mailstore::observe(&client, &snapshot.history_id, &ids).unwrap();
+    let update = mailstore::sync_observed(&*client, &db, &ids, stale).unwrap();
+    assert!(update.changed.is_empty());
+    let point = db.history().unwrap().unwrap();
+    fake.deliver(
+        &message("b@bench.test", "b@example.org", ME, "Second", "", "Two"),
+        "inbox",
+        &[],
+        1_800_000_010_000,
+    );
+    let (_, read) = mailstore::observe(&client, &point, &ids).unwrap();
+    let other = fake.client();
+    other.labels().unwrap();
+    let before = fake.requests().len();
+    mailstore::sync_observed(&other, &db, &ids, read).unwrap();
+    assert!(fake.requests().len() > before);
+    db.close();
+}

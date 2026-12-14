@@ -2,7 +2,9 @@
 //! IMAP, so sender authenticity, links and images are checked the same way.
 //! Drafts and exports always use the original blob.
 
+mod parsed;
 mod selective;
+pub(super) use parsed::Parsed;
 pub(super) use selective::{Parts, Projection};
 
 use std::cmp::Reverse;
@@ -228,7 +230,8 @@ impl Client {
     }
 
     /// Reads these copy groups, each with its place in the thread (`by_message`), adding
-    /// the messages read to `read` in the groups' order.
+    /// the messages read to `read` in the groups' order. Messages parsed before (`Parsed`)
+    /// are neither asked for nor parsed again; their labels come from `groups`.
     fn read_groups(
         &self,
         groups: &[(usize, Vec<&Email>)],
@@ -236,17 +239,42 @@ impl Client {
         receiver: &Receiver,
         read: &mut Vec<(usize, Message)>,
     ) -> Result<()> {
-        let first: Vec<&Email> = groups.iter().map(|(_, copies)| copies[0]).collect();
-        let mut projected = self.projected(&first, receiver)?;
-        // The metadata request loaded the session. If the server just invalidated
-        // it, keep this read sequential until the new budget is known.
-        let limit = self
+        // The account the metadata was read in. Without a session, nothing is reused.
+        let account = self
             .session
             .lock()
             .unwrap()
             .as_ref()
-            .map_or(1, |s| s.limits.concurrent);
-        let ready: std::collections::HashSet<_> = projected.keys().cloned().collect();
+            .map(|s| s.account_id.clone());
+        let mut parsed = self.parsed_of(groups, account.as_deref());
+        let first: Vec<&Email> = groups
+            .iter()
+            .map(|(_, copies)| copies[0])
+            .filter(|email| !parsed.contains_key(&email.id))
+            .collect();
+        let mut projected = self.projected(&first, receiver)?;
+        // The metadata request loaded the session. If the server just invalidated
+        // it, keep this read sequential until the new budget is known.
+        let (limit, same) = self
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or((1, false), |s| {
+                (s.limits.concurrent, account.as_ref() == Some(&s.account_id))
+            });
+        // Keep what this read parses only while the session is still that account's.
+        let account = account.filter(|_| same);
+        if let Some(account) = &account {
+            let mut kept = self.parsed.lock().unwrap();
+            for email in &first {
+                if let Some(message) = projected.get(&email.id) {
+                    kept.keep(account, &email.id, &email.blob_id, message);
+                }
+            }
+        }
+        let ready: std::collections::HashSet<_> =
+            projected.keys().chain(parsed.keys()).cloned().collect();
         ordered_downloads(
             groups,
             limit,
@@ -260,7 +288,16 @@ impl Client {
             },
             |(at, copies), message| {
                 let email = copies[0];
-                if let Some(mut message) = message.or_else(|| projected.remove(&email.id)) {
+                if let (Some(message), Some(account)) = (&message, &account) {
+                    self.parsed
+                        .lock()
+                        .unwrap()
+                        .keep(account, &email.id, &email.blob_id, message);
+                }
+                let message = message
+                    .or_else(|| parsed.remove(&email.id).map(|m| parsed::copy(&m)))
+                    .or_else(|| projected.remove(&email.id));
+                if let Some(mut message) = message {
                     if message.timestamp_ms == 0 {
                         message.timestamp_ms = email.received_ms;
                     }
@@ -276,6 +313,44 @@ impl Client {
                 Ok(())
             },
         )
+    }
+
+    /// The groups' messages already parsed in this account, by email id. An email kept
+    /// with another blob is not reused, and its raw content and files are forgotten too.
+    fn parsed_of(
+        &self,
+        groups: &[(usize, Vec<&Email>)],
+        account: Option<&str>,
+    ) -> std::collections::HashMap<String, std::sync::Arc<Message>> {
+        let mut found = std::collections::HashMap::new();
+        let Some(account) = account else {
+            return found;
+        };
+        let mut changed = Vec::new();
+        {
+            let mut kept = self.parsed.lock().unwrap();
+            for (_, copies) in groups {
+                let email = copies[0];
+                match kept.find(account, &email.id, &email.blob_id) {
+                    parsed::Found::Hit(message) => {
+                        found.insert(email.id.clone(), message);
+                    }
+                    parsed::Found::Changed => changed.push(email.id.as_str()),
+                    parsed::Found::Miss => {}
+                }
+            }
+        }
+        if !changed.is_empty() {
+            self.raw
+                .lock()
+                .unwrap()
+                .retain(|(id, _)| !changed.contains(&id.as_str()));
+            let mut parts = self.parts.lock().unwrap();
+            for id in changed {
+                parts.forget(id);
+            }
+        }
+        found
     }
 
     /// Whether a message is a draft here: in Drafts (or marked one, `$draft`).

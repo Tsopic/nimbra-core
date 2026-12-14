@@ -331,3 +331,195 @@ fn a_progressive_read_of_a_short_thread_is_one_batch() {
         .unwrap();
     assert_eq!(whole, [3]);
 }
+
+fn reply(fake: &crate::jmap::fake::Fake, n: i64, body: &str) -> String {
+    use crate::jmap::fake::{ME, message};
+    let raw = message(
+        &format!("long-{n}@x.test"),
+        "Ana <ana@x.test>",
+        ME,
+        "Long",
+        "In-Reply-To: <long-0@x.test>\r\n",
+        body,
+    )
+    .replace("Date: Thu, 3 Dec 2026 10:00:00 +0000\r\n", "");
+    fake.deliver(&raw, "inbox", &[], 1_000 + n)
+}
+
+fn blob_of(fake: &crate::jmap::fake::Fake, id: &str) -> String {
+    fake.model().emails[id].blob.clone()
+}
+
+#[test]
+fn a_new_reply_downloads_and_parses_only_itself() {
+    use crate::jmap::fake::Fake;
+
+    let fake = Fake::start();
+    let (mut ids, thread) = long_thread(&fake, 3);
+    let client = fake.client();
+    assert_eq!(client.read_thread(&thread).unwrap().len(), 3);
+    assert_eq!(download_paths(&fake).len(), 3);
+    // Past what raw content is kept: only the parsed messages are left.
+    client.raw.lock().unwrap().clear();
+    ids.push(reply(&fake, 3, "Body 3"));
+    let messages = client.read_thread(&thread).unwrap();
+    assert_eq!(
+        messages.iter().map(|m| &m.key).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m.snippet.as_str())
+            .collect::<Vec<_>>(),
+        ["Body 0", "Body 1", "Body 2", "Body 3"]
+    );
+    assert_eq!(
+        messages.iter().map(|m| m.timestamp_ms).collect::<Vec<_>>(),
+        [1_000_000, 1_001_000, 1_002_000, 1_003_000]
+    );
+    let paths = download_paths(&fake);
+    assert_eq!(paths.len(), 4);
+    assert!(paths[3].contains(&format!("/{}/", blob_of(&fake, &ids[3]))));
+}
+
+#[test]
+fn reused_messages_take_their_labels_from_the_latest_metadata() {
+    use crate::jmap::fake::Fake;
+
+    let fake = Fake::start();
+    let (ids, thread) = long_thread(&fake, 2);
+    let client = fake.client();
+    let first = client.read_thread(&thread).unwrap();
+    assert!(first.iter().all(|m| m.unread && m.bin.is_none()));
+    let trash = fake.model().role("trash");
+    {
+        let mut model = fake.model();
+        model
+            .emails
+            .get_mut(&ids[0])
+            .unwrap()
+            .keywords
+            .insert(crate::jmap::mapping::SEEN.into());
+        model.emails.get_mut(&ids[1]).unwrap().mailboxes = [trash].into_iter().collect();
+    }
+    client.raw.lock().unwrap().clear();
+    let before = download_paths(&fake).len();
+    let again = client.read_thread(&thread).unwrap();
+    assert_eq!(download_paths(&fake).len(), before);
+    assert!(!again[0].unread && again[0].bin.is_none());
+    assert!(again[1].unread);
+    assert_eq!(again[1].bin, Some(crate::mail::Bin::Trash));
+}
+
+#[test]
+fn another_blob_for_the_same_email_is_read_afresh() {
+    use crate::jmap::fake::{Fake, ME, message};
+    use crate::mail::{ORIGINAL, Provider};
+
+    let fake = Fake::start();
+    let (ids, thread) = long_thread(&fake, 2);
+    let client = fake.client();
+    client.read_thread(&thread).unwrap();
+    let changed = message(
+        "long-1@x.test",
+        "Ana <ana@x.test>",
+        ME,
+        "Long",
+        "In-Reply-To: <long-0@x.test>\r\n",
+        "Changed body",
+    )
+    .replace("Date: Thu, 3 Dec 2026 10:00:00 +0000\r\n", "");
+    {
+        let mut model = fake.model();
+        model
+            .blobs
+            .insert("Bchanged".into(), changed.clone().into_bytes());
+        let mail = model.emails.get_mut(&ids[1]).unwrap();
+        mail.blob = "Bchanged".into();
+        mail.raw = changed.clone().into_bytes();
+    }
+    // Its raw content, kept under the email's id, is dropped with the parsed message.
+    let messages = client.read_thread(&thread).unwrap();
+    assert_eq!(messages[0].snippet, "Body 0");
+    assert_eq!(messages[1].snippet, "Changed body");
+    let paths = download_paths(&fake);
+    assert_eq!(paths.len(), 3);
+    assert!(paths[2].contains("/Bchanged/"));
+    assert_eq!(
+        client.download(&ids[1], ORIGINAL).unwrap(),
+        changed.as_bytes()
+    );
+    assert_eq!(download_paths(&fake).len(), 3);
+}
+
+#[test]
+fn forgetting_rows_drops_the_parsed_messages() {
+    use crate::jmap::fake::Fake;
+    use crate::mail::Provider;
+
+    let fake = Fake::start();
+    let (_, thread) = long_thread(&fake, 2);
+    let client = fake.client();
+    client.read_thread(&thread).unwrap();
+    client.forget_rows();
+    client.read_thread(&thread).unwrap();
+    assert_eq!(download_paths(&fake).len(), 4);
+}
+
+#[test]
+fn progressive_reads_reuse_what_a_cancelled_read_parsed() {
+    use crate::jmap::fake::Fake;
+    use std::ops::ControlFlow;
+
+    let fake = Fake::start();
+    let (mut ids, thread) = long_thread(&fake, 6);
+    let client = fake.client();
+    let stopped = client
+        .read_thread_progressive(&thread, 2, &mut |_| ControlFlow::Break(()))
+        .unwrap();
+    assert!(stopped.is_none());
+    assert_eq!(download_paths(&fake).len(), 2);
+    client.raw.lock().unwrap().clear();
+    ids.push(reply(&fake, 6, "Body 6"));
+    let mut batches = Vec::new();
+    let all = client
+        .read_thread_progressive(&thread, 2, &mut |batch| {
+            batches.push(batch.iter().map(|m| m.key.clone()).collect::<Vec<_>>());
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
+    // The batches are as before: newest first, doubling.
+    assert_eq!(
+        batches,
+        [ids[5..7].to_vec(), ids[1..5].to_vec(), ids[0..1].to_vec()]
+    );
+    assert_eq!(
+        all.iter().map(|m| &m.key).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    // The two read before are not downloaded again: five more, each once.
+    let mut paths = download_paths(&fake);
+    assert_eq!(paths.len(), 7);
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 7);
+}
+
+#[test]
+fn foreground_reads_of_parsed_messages_need_no_download() {
+    use crate::jmap::fake::Fake;
+
+    let fake = Fake::start();
+    let (_, thread) = long_thread(&fake, 4);
+    let client = fake.client();
+    quota::interactive(|| client.read_thread(&thread).unwrap());
+    client.raw.lock().unwrap().clear();
+    let before = download_paths(&fake).len();
+    for priority in [Priority::Interactive, Priority::Foreground] {
+        let read = quota::with(priority, || client.read_thread(&thread).unwrap());
+        assert_eq!(read.len(), 4);
+    }
+    assert_eq!(download_paths(&fake).len(), before);
+}

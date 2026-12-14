@@ -643,7 +643,7 @@ pub struct CountClock {
 }
 
 impl CountClock {
-    /// The labels in `counts` were counted now (each one the server answered for).
+    /// The server settled these ids, including those absent from a complete listing.
     pub fn counted<'a>(&self, ids: impl IntoIterator<Item = &'a String>) {
         let now = std::time::Instant::now();
         let mut counted = self.counted.lock().unwrap_or_else(|e| e.into_inner());

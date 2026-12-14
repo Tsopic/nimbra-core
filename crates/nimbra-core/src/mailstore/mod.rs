@@ -22,6 +22,7 @@ pub(super) mod budget;
 pub use budget::CacheBudget;
 mod import;
 mod network;
+mod pacing;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -40,11 +41,14 @@ use crate::rich::Block;
 use crate::store::{DbKey, Store};
 
 pub use backfill::{
-    Backfill, Pace, Progress, Step, SyncLimit, Window, backfill_step, progress as backfill_progress,
+    Backfill, Foreground, Pace, Progress, Step, SyncLimit, Window, backfill_step, foreground,
+    progress as backfill_progress,
 };
 pub use network::{
-    Page, Synced, attachment_flags, initial_page, page, recheck, summary_page, sync,
+    Observed, Page, Synced, attachment_flags, initial_page, observe, page, recheck, summary_page,
+    sync, sync_observed,
 };
+pub use pacing::{Conditions, Waiting};
 
 /// The schema's version, in `PRAGMA user_version`: 2 added `threads.authenticity`
 /// (`migrate`).
@@ -61,6 +65,14 @@ const FOLDER: &str = "mail";
 const FILE: &str = "mail.db";
 /// The most words of a search.
 const SEARCH_WORDS: usize = 16;
+/// How often `prune` (after every sync) looks for threads past the window: the window is
+/// days long, so an hour late costs nothing, and most syncs then write nothing at all.
+const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Threads (and listed rows) one prune transaction takes out, so a large expiry never
+/// holds the writer long in front of foreground writes.
+const PRUNE_BATCH: i64 = 500;
+/// Listed rows kept since `listed` was last held to `MOST_LISTED` before it is again.
+const LISTED_SLACK: u64 = 1_000;
 
 /// Each database open in this process, by path: an account opened twice shares one.
 /// (Entries of databases gone are dropped when another is opened.)
@@ -128,6 +140,18 @@ pub struct MailStore {
     /// Read or written since the connections last let go of their pages (`QUIET`).
     used: Arc<AtomicBool>,
     closed: AtomicBool,
+    /// What `prune` last did, so a quiet sync need not do it again.
+    maintenance: Mutex<Maintenance>,
+}
+
+/// When `prune` last went through the store, this session (the first sync of a session
+/// always does).
+#[derive(Debug, Default)]
+struct Maintenance {
+    /// When the window was last applied, and which.
+    window: Option<(Instant, Window)>,
+    /// Listed rows kept since `listed` was last held to its size, `None` before it was.
+    listed: Option<u64>,
 }
 
 impl Drop for MailStore {
@@ -234,6 +258,7 @@ impl MailStore {
             readers,
             used,
             closed: AtomicBool::new(false),
+            maintenance: Mutex::default(),
         })
     }
 
@@ -623,12 +648,17 @@ impl MailStore {
     /// Keeps the messages of a row that has them (`Row::loaded`), as an app holds it.
     /// False when it has none or the store has no row for it. Blocking (disk).
     pub fn keep_content(&self, row: &Row) -> Result<bool> {
+        Ok(self.keep_content_sized(row)?.is_some())
+    }
+
+    /// `keep_content`, and the bytes kept (`None` when nothing was): for the fill's pace.
+    pub(crate) fn keep_content_sized(&self, row: &Row) -> Result<Option<u64>> {
         let (Some(id), true) = (row.id.clone(), row.loaded) else {
-            return Ok(false);
+            return Ok(None);
         };
         let content = Content::of(row);
         let html = row.html.clone();
-        self.write(move |tx| put_content(tx, &id, &content, html.as_deref()))
+        self.write(move |tx| put_content_sized(tx, &id, &content, html.as_deref()))
     }
 
     /// `keep_content` without waiting, after what was handed to the writer before. For the
@@ -680,7 +710,16 @@ impl MailStore {
         let now = now_ms();
         let before = self.read(|db| Ok(window_of(db)?.cutoff_ms(now)))?;
         self.write(move |tx| set_value(tx, WINDOW, &window))?;
-        self.prune()?;
+        self.write(move |tx| {
+            if let Some(cutoff) = window.cutoff_ms(now_ms()) {
+                prune_window(tx, cutoff)?;
+            }
+            prune_listed(tx)
+        })?;
+        *locked(&self.maintenance) = Maintenance {
+            window: Some((Instant::now(), window)),
+            listed: Some(0),
+        };
         // Shorter: the space of what went is given back, as a clear gives it.
         if window
             .cutoff_ms(now)
@@ -697,6 +736,11 @@ impl MailStore {
 
     /// Queue the same retention change without blocking the UI.
     pub fn set_window_soon(&self, window: Window) {
+        // Done in the queue before any later sync's prune, which then has nothing to do.
+        *locked(&self.maintenance) = Maintenance {
+            window: Some((Instant::now(), window)),
+            listed: Some(0),
+        };
         self.hand_over(Box::new(move |connection| {
             let result = in_transaction(connection, |tx| {
                 let old = window_of(tx)?;
@@ -724,14 +768,54 @@ impl MailStore {
         }));
     }
 
-    /// Keep mail within its window. Any account budget also applies at commit.
+    /// Keep mail within its window, and `listed` to its size. Called after every sync, so
+    /// it does only what is due: the window at most every `PRUNE_EVERY` (or when it
+    /// changed), and only when a thread is past it, in batches of `PRUNE_BATCH` (one
+    /// transaction each, so foreground writes go between them); `listed` once
+    /// `LISTED_SLACK` rows came since. A quiet sync writes nothing here. Any account
+    /// budget also applies at commit. Blocking (disk).
     pub fn prune(&self) -> Result<()> {
-        self.write(move |tx| {
-            if let Some(cutoff) = window_of(tx)?.cutoff_ms(now_ms()) {
-                prune_window(tx, cutoff)?;
+        let window = self.window()?;
+        let due = {
+            let done = locked(&self.maintenance);
+            let window_due = done
+                .window
+                .is_none_or(|(at, was)| was != window || at.elapsed() >= PRUNE_EVERY);
+            let listed_due = done.listed.is_none_or(|kept| kept >= LISTED_SLACK);
+            (window_due, listed_due)
+        };
+        if due.0 {
+            if let Some(cutoff) = window.cutoff_ms(now_ms()) {
+                self.expire(cutoff)?;
             }
-            prune_listed(tx)
-        })
+            locked(&self.maintenance).window = Some((Instant::now(), window));
+        }
+        if due.1 {
+            self.write(prune_listed)?;
+            locked(&self.maintenance).listed = Some(0);
+        }
+        Ok(())
+    }
+
+    /// Takes out what is past `cutoff`, oldest first, a batch a transaction; what is left
+    /// meanwhile stays one contiguous run at the end of each list. Mailboxes are set down
+    /// to the window once nothing is left, and only if something went or a mailbox
+    /// reached past it, so a complete mailbox is not listed again for nothing.
+    fn expire(&self, cutoff: i64) -> Result<()> {
+        let mut went = false;
+        loop {
+            let done = self.write(move |tx| {
+                let (gone, more) = expire_some(tx, cutoff, PRUNE_BATCH)?;
+                if !more && (went || gone || reaches_past(tx, cutoff)?) {
+                    window_edges(tx, cutoff)?;
+                }
+                Ok((gone, more))
+            })?;
+            went |= done.0;
+            if !done.1 {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -760,6 +844,47 @@ fn in_window(summary: &Summary, cutoff: Option<i64>) -> bool {
         || summary.labels.iter().any(|l| l == "DRAFT")
 }
 
+/// One batch of `MailStore::expire`: at most `batch` threads and `batch` listed rows past
+/// `cutoff`, oldest first (drafts and pending work never). Whether any went, and whether
+/// more may be left.
+fn expire_some(tx: &Transaction, cutoff: i64, batch: i64) -> Result<(bool, bool)> {
+    let listed = tx.execute(
+        &format!(
+            "DELETE FROM listed WHERE (id, recipient) IN
+             (SELECT id, recipient FROM listed WHERE timestamp_ms < ?1 AND {NOT_A_DRAFT_ROW}
+              ORDER BY timestamp_ms LIMIT ?2)"
+        ),
+        params![cutoff, batch],
+    )?;
+    let rows = {
+        let mut statement = tx.prepare_cached(&format!(
+            "SELECT rowid FROM threads WHERE timestamp_ms < ?1 AND {NOT_A_DRAFT}
+             ORDER BY timestamp_ms LIMIT ?2"
+        ))?;
+        statement
+            .query_map(params![cutoff, batch], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    for rowid in &rows {
+        tx.execute("DELETE FROM search WHERE rowid = ?1", [rowid])?;
+        tx.execute("DELETE FROM threads WHERE rowid = ?1", [rowid])?;
+    }
+    let more = listed as i64 >= batch || rows.len() as i64 >= batch;
+    Ok((listed > 0 || !rows.is_empty(), more))
+}
+
+/// Whether a mailbox (Drafts aside) claims to be kept further back than `cutoff`. One
+/// already down to an earlier window (`at_window`) with nothing past this one claims
+/// nothing more, and keeps its place.
+fn reaches_past(tx: &Transaction, cutoff: i64) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM mailboxes
+                        WHERE view <> ?2 AND edge_ms < ?1 AND at_window = 0)",
+        params![cutoff, View::Drafts.number() as i64],
+        |r| r.get(0),
+    )?)
+}
+
 fn prune_window(tx: &Transaction, cutoff: i64) -> Result<()> {
     tx.execute(
         &format!("DELETE FROM listed WHERE timestamp_ms < ?1 AND {NOT_A_DRAFT_ROW}"),
@@ -776,8 +901,12 @@ fn prune_window(tx: &Transaction, cutoff: i64) -> Result<()> {
         &format!("DELETE FROM threads WHERE timestamp_ms < ?1 AND {NOT_A_DRAFT}"),
         params![cutoff],
     )?;
-    // Each mailbox that had more than the window now has it down to the window; where
-    // the server's page past it starts is found again from the top (`network::extend`).
+    window_edges(tx, cutoff)
+}
+
+/// Each mailbox that had more than the window now has it down to the window; where the
+/// server's page past it starts is found again from the top (`network::extend`).
+fn window_edges(tx: &Transaction, cutoff: i64) -> Result<()> {
     tx.execute(
         "UPDATE mailboxes SET edge_ms = ?1, edge_id = ?2, next_page = NULL, complete = 0,
          at_window = 1
@@ -1446,6 +1575,9 @@ impl MailStore {
         if rows.is_empty() {
             return;
         }
+        if let Some(kept) = locked(&self.maintenance).listed.as_mut() {
+            *kept += rows.len() as u64;
+        }
         self.write_soon(move |tx| {
             let cutoff = cutoff_of(tx)?;
             let mut statement = tx.prepare_cached(
@@ -1736,8 +1868,18 @@ fn index(tx: &Transaction, rowid: i64) -> Result<()> {
 }
 
 fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>) -> Result<bool> {
+    Ok(put_content_sized(tx, id, content, html)?.is_some())
+}
+
+/// `put_content`, and the bytes it kept.
+fn put_content_sized(
+    tx: &Transaction,
+    id: &str,
+    content: &Content,
+    html: Option<&str>,
+) -> Result<Option<u64>> {
     let Some(kept) = stored_thread(tx, id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let data = serde_json::to_vec(content)?;
     let bytes = data.len() + html.map_or(0, str::len);
@@ -1758,7 +1900,7 @@ fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>
         ],
     )?;
     index(tx, kept.rowid)?;
-    Ok(true)
+    Ok(Some(bytes as u64))
 }
 
 fn get_value<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {

@@ -428,3 +428,34 @@ fn the_cache_is_bounded_and_keeps_the_newest() {
     parts.clear();
     assert!(parts.0.is_empty());
 }
+
+#[test]
+fn a_reread_thread_reuses_selectively_read_messages() {
+    for pair in [false, true] {
+        let fake = Fake::start();
+        let client = fake.client();
+        let (raw, id, thread) = with_blobs(&fake, pair);
+        let values = || {
+            fake.requests()
+                .iter()
+                .flat_map(|calls| calls.as_array().unwrap().clone())
+                .filter(|call| call[1]["fetchTextBodyValues"] == true)
+                .count()
+        };
+        let first = client.thread(&thread).unwrap().pop().unwrap();
+        assert_eq!(values(), 1);
+        let again = client.thread(&thread).unwrap().pop().unwrap();
+        // No second body request and no original download.
+        assert_eq!(values(), 1);
+        assert_eq!(downloads(&fake), 0);
+        assert_eq!(again.attachments, first.attachments);
+        assert_eq!(again.html, first.html);
+        assert_eq!(again.snippet, first.snippet);
+        // Its files still open from their own blobs, without the original.
+        let number = &again.attachments[1].attachment_id;
+        let expected = crate::mime::attachment(raw.as_bytes(), number).unwrap();
+        assert_eq!(client.download(&id, number).unwrap(), expected);
+        assert_eq!(downloads(&fake), 1);
+        assert_eq!(client.download(&id, ORIGINAL).unwrap(), raw.as_bytes());
+    }
+}

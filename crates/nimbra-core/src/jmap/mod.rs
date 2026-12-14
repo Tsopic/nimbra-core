@@ -1011,6 +1011,7 @@ pub struct Client {
     watch: Arc<events::Watch>,
     last_sync: Mutex<Option<std::time::SystemTime>>,
     parts: Mutex<read::Parts>,
+    parsed: Mutex<read::Parsed>,
     query_pages: Mutex<list::QueryPages>,
 }
 
@@ -1069,6 +1070,7 @@ impl Client {
             watch: Arc::default(),
             last_sync: Mutex::default(),
             parts: Mutex::default(),
+            parsed: Mutex::default(),
             query_pages: Mutex::default(),
         }
     }
@@ -1310,6 +1312,7 @@ impl Provider for Client {
     fn forget_rows(&self) {
         self.raw.lock().unwrap().clear();
         self.parts.lock().unwrap().clear();
+        self.parsed.lock().unwrap().clear();
         self.forget_mailboxes();
     }
 
@@ -1548,8 +1551,12 @@ impl Provider for Client {
     }
 
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
-        let counts = self.count_labels(label_ids).unwrap_or_default();
-        self.clock.counted(counts.keys());
+        let Ok(counts) = self.count_labels(label_ids) else {
+            return HashMap::new();
+        };
+        // A complete Mailbox/get also settles ids with no corresponding mailbox
+        // (including the sidebar's Gmail categories). Leave their counts absent.
+        self.clock.counted(label_ids);
         counts
     }
 
