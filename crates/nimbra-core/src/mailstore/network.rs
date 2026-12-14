@@ -63,7 +63,7 @@ pub fn initial_page(
         label_id,
         None,
         count,
-        Some(&snapshot.history_id),
+        PageSource::Initial(&snapshot.history_id),
     )?;
     Ok(Some((snapshot, page)))
 }
@@ -83,7 +83,33 @@ pub fn page(
     cursor: Option<&str>,
     count: usize,
 ) -> Result<Page> {
-    page_at(client, db, view, label_id, cursor, count, None)
+    page_at(client, db, view, label_id, cursor, count, PageSource::Full)
+}
+
+/// List rows only. Message bodies stay on disk until a conversation is opened.
+pub fn summary_page(
+    client: &mail::Client,
+    db: &MailStore,
+    view: View,
+    label_id: Option<&str>,
+    cursor: Option<&str>,
+    count: usize,
+) -> Result<Page> {
+    page_at(
+        client,
+        db,
+        view,
+        label_id,
+        cursor,
+        count,
+        PageSource::Summary,
+    )
+}
+
+enum PageSource<'a> {
+    Full,
+    Summary,
+    Initial(&'a str),
 }
 
 fn page_at(
@@ -93,8 +119,13 @@ fn page_at(
     label_id: Option<&str>,
     cursor: Option<&str>,
     count: usize,
-    initial_state: Option<&str>,
+    source: PageSource<'_>,
 ) -> Result<Page> {
+    let (initial_state, mode) = match source {
+        PageSource::Full => (None, super::PageRead::Full),
+        PageSource::Summary => (None, super::PageRead::Summary),
+        PageSource::Initial(point) => (Some(point), super::PageRead::Full),
+    };
     let count = count.clamp(1, 500);
     let Some(name) = stored_name(view, label_id) else {
         let (threads, next) = client.threads_page(view, label_id, count, cursor)?;
@@ -115,7 +146,7 @@ fn page_at(
     let mut pages = 0;
     let mut fetched = false;
     loop {
-        let stored = db.page(view, label_id, cursor, count)?;
+        let stored = db.read_page(view, label_id, cursor, count, mode)?;
         if !stored.at_edge || stored.end || pages >= MOST_PAGES {
             return Ok(Page {
                 more: !stored.end,
@@ -175,7 +206,7 @@ fn page_at(
             Ok(Extended::More | Extended::End) => {}
             Ok(Extended::AtWindow(token)) => {
                 // What the store has now (the page just kept), then the server's past it.
-                let stored = db.page(view, label_id, cursor, count)?;
+                let stored = db.read_page(view, label_id, cursor, count, mode)?;
                 return past_window(
                     client,
                     db,
@@ -599,32 +630,15 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
         Err(error) if error.is::<HistoryExpired>() => return relist(client, db, kept, count_ids),
         Err(error) => return Err(error),
     };
-    let rows: Vec<(String, Option<Summary>)> = changes
-        .threads
-        .iter()
-        .cloned()
-        .zip(summaries(client, &changes.threads, false)?)
-        .collect();
-    // Sent and Drafts name the recipient: their threads' rows that way too, when kept.
-    let named: Vec<String> = if kept.iter().any(|m| names_recipient(m.view)) {
-        rows.iter()
-            .filter_map(|(id, row)| {
-                let row = row.as_ref()?;
-                row.labels
-                    .iter()
-                    .any(|l| l == "SENT" || l == "DRAFT")
-                    .then(|| id.clone())
-            })
-            .collect()
+    let mut recipients = HashMap::new();
+    let ids = &changes.threads;
+    let summaries = if !ids.is_empty() && kept.iter().any(|m| names_recipient(m.view)) {
+        client.sync_summaries(ids, &mut recipients)?
     } else {
-        Vec::new()
+        summaries(client, ids, false)?
     };
-    let recipients: HashMap<String, (String, String)> = named
-        .iter()
-        .cloned()
-        .zip(summaries(client, &named, true)?)
-        .filter_map(|(id, row)| row.map(|r| (id, (r.sender, r.sender_address))))
-        .collect();
+    anyhow::ensure!(summaries.len() == ids.len(), "incomplete sync response");
+    let rows: Vec<_> = ids.iter().cloned().zip(summaries).collect();
     let mut synced = Synced {
         new_unread_inbox: changes.new_unread_inbox.clone(),
         ..Default::default()
@@ -636,15 +650,17 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
         }
     }
     let latest = changes.latest.clone();
-    db.write(move |tx| {
-        let all = mailboxes(tx)?;
-        let cutoff = cutoff_of(tx)?;
-        for (id, row) in rows {
-            let named = recipients.get(&id).map(|(n, a)| (n.as_str(), a.as_str()));
-            apply(tx, &id, row.as_ref(), named, &all, cutoff)?;
-        }
-        move_point(tx, &latest)
-    })?;
+    if !rows.is_empty() || latest != point {
+        db.write(move |tx| {
+            let all = mailboxes(tx)?;
+            let cutoff = cutoff_of(tx)?;
+            for (id, row) in rows {
+                let named = recipients.get(&id).map(|(n, a)| (n.as_str(), a.as_str()));
+                apply(tx, &id, row.as_ref(), named, &all, cutoff)?;
+            }
+            move_point(tx, &latest)
+        })?;
+    }
     // When something changed, and once a session (and every `COUNT_EVERY`) when not.
     if !count_ids.is_empty()
         && (!changes.threads.is_empty() || crate::listing::counts_due(client, count_ids))

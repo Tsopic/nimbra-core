@@ -48,6 +48,19 @@ use crate::store::Store;
 pub mod address_book;
 pub mod calendar;
 mod capabilities;
+static HTTP_BATCHES: AtomicU64 = AtomicU64::new(0);
+static SOCKET_BATCHES: AtomicU64 = AtomicU64::new(0);
+static BLOB_DOWNLOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Process totals only. No account identifiers, URLs or request data.
+pub fn request_counts() -> (u64, u64, u64) {
+    (
+        HTTP_BATCHES.load(Ordering::Relaxed),
+        SOCKET_BATCHES.load(Ordering::Relaxed),
+        BLOB_DOWNLOADS.load(Ordering::Relaxed),
+    )
+}
+
 pub use capabilities::Capabilities;
 mod discover;
 mod events;
@@ -985,8 +998,6 @@ pub struct Client {
     /// list fetched before a change is never taken for one fetched after it
     /// (`fresh_mailboxes`).
     mailbox_generation: AtomicU64,
-    /// The mailboxes' state at the last sync, to tell when they changed.
-    mailbox_state: Mutex<Option<String>>,
     /// The identities the account sends as, as last fetched.
     identities: Mutex<Option<Vec<send::Identity>>>,
     /// Threads learnt and where trashed mail came from, kept in the store (`sync::Index`).
@@ -999,6 +1010,7 @@ pub struct Client {
     /// Shared with the event stream's thread.
     watch: Arc<events::Watch>,
     last_sync: Mutex<Option<std::time::SystemTime>>,
+    parts: Mutex<read::Parts>,
     query_pages: Mutex<list::QueryPages>,
 }
 
@@ -1048,7 +1060,6 @@ impl Client {
             session: Mutex::new(None),
             mailboxes: Mutex::new(None),
             mailbox_generation: AtomicU64::new(0),
-            mailbox_state: Mutex::new(None),
             identities: Mutex::new(None),
             index: Mutex::new(sync::Index::default()),
             store: Mutex::new(None),
@@ -1057,6 +1068,7 @@ impl Client {
             clock: crate::listing::CountClock::default(),
             watch: Arc::default(),
             last_sync: Mutex::default(),
+            parts: Mutex::default(),
             query_pages: Mutex::default(),
         }
     }
@@ -1131,8 +1143,10 @@ impl Client {
         // A reconnect or missing response may only replay idempotent reads.
         // The socket dispatcher accepts a strict allowlist of read methods.
         let body = if let Some(reply) = self.watch.request(&body) {
+            SOCKET_BATCHES.fetch_add(1, Ordering::Relaxed);
             reply
         } else {
+            HTTP_BATCHES.fetch_add(1, Ordering::Relaxed);
             let answer = crate::http::direct()
                 .post(&session.api_url)
                 .timeout(TIMEOUT)
@@ -1220,6 +1234,7 @@ impl Client {
         // No request slot: the server's limit counts API requests, and a large blob held for
         // its whole download would keep lists and syncs waiting behind it. Callers bound
         // their own downloads (`read::ordered_downloads`).
+        BLOB_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
         let answer = crate::http::direct()
             .get(&url)
             .timeout(UPLOAD_TIMEOUT)
@@ -1294,6 +1309,7 @@ impl Provider for Client {
 
     fn forget_rows(&self) {
         self.raw.lock().unwrap().clear();
+        self.parts.lock().unwrap().clear();
         self.forget_mailboxes();
     }
 
@@ -1363,6 +1379,31 @@ impl Provider for Client {
             .ok_or_else(|| gone("conversation"))
     }
 
+    fn sync_summaries(
+        &self,
+        ids: &[String],
+        recipients: &mut HashMap<String, (String, String)>,
+    ) -> Result<Vec<Option<Summary>>> {
+        for id in ids {
+            checked(id, "thread")?;
+        }
+        let mailboxes = self.mailboxes()?;
+        let found = self.threads_emails(ids, ROW)?;
+        let receiver = self.receiver();
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let emails = found.get(id).filter(|e| !e.is_empty())?;
+                let summary = list::row(id, emails, false, &mailboxes, &receiver);
+                if summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT") {
+                    let sent = list::row(id, emails, true, &mailboxes, &receiver);
+                    recipients.insert(id.clone(), (sent.sender, sent.sender_address));
+                }
+                Some(summary)
+            })
+            .collect())
+    }
+
     fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
         self.rows_of(ids, recipient)
     }
@@ -1375,6 +1416,15 @@ impl Provider for Client {
 
     fn people_page(&self, sent: bool, page: Option<&str>) -> Result<(Vec<Met>, Option<String>)> {
         self.people(sent, page)
+    }
+
+    fn thread_progressive(
+        &self,
+        id: &str,
+        first: usize,
+        on_batch: &mut dyn FnMut(&[Message]) -> std::ops::ControlFlow<()>,
+    ) -> Result<Option<Vec<Message>>> {
+        self.read_thread_progressive(id, first, on_batch)
     }
 
     fn thread(&self, id: &str) -> Result<Vec<Message>> {

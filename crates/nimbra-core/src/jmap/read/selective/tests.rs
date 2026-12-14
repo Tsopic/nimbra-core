@@ -247,3 +247,184 @@ fn compatible_messages_share_one_body_request_and_prefetch_respects_its_budget()
     assert_eq!(values(), [2]);
     assert_eq!(downloads(&fake), 0);
 }
+
+/// A selectively read message whose two files have blobs of their own.
+fn with_blobs(fake: &Fake, pair: bool) -> (String, String, String) {
+    let (raw, mut fields) = fixture(pair);
+    let id = fake.deliver(&raw, "inbox", &[], 1);
+    let thread = fake.model().emails[&id].thread.clone();
+    for (at, blob, ch) in [(1, "first_blob", b'x'), (2, "second_blob", b'y')] {
+        fields["bodyStructure"]["subParts"][at]["blobId"] = json!(blob);
+        fake.model().blobs.insert(blob.into(), vec![ch; 65536]);
+    }
+    fake.model().body_parts.insert(id.clone(), fields);
+    (raw, id, thread)
+}
+
+fn api_posts(fake: &Fake) -> usize {
+    fake.model()
+        .asked
+        .iter()
+        .filter(|(method, _, path)| method == "POST" && path.starts_with("/jmap/api/"))
+        .count()
+}
+
+#[test]
+fn a_file_click_after_a_selective_read_downloads_only_its_blob() {
+    for pair in [false, true] {
+        let fake = Fake::start();
+        let client = fake.client();
+        let (raw, id, thread) = with_blobs(&fake, pair);
+        let row = client.thread(&thread).unwrap().pop().unwrap();
+        let values = fake
+            .requests()
+            .iter()
+            .flat_map(|calls| calls.as_array().unwrap().clone())
+            .find(|call| call[1]["fetchTextBodyValues"] == true)
+            .unwrap();
+        assert_eq!(values[1]["bodyProperties"], json!(PART_PROPERTIES));
+        assert_eq!(downloads(&fake), 0);
+        let posts = api_posts(&fake);
+        for (file, blob) in row.attachments.iter().zip(["first_blob", "second_blob"]) {
+            let expected = crate::mime::attachment(raw.as_bytes(), &file.attachment_id).unwrap();
+            assert_eq!(client.download(&id, &file.attachment_id).unwrap(), expected);
+            let last = fake
+                .model()
+                .asked
+                .iter()
+                .rev()
+                .find(|(method, _, path)| method == "GET" && path.starts_with("/jmap/download/"))
+                .cloned()
+                .unwrap();
+            assert!(last.2.contains(&format!("/{blob}/")), "{last:?}");
+        }
+        // Exactly two blob GETs, and no API request at all.
+        assert_eq!(api_posts(&fake), posts);
+        assert_eq!(downloads(&fake), 2);
+    }
+}
+
+#[test]
+fn supplied_or_unknown_ids_never_use_the_cached_blobs() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let (_, id, thread) = with_blobs(&fake, false);
+    let row = client.thread(&thread).unwrap().pop().unwrap();
+    let posts = api_posts(&fake);
+    // A blob id handed in as an attachment id is no attachment number.
+    assert!(client.download(&id, "second_blob").is_err());
+    // An attachment number of another message is resolved for that message alone.
+    let other = fake.deliver(
+        &crate::jmap::fake::message(
+            "o@x.test",
+            "Ana <ana@x.test>",
+            "me@example.com",
+            "O",
+            "",
+            "Hi",
+        ),
+        "inbox",
+        &[],
+        2,
+    );
+    let number = &row.attachments[1].attachment_id;
+    assert!(client.download(&other, number).is_err());
+    assert!(
+        !fake
+            .model()
+            .asked
+            .iter()
+            .any(|(_, _, path)| path.contains("/second_blob/"))
+    );
+    assert!(api_posts(&fake) > posts);
+}
+
+#[test]
+fn a_stale_cached_blob_falls_back_to_the_structure_then_the_original() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let (raw, id, thread) = with_blobs(&fake, true);
+    let row = client.thread(&thread).unwrap().pop().unwrap();
+    let number = row.attachments[1].attachment_id.clone();
+    let expected = crate::mime::attachment(raw.as_bytes(), &number).unwrap();
+    fake.model().blobs.remove("second_blob");
+    let before = fake.requests().len();
+    assert_eq!(client.download(&id, &number).unwrap(), expected);
+    let methods: Vec<_> = fake.requests()[before..]
+        .iter()
+        .map(|calls| calls[0][0].clone())
+        .collect();
+    // The structure afresh (its blob is gone too), then the original's metadata.
+    assert_eq!(methods, [json!("Email/get"), json!("Email/get")]);
+    assert_eq!(
+        fake.model()
+            .asked
+            .iter()
+            .filter(|(_, _, path)| path.contains("/second_blob/"))
+            .count(),
+        2
+    );
+    // The original is kept now: no request for another click.
+    let before = (api_posts(&fake), downloads(&fake));
+    assert_eq!(client.download(&id, &number).unwrap(), expected);
+    assert_eq!((api_posts(&fake), downloads(&fake)), before);
+}
+
+#[test]
+fn a_rate_limited_fallback_is_not_retried() {
+    use crate::jmap::fake::Trouble;
+    let fake = Fake::start();
+    let client = fake.client();
+    let (_, id, thread) = with_blobs(&fake, false);
+    let row = client.thread(&thread).unwrap().pop().unwrap();
+    fake.model().blobs.remove("second_blob");
+    fake.model().trouble = Some(Trouble::Status(429));
+    let (posts, before) = (api_posts(&fake), downloads(&fake));
+    let error = client
+        .download(&id, &row.attachments[1].attachment_id)
+        .unwrap_err();
+    assert!(crate::mail::retry_later(&error), "{error:#}");
+    assert_eq!(api_posts(&fake), posts + 1);
+    // Only the stale blob was tried: no original download after the refusal.
+    assert_eq!(downloads(&fake), before + 1);
+}
+
+#[test]
+fn forgetting_rows_drops_the_cached_blobs() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let (_, id, thread) = with_blobs(&fake, false);
+    let row = client.thread(&thread).unwrap().pop().unwrap();
+    client.forget_rows();
+    let posts = api_posts(&fake);
+    client
+        .download(&id, &row.attachments[1].attachment_id)
+        .unwrap();
+    assert!(api_posts(&fake) > posts);
+}
+
+#[test]
+fn the_cache_is_bounded_and_keeps_the_newest() {
+    let mut parts = Parts::default();
+    let part = |n: usize| Part {
+        attachment_id: "2".into(),
+        blob_id: format!("b{n}"),
+        name: "f".into(),
+        mime: "application/pdf".into(),
+        size: 1,
+    };
+    for n in 0..PARTS_KEPT + 3 {
+        parts.keep(&format!("m{n}"), vec![part(n)]);
+    }
+    assert_eq!(parts.0.len(), PARTS_KEPT);
+    assert!(parts.find("m0", "2").is_none());
+    assert_eq!(
+        parts.find(&format!("m{}", PARTS_KEPT + 2), "2"),
+        Some(part(PARTS_KEPT + 2))
+    );
+    assert!(parts.find("m5", "3").is_none());
+    parts.keep("m5", Vec::new());
+    assert!(parts.find("m5", "2").is_none());
+    parts.clear();
+    assert!(parts.0.is_empty());
+}

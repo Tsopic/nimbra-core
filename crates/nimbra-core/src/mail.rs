@@ -2120,6 +2120,38 @@ pub trait Provider: Send + Sync {
             })
             .collect()
     }
+    /// Also collect the recipient names for kept Sent and Drafts lists. Providers
+    /// that already have both projections can avoid a second server round trip.
+    fn sync_summaries(
+        &self,
+        ids: &[String],
+        recipients: &mut std::collections::HashMap<String, (String, String)>,
+    ) -> Result<Vec<Option<Summary>>> {
+        let rows = self.summaries(ids, false)?;
+        let named: Vec<_> = ids
+            .iter()
+            .zip(&rows)
+            .filter(|(_, row)| {
+                row.as_ref()
+                    .is_some_and(|r| r.labels.iter().any(|l| l == "SENT" || l == "DRAFT"))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !named.is_empty() {
+            let answers = self.summaries(&named, true)?;
+            anyhow::ensure!(
+                answers.len() == named.len(),
+                "incomplete recipient response"
+            );
+            recipients.extend(
+                named
+                    .into_iter()
+                    .zip(answers)
+                    .filter_map(|(id, row)| row.map(|r| (id, (r.sender, r.sender_address)))),
+            );
+        }
+        Ok(rows)
+    }
     /// How many results a search has (`query` as `threads_page` takes it for
     /// `View::Search`), counted without fetching any row (`SearchCount`). `None` where
     /// the provider cannot say; on Gmail and IMAP an empty or blank query is `Some(0)`,
@@ -2150,6 +2182,18 @@ pub trait Provider: Send + Sync {
     }
     /// A thread's messages, oldest first.
     fn thread(&self, id: &str) -> Result<Vec<Message>>;
+    /// Read a conversation, optionally reporting newest batches. Cancellation
+    /// returns None. Only a complete response may be stored or used for actions.
+    fn thread_progressive(
+        &self,
+        id: &str,
+        _first: usize,
+        on_batch: &mut dyn FnMut(&[Message]) -> std::ops::ControlFlow<()>,
+    ) -> Result<Option<Vec<Message>>> {
+        let messages = self.thread(id)?;
+        Ok(on_batch(&messages).is_continue().then_some(messages))
+    }
+
     /// An attachment's content; with `ORIGINAL`, the whole message as it arrived.
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>>;
     /// Archives, trashes, stars, marks read… a thread.

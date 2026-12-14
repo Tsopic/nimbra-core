@@ -42,7 +42,9 @@ use crate::store::{DbKey, Store};
 pub use backfill::{
     Backfill, Pace, Progress, Step, SyncLimit, Window, backfill_step, progress as backfill_progress,
 };
-pub use network::{Page, Synced, attachment_flags, initial_page, page, recheck, sync};
+pub use network::{
+    Page, Synced, attachment_flags, initial_page, page, recheck, summary_page, sync,
+};
 
 /// The schema's version, in `PRAGMA user_version`: 2 added `threads.authenticity`
 /// (`migrate`).
@@ -462,6 +464,29 @@ impl MailStore {
         cursor: Option<&str>,
         count: usize,
     ) -> Result<StoredPage> {
+        self.read_page(view, label_id, cursor, count, PageRead::Full)
+    }
+
+    /// The last committed summaries for immediate display. Does not wait for queued
+    /// writes or adopt a mailbox. Follow with an ordered page to reconcile pending work.
+    pub fn preview_page(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        cursor: Option<&str>,
+        count: usize,
+    ) -> Result<StoredPage> {
+        self.read_page(view, label_id, cursor, count, PageRead::Preview)
+    }
+
+    fn read_page(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        cursor: Option<&str>,
+        count: usize,
+        mode: PageRead,
+    ) -> Result<StoredPage> {
         let Some(name) = stored_name(view, label_id) else {
             return Ok(StoredPage::default());
         };
@@ -476,11 +501,16 @@ impl MailStore {
             Some(cursor) => Some(Cursor::parse(cursor)?),
             None => None,
         };
-        let read = |name: String| self.read(move |db| stored_page(db, &name, view, after, count));
+        let read = |name: String| {
+            self.read_after_writes(mode != PageRead::Preview, move |db| {
+                stored_page(db, &name, view, after, count, mode)
+            })
+        };
         let stored = read(name.clone())?;
         // Only a mailbox that can be adopted takes a write (Trash, Spam, Sent and Drafts
         // are opened often and never are).
-        if after.is_none()
+        if mode != PageRead::Preview
+            && after.is_none()
             && stored.rows.is_empty()
             && stored.at_edge
             && in_all_mail(view)
@@ -498,8 +528,18 @@ impl MailStore {
     /// A thread as kept: its row, with its messages when they are kept and still current.
     /// Blocking (disk).
     pub fn thread(&self, thread_id: &str) -> Result<Option<Row>> {
+        self.read_thread(thread_id, true)
+    }
+
+    /// The last committed copy for interactive reading. Check against the displayed
+    /// summary before use. Drafts and pending edits need the ordered thread read.
+    pub fn preview_thread(&self, thread_id: &str) -> Result<Option<Row>> {
+        self.read_thread(thread_id, false)
+    }
+
+    fn read_thread(&self, thread_id: &str, wait: bool) -> Result<Option<Row>> {
         let id = thread_id.to_string();
-        let found = self.read(move |db| {
+        let found = self.read_after_writes(wait, move |db| {
             let mut statement = db.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON c.thread = t.rowid
                  WHERE t.id = ?1"
@@ -1288,12 +1328,20 @@ pub struct StoredPage {
     pub end: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PageRead {
+    Full,
+    Summary,
+    Preview,
+}
+
 fn stored_page(
     db: &Connection,
     name: &str,
     view: View,
     after: Option<Cursor>,
     count: usize,
+    mode: PageRead,
 ) -> Result<StoredPage> {
     let Some(kept) = mailbox(db, name)? else {
         return Ok(StoredPage {
@@ -1303,9 +1351,14 @@ fn stored_page(
     };
     let (floor, all_known) = shown_down_to(db, &kept)?;
     let after = after.unwrap_or(Cursor::TOP);
+    let (columns, join) = if mode == PageRead::Full {
+        (COLUMNS, "LEFT JOIN contents c ON c.thread = t.rowid")
+    } else {
+        (SUMMARY_COLUMNS, "")
+    };
     let mut statement = db.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM members m JOIN threads t ON t.rowid = m.thread
-         LEFT JOIN contents c ON c.thread = t.rowid
+        "SELECT {columns} FROM members m JOIN threads t ON t.rowid = m.thread
+         {join}
          WHERE m.mailbox = ?1 AND (m.timestamp_ms, m.thread) < (?2, ?3)
            AND (m.timestamp_ms, m.thread) >= (?4, ?5)
          ORDER BY m.timestamp_ms DESC, m.thread DESC LIMIT ?6"
@@ -1417,10 +1470,19 @@ fn prune_listed(tx: &Transaction) -> Result<()> {
 // ---------------------------------------------------------------- threads
 
 /// The columns a thread is read with (`read_row`), its content's beside them.
-const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain, t.recipient,
+macro_rules! row_columns {
+    ($body:literal) => {
+        concat!(
+            "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain, t.recipient,
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
-    t.starred, t.labels, t.message_labels, t.senders, t.history,
-    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments";
+    t.starred, t.labels, t.message_labels, t.senders, t.history, ",
+            $body,
+            ", t.authenticity, t.attachments"
+        )
+    };
+}
+const COLUMNS: &str = row_columns!("c.snippet, c.message_count, c.data, c.html");
+const SUMMARY_COLUMNS: &str = row_columns!("NULL, NULL, NULL, NULL");
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {

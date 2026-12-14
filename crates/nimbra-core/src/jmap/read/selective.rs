@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use mail_parser::{MessageParser, MimeHeaders};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{Client, Email};
 use crate::mail::{Message, Receiver, safe_file_name};
@@ -16,7 +16,7 @@ use crate::mail::{Message, Receiver, safe_file_name};
 const MIN_FILES: u64 = 64 * 1024;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::jmap) struct Projection {
     text_bytes: usize,
     text: Vec<(String, String)>,
@@ -209,19 +209,105 @@ const PART_PROPERTIES: &[&str] = &[
     "subParts",
 ];
 const ATTACHMENT_PREFIX: &str = "jmap:";
+
+/// How many messages' file locations are kept (`Parts`).
+const PARTS_KEPT: usize = 256;
+
+/// One file of a selectively read message: where its bytes are, by the numeric id the
+/// MIME parser gave it. Only ever taken from the server's own structure.
+#[derive(Clone, Debug, PartialEq)]
+struct Part {
+    attachment_id: String,
+    blob_id: String,
+    name: String,
+    mime: String,
+    size: u64,
+}
+
+/// The files of messages read selectively, so a click downloads the file's blob at
+/// once, without asking for the message's structure again. In memory only, for this
+/// client's account; the oldest are dropped past `PARTS_KEPT` messages.
+#[derive(Debug, Default)]
+pub(in crate::jmap) struct Parts(VecDeque<(String, Vec<Part>)>);
+
+impl Parts {
+    pub(in crate::jmap) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn keep(&mut self, message_id: &str, files: Vec<Part>) {
+        self.forget(message_id);
+        if files.is_empty() {
+            return;
+        }
+        self.0.push_back((message_id.to_owned(), files));
+        while self.0.len() > PARTS_KEPT {
+            self.0.pop_front();
+        }
+    }
+
+    fn find(&self, message_id: &str, attachment_id: &str) -> Option<Part> {
+        let (_, files) = self.0.iter().find(|(id, _)| id == message_id)?;
+        files
+            .iter()
+            .find(|part| part.attachment_id == attachment_id)
+            .cloned()
+    }
+
+    fn forget(&mut self, message_id: &str) {
+        self.0.retain(|(id, _)| id != message_id);
+    }
+}
+
+/// The files' locations, when the structure fetched with the bodies proves the layout
+/// the metadata was planned on: the same plan, and each file a valid named part with a
+/// valid blob id, matching what the parser numbered.
+fn located(plan: &Projection, root: &Value, message: &Message, message_id: &str) -> Vec<Part> {
+    if Projection::plan(root).as_ref() != Some(plan) {
+        return Vec::new();
+    }
+    let Some([_, files @ ..]) = root["subParts"].as_array().map(Vec::as_slice) else {
+        return Vec::new();
+    };
+    if files.len() != message.attachments.len() {
+        return Vec::new();
+    }
+    files
+        .iter()
+        .zip(&message.attachments)
+        .filter_map(|(part, shown)| {
+            let found = file(part, message_id)?;
+            let blob_id = part["blobId"].as_str().filter(|id| is_id(id))?;
+            (shown.attachment_id.parse::<usize>().is_ok()
+                && shown.message_id == message_id
+                && shown.name == found.name
+                && shown.mime == found.mime
+                && shown.size == found.size)
+                .then(|| Part {
+                    attachment_id: shown.attachment_id.clone(),
+                    blob_id: blob_id.to_owned(),
+                    name: found.name,
+                    mime: found.mime,
+                    size: found.size,
+                })
+        })
+        .collect()
+}
+
 impl Client {
     /// Batch only supported, uncached bodies. Target 8 MiB of text
     /// per group before headers and JSON escaping. Fall back on oversized replies.
+    /// The structure comes with the bodies, so the files' blobs are known (`Parts`).
     pub(super) fn projected(
         &self,
-        copies: &[Vec<&Email>],
+        emails: &[&Email],
         receiver: &Receiver,
     ) -> Result<HashMap<String, Message>> {
-        let pending: Vec<_> = {
+        let pending: Vec<&Email> = {
             let raw = self.raw.lock().unwrap();
-            copies
+            emails
                 .iter()
-                .map(|c| c[0])
+                .copied()
                 .filter(|e| {
                     e.projection.is_some()
                         && is_id(&e.blob_id)
@@ -252,7 +338,8 @@ impl Client {
             let ids: Vec<_> = batch.iter().map(|email| &email.id).collect();
             let Some(answer)=super::super::reported(self.call_one("Email/get",json!({
                 "accountId": session.account_id, "ids": ids,
-                "properties":["id","blobId","headers","bodyValues"],
+                "properties":["id","blobId","headers","bodyValues","bodyStructure"],
+                "bodyProperties":PART_PROPERTIES,
                 "fetchTextBodyValues":true,"fetchHTMLBodyValues":true,"maxBodyValueBytes":MAX_TEXT
             })))? else {break;};
             if answer["accountId"] != session.account_id {
@@ -262,11 +349,11 @@ impl Client {
                 if let Some(email) = batch
                     .iter()
                     .find(|e| item["id"] == e.id && item["blobId"] == e.blob_id)
-                    && let Some(message) = email
-                        .projection
-                        .as_ref()
-                        .and_then(|plan| plan.message(item, &email.id, receiver))
+                    && let Some(plan) = email.projection.as_deref()
+                    && let Some(message) = plan.message(item, &email.id, receiver)
                 {
+                    let files = located(plan, &item["bodyStructure"], &message, &email.id);
+                    self.parts.lock().unwrap().keep(&email.id, files);
                     messages.insert(email.id.clone(), message);
                 }
             }
@@ -285,15 +372,30 @@ impl Client {
         checked(message_id, "message")?;
         let legacy = attachment_id.strip_prefix(ATTACHMENT_PREFIX);
         let index = attachment_id.parse::<usize>().ok();
-        if legacy.is_some()
-            || (index.is_some()
-                && !self
-                    .raw
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(id, _)| id == message_id))
-        {
+        let kept = || {
+            self.raw
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == message_id)
+        };
+        // A file just read selectively: its blob, as the server's structure gave it.
+        // Gone or changed, forget it and resolve the number afresh below. Rate limits,
+        // signing out and holds end the download here, without another request.
+        if index.is_some() && !kept() {
+            let cached = self.parts.lock().unwrap().find(message_id, attachment_id);
+            if let Some(part) = cached {
+                match super::super::reported(self.download_blob(
+                    &part.blob_id,
+                    &part.name,
+                    &part.mime,
+                ))? {
+                    Some(bytes) if bytes.len() as u64 == part.size => return Ok(bytes),
+                    _ => self.parts.lock().unwrap().forget(message_id),
+                }
+            }
+        }
+        if legacy.is_some() || (index.is_some() && !kept()) {
             let account = self.account_id()?;
             if let Some(answer)=super::super::reported(self.call_one("Email/get",json!({
                 "accountId":account,"ids":[message_id],"properties":["id","bodyStructure"],"bodyProperties":PART_PROPERTIES

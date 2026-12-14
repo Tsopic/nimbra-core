@@ -733,7 +733,7 @@ fn a_point_the_server_cannot_go_from_has_expired() {
 }
 
 #[test]
-fn a_label_renamed_elsewhere_is_fetched_again_after_a_sync() {
+fn a_label_renamed_elsewhere_is_current_after_a_sync() {
     let fake = Fake::start();
     let client = fake.client();
     let made = client.create_label("Travel").unwrap();
@@ -753,7 +753,14 @@ fn a_label_renamed_elsewhere_is_fetched_again_after_a_sync() {
     }
     let (_, point) = client.profile().unwrap();
     client.history(&point).unwrap();
-    assert!(client.mailboxes.lock().unwrap().is_none());
+    assert!(
+        client
+            .mailboxes()
+            .unwrap()
+            .labels()
+            .iter()
+            .any(|label| label.id == made.id && label.name == "Trips")
+    );
 }
 
 #[test]
@@ -2239,3 +2246,6 @@ fn mailboxes_forgotten_while_a_fetch_is_out_are_not_kept_from_it() {
     client.keep_mailboxes(generation, &first);
     assert!(client.mailboxes.lock().unwrap().is_some());
 }
+
+#[path = "tests/performance.rs"]
+mod performance;

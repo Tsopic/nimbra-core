@@ -3,16 +3,18 @@
 //! Drafts and exports always use the original blob.
 
 mod selective;
-pub(super) use selective::Projection;
+pub(super) use selective::{Parts, Projection};
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 
 use super::mapping;
 use super::{Client, Email, RAW_KEPT, RAW_KEPT_BYTES, checked, gone};
-use crate::mail::{Draft, DraftGone, Message};
+use crate::mail::{Draft, DraftGone, Message, Receiver};
 
 /// What reading a message needs besides its blob.
 const META: &[&str] = &[
@@ -165,11 +167,77 @@ impl Client {
     fn read_emails(&self, emails: &[Email]) -> Result<Vec<Message>> {
         let mailboxes = self.mailboxes()?;
         let receiver = self.receiver();
-        let mut messages = Vec::new();
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
-        let copies = super::by_message(emails, mailboxes.role_id("trash"));
-        let mut projected = self.projected(&copies, &receiver)?;
+        let groups: Vec<_> = super::by_message(emails, mailboxes.role_id("trash"))
+            .into_iter()
+            .enumerate()
+            .collect();
+        let mut read = Vec::with_capacity(groups.len());
+        self.read_groups(&groups, &mailboxes, &receiver, &mut read)?;
+        Ok(ordered(read))
+    }
+
+    /// A long thread read newest first, in batches of `first` messages and then twice as
+    /// many each time. After each batch `on_batch` gets the messages it read, in the order
+    /// `read_thread` shows them, and can stop the read before the next batch begins
+    /// (`Ok(None)`). Otherwise the whole thread, exactly as `read_thread` returns it.
+    /// Each message is asked for once: one metadata request, as `read_thread` makes, then
+    /// only each batch's own bodies. Nothing is stored until the whole thread is read.
+    /// Blocking (network).
+    pub(super) fn read_thread_progressive(
+        &self,
+        id: &str,
+        first: usize,
+        on_batch: &mut dyn FnMut(&[Message]) -> ControlFlow<()>,
+    ) -> Result<Option<Vec<Message>>> {
+        let emails = self.read_metadata(id)?;
+        let mailboxes = self.mailboxes()?;
+        let receiver = self.receiver();
+        let mut groups: Vec<_> = super::by_message(&emails, mailboxes.role_id("trash"))
+            .into_iter()
+            .enumerate()
+            .collect();
+        // Shown times come from the parsed messages; arrival orders the batches.
+        groups.sort_by_key(|(at, copies)| {
+            (
+                Reverse(copies.iter().map(|copy| copy.received_ms).max()),
+                *at,
+            )
+        });
+        let mut read = Vec::with_capacity(groups.len());
+        let mut size = first.max(1);
+        let mut rest = groups.as_slice();
+        loop {
+            let (batch, more) = rest.split_at(size.min(rest.len()));
+            rest = more;
+            let mut fresh = Vec::with_capacity(batch.len());
+            self.read_groups(batch, &mailboxes, &receiver, &mut fresh)?;
+            fresh.sort_by_key(|(at, _)| *at);
+            fresh.sort_by_key(|(_, message)| message.timestamp_ms);
+            let (places, messages): (Vec<_>, Vec<_>) = fresh.into_iter().unzip();
+            if on_batch(&messages).is_break() {
+                return Ok(None);
+            }
+            read.extend(places.into_iter().zip(messages));
+            if rest.is_empty() {
+                return Ok(Some(ordered(read)));
+            }
+            size = size.saturating_mul(2);
+        }
+    }
+
+    /// Reads these copy groups, each with its place in the thread (`by_message`), adding
+    /// the messages read to `read` in the groups' order.
+    fn read_groups(
+        &self,
+        groups: &[(usize, Vec<&Email>)],
+        mailboxes: &mapping::Mailboxes,
+        receiver: &Receiver,
+        read: &mut Vec<(usize, Message)>,
+    ) -> Result<()> {
+        let first: Vec<&Email> = groups.iter().map(|(_, copies)| copies[0]).collect();
+        let mut projected = self.projected(&first, receiver)?;
         // The metadata request loaded the session. If the server just invalidated
         // it, keep this read sequential until the new budget is known.
         let limit = self
@@ -180,17 +248,17 @@ impl Client {
             .map_or(1, |s| s.limits.concurrent);
         let ready: std::collections::HashSet<_> = projected.keys().cloned().collect();
         ordered_downloads(
-            &copies,
+            groups,
             limit,
-            |copies| {
+            |(_, copies)| {
                 let email = copies[0];
                 if ready.contains(&email.id) {
                     return Ok(None);
                 }
                 let raw = self.raw_of(email)?;
-                Ok(crate::mime::message(&raw, &email.id, &receiver))
+                Ok(crate::mime::message(&raw, &email.id, receiver))
             },
-            |copies, message| {
+            |(at, copies), message| {
                 let email = copies[0];
                 if let Some(mut message) = message.or_else(|| projected.remove(&email.id)) {
                     if message.timestamp_ms == 0 {
@@ -202,14 +270,12 @@ impl Client {
                     let mut arrived = copies.iter().filter(|copy| !mailboxes.own_copy(copy));
                     message.unread = arrived.clone().next().is_some()
                         && arrived.all(|copy| !copy.has(super::mapping::SEEN));
-                    message.bin = super::bin_of(copies, &mailboxes);
-                    messages.push(message);
+                    message.bin = super::bin_of(copies, mailboxes);
+                    read.push((*at, message));
                 }
                 Ok(())
             },
-        )?;
-        messages.sort_by_key(|m| m.timestamp_ms);
-        Ok(messages)
+        )
     }
 
     /// Whether a message is a draft here: in Drafts (or marked one, `$draft`).
@@ -258,6 +324,13 @@ impl Client {
         crate::mime::draft(&raw, &email.id, &email.id, thread_id)
             .ok_or_else(|| anyhow!("That draft could not be read."))
     }
+}
+
+/// Messages in `read_thread`'s order: by shown time, ties in the thread's order.
+fn ordered(mut read: Vec<(usize, Message)>) -> Vec<Message> {
+    read.sort_by_key(|(at, _)| *at);
+    read.sort_by_key(|(_, message)| message.timestamp_ms);
+    read.into_iter().map(|(_, message)| message).collect()
 }
 
 #[cfg(test)]

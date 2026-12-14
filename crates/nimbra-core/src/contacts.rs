@@ -590,6 +590,17 @@ pub fn wrap_sharing<P: Provider + 'static>(inner: P, contacts: Arc<Contacts>) ->
 
 impl<P: Provider> Learning<P> {
     /// Learns from list rows: each message's people, but not a draft's (it was not sent).
+    fn learn_summaries(&self, rows: &[Option<Summary>]) {
+        let learnt: Vec<Summary> = rows
+            .iter()
+            .flatten()
+            .filter(|row| !row.labels.iter().any(|l| l == "SPAM"))
+            .cloned()
+            .collect();
+        if !learnt.is_empty() {
+            self.rows(&learnt);
+        }
+    }
     fn rows(&self, rows: &[Summary]) {
         let mets: Vec<Met> = rows
             .iter()
@@ -713,15 +724,28 @@ impl<P: Provider> Provider for Learning<P> {
     }
     fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
         let rows = self.inner.summaries(ids, recipient)?;
-        let learnt: Vec<Summary> = rows
-            .iter()
-            .flatten()
-            .filter(|row| !row.labels.iter().any(|l| l == "SPAM"))
-            .cloned()
-            .collect();
-        if !learnt.is_empty() {
-            self.rows(&learnt);
+        self.learn_summaries(&rows);
+        Ok(rows)
+    }
+    fn thread_progressive(
+        &self,
+        id: &str,
+        first: usize,
+        on_batch: &mut dyn FnMut(&[Message]) -> std::ops::ControlFlow<()>,
+    ) -> Result<Option<Vec<Message>>> {
+        let messages = self.inner.thread_progressive(id, first, on_batch)?;
+        if let Some(messages) = &messages {
+            self.contacts.learn(&thread_mets(messages));
         }
+        Ok(messages)
+    }
+    fn sync_summaries(
+        &self,
+        ids: &[String],
+        recipients: &mut HashMap<String, (String, String)>,
+    ) -> Result<Vec<Option<Summary>>> {
+        let rows = self.inner.sync_summaries(ids, recipients)?;
+        self.learn_summaries(&rows);
         Ok(rows)
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {

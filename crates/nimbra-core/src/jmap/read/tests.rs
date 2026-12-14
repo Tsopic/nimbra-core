@@ -192,3 +192,142 @@ fn a_server_taking_one_request_at_a_time_gets_one_download_at_a_time() {
         });
     }
 }
+
+fn long_thread(fake: &crate::jmap::fake::Fake, count: i64) -> (Vec<String>, String) {
+    use crate::jmap::fake::{ME, message};
+    let mut ids = Vec::new();
+    for i in 0..count {
+        let raw = message(
+            &format!("long-{i}@x.test"),
+            "Ana <ana@x.test>",
+            ME,
+            "Long",
+            if i == 0 {
+                ""
+            } else {
+                "In-Reply-To: <long-0@x.test>\r\n"
+            },
+            &format!("Body {i}"),
+        )
+        .replace("Date: Thu, 3 Dec 2026 10:00:00 +0000\r\n", "");
+        ids.push(fake.deliver(&raw, "inbox", &[], 1_000 + i));
+    }
+    let thread = fake.model().emails[&ids[0]].thread.clone();
+    (ids, thread)
+}
+
+fn download_paths(fake: &crate::jmap::fake::Fake) -> Vec<String> {
+    fake.model()
+        .asked
+        .iter()
+        .filter(|(method, _, path)| method == "GET" && path.starts_with("/jmap/download/"))
+        .map(|(_, _, path)| path.clone())
+        .collect()
+}
+
+#[test]
+fn progressive_reads_render_newest_first_and_finish_like_a_full_read() {
+    use crate::jmap::fake::Fake;
+    use std::ops::ControlFlow;
+
+    let fake = Fake::start();
+    let (ids, thread) = long_thread(&fake, 7);
+    let client = fake.client();
+    let before = fake.requests().len();
+    let mut batches = Vec::new();
+    let all = client
+        .read_thread_progressive(&thread, 2, &mut |batch| {
+            batches.push(batch.iter().map(|m| m.key.clone()).collect::<Vec<_>>());
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        batches,
+        [ids[5..7].to_vec(), ids[1..5].to_vec(), ids[0..1].to_vec()]
+    );
+    // Exactly one metadata request (with the mailboxes), and each message downloaded once.
+    let thread_gets = fake.requests()[before..]
+        .iter()
+        .flat_map(|calls| calls.as_array().unwrap().clone())
+        .filter(|call| call[0] == "Thread/get")
+        .count();
+    assert_eq!(thread_gets, 1);
+    let mut paths = download_paths(&fake);
+    assert_eq!(paths.len(), 7);
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 7);
+
+    let full = Fake::start();
+    let (_, full_thread) = long_thread(&full, 7);
+    let expected = full.client().read_thread(&full_thread).unwrap();
+    let shape = |messages: &[crate::mail::Message]| {
+        messages
+            .iter()
+            .map(|m| (m.snippet.clone(), m.timestamp_ms, m.unread, m.own_copy))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shape(&all[..]), shape(&expected[..]));
+    assert_eq!(
+        all.iter().map(|m| &m.key).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_cancelled_progressive_read_stops_between_batches_and_returns_nothing() {
+    use crate::jmap::fake::Fake;
+    use std::ops::ControlFlow;
+
+    let fake = Fake::start();
+    let (ids, thread) = long_thread(&fake, 6);
+    let client = fake.client();
+    let mut calls = 0;
+    let result = client
+        .read_thread_progressive(&thread, 2, &mut |batch| {
+            calls += 1;
+            assert_eq!(
+                batch.iter().map(|m| &m.key).collect::<Vec<_>>(),
+                [&ids[4], &ids[5]]
+            );
+            ControlFlow::Break(())
+        })
+        .unwrap();
+    assert!(result.is_none());
+    assert_eq!(calls, 1);
+    assert_eq!(download_paths(&fake).len(), 2);
+}
+
+#[test]
+fn a_progressive_read_of_a_short_thread_is_one_batch() {
+    use crate::jmap::fake::Fake;
+    use std::ops::ControlFlow;
+
+    let fake = Fake::start();
+    let (ids, thread) = long_thread(&fake, 3);
+    let client = fake.client();
+    let mut sizes = Vec::new();
+    let all = client
+        .read_thread_progressive(&thread, 0, &mut |batch| {
+            sizes.push(batch.len());
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
+    // A zero first batch still reads one, then doubles.
+    assert_eq!(sizes, [1, 2]);
+    assert_eq!(
+        all.iter().map(|m| &m.key).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    let mut whole = Vec::new();
+    client
+        .read_thread_progressive(&thread, 10, &mut |batch| {
+            whole.push(batch.len());
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(whole, [3]);
+}

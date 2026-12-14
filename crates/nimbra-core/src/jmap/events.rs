@@ -12,6 +12,9 @@
 //! - Each wait hands the thread the current session's stream URLs and account. When a
 //!   fetched-again session moved them, the open stream ends and the new one opens at
 //!   once (a WebSocket at once; SSE at its next event or ping).
+//! - A burst of changes (a filter moving mail, a batch arriving) wakes one sync, not one
+//!   each: after the first, a wait lets more come while each follows the last within
+//!   `SETTLE_QUIET`, for at most `SETTLE_MOST`.
 //! - A failed or dropped stream is opened again after 5 seconds, twice as long each time up
 //!   to 5 minutes. A refused token stops it for good, so the same refused token is never
 //!   sent again and again; the app's own checks then find the sign-in refused.
@@ -23,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -44,6 +47,10 @@ const LASTED: Duration = Duration::from_secs(60);
 const MAX_LINE: u64 = 256 * 1024;
 /// The types whose changes wake the app.
 const TYPES: [&str; 2] = ["Email", "Mailbox"];
+/// After a change wakes a wait, how long it waits for the next of a burst, and for the
+/// whole burst at most: what it adds to a lone change's delay, and to a burst's.
+const SETTLE_QUIET: Duration = Duration::from_millis(20);
+const SETTLE_MOST: Duration = Duration::from_millis(60);
 
 /// What the stream's thread and the client share. The thread holds this, never the client.
 #[derive(Default)]
@@ -58,6 +65,8 @@ pub(crate) struct Watch {
     endpoint_generation: std::sync::atomic::AtomicU64,
     /// Signalled when a change is announced, and when the thread stops or gives up.
     wake: Condvar,
+    /// The counts the last sync read with its change feed (`sync::SyncedCounts`).
+    pub(super) synced_counts: Mutex<Option<super::sync::SyncedCounts>>,
 }
 
 /// The stream's URLs and account, from one session.
@@ -293,6 +302,35 @@ impl Watch {
         !state.stop
     }
 
+    /// Lets a burst of changes settle once one woke a wait: waits while more keep coming,
+    /// each within `SETTLE_QUIET` of the one before, for at most `SETTLE_MOST`, and never
+    /// past `deadline`. Returns at once when stopped or given up.
+    fn settle<'a>(
+        &self,
+        mut state: MutexGuard<'a, Watching>,
+        deadline: Option<Instant>,
+    ) -> MutexGuard<'a, Watching> {
+        let most = Instant::now() + SETTLE_MOST;
+        let until = deadline.map_or(most, |deadline| deadline.min(most));
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || state.off || state.stop {
+                return state;
+            }
+            let before = state.announced;
+            let (next, waited) = self
+                .wake
+                .wait_timeout_while(state, SETTLE_QUIET.min(left), |s| {
+                    s.announced == before && !s.off && !s.stop
+                })
+                .unwrap();
+            state = next;
+            if waited.timed_out() {
+                return state;
+            }
+        }
+    }
+
     /// Whether the thread gave up for good.
     #[cfg(test)]
     pub(crate) fn is_off(&self) -> bool {
@@ -332,6 +370,7 @@ impl Client {
     /// it cannot run (see the module's notes). Not blocking beyond `timeout`; no network of
     /// its own (the thread's is apart).
     pub(super) fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
         let Some(session) = self.session.lock().unwrap().clone() else {
             return false;
         };
@@ -388,6 +427,10 @@ impl Client {
             })
             .unwrap();
         let changed = state.announced != state.seen;
+        if changed {
+            // One sync for the burst: what comes meanwhile is in its feed.
+            state = self.watch.settle(state, deadline);
+        }
         state.seen = state.announced;
         changed
     }
@@ -607,3 +650,6 @@ pub(crate) fn changed_states(
         (None, None) => StateChange::Unchanged,
     })
 }
+
+#[cfg(test)]
+mod tests;

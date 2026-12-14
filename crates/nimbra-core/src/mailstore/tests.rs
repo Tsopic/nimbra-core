@@ -1660,3 +1660,75 @@ fn budget_resumes_after_a_large_reduction_in_usage() {
     assert!(!db.budget_full().unwrap());
     remove_db(&db);
 }
+
+#[test]
+fn preview_reads_committed_summaries_while_a_writer_is_busy() {
+    use std::sync::mpsc::channel;
+    let db = MailStore::temp();
+    let fake = inbox(5);
+    page(&*fake, &db, View::Inbox, None, None, 5).unwrap();
+    db.keep_thread("t0", fake.thread("t0").unwrap()).unwrap();
+    let full = db.page(View::Inbox, None, None, 3).unwrap();
+    assert!(full.rows[0].loaded);
+    let (started, ready) = channel();
+    let (release, wait) = channel();
+    db.write_soon(move |_| {
+        started.send(()).unwrap();
+        wait.recv_timeout(std::time::Duration::from_secs(8))?;
+        Ok(())
+    });
+    ready.recv().unwrap();
+    let preview = db.preview_page(View::Inbox, None, None, 3).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(ids(&full.rows), ids(&preview.rows));
+    assert_eq!(full.cursor, preview.cursor);
+    assert!(!preview.rows[0].loaded);
+    let listed = summary_page(&*fake, &db, View::Inbox, None, None, 3).unwrap();
+    assert_eq!(ids(&listed.rows), ids(&preview.rows));
+    assert!(!listed.rows[0].loaded);
+    assert!(db.thread("t0").unwrap().unwrap().loaded);
+    remove_db(&db);
+}
+
+#[test]
+#[ignore = "local encrypted mailbox benchmark"]
+fn benchmark_cached_pages() {
+    let db = MailStore::temp();
+    let fake = inbox(500);
+    for _ in 0..2 {
+        page(&*fake, &db, View::Inbox, None, None, 500).unwrap();
+    }
+    for n in 0..500 {
+        let id = format!("t{n}");
+        db.keep_thread(&id, fake.thread(&id).unwrap()).unwrap();
+        let mut row = db.thread(&id).unwrap().unwrap();
+        row.html = Some("x".repeat(32 * 1024));
+        db.keep_content(&row).unwrap();
+    }
+    for count in [30, 500] {
+        let full = db.page(View::Inbox, None, None, count).unwrap();
+        assert_eq!(full.rows.len(), count);
+        assert!(full.rows.iter().all(|r| r.loaded));
+        for mode in ["full", "preview"] {
+            let mut times = Vec::new();
+            for _ in 0..40 {
+                let start = std::time::Instant::now();
+                let result = if mode == "preview" {
+                    db.preview_page(View::Inbox, None, None, count)
+                } else {
+                    db.page(View::Inbox, None, None, count)
+                }
+                .unwrap();
+                times.push(start.elapsed());
+                assert_eq!(ids(&result.rows), ids(&full.rows));
+                assert_eq!(full.cursor, result.cursor);
+            }
+            times.sort();
+            eprintln!(
+                "cached {count} {mode}: p50={:?} p95={:?}",
+                times[19], times[37]
+            );
+        }
+    }
+    remove_db(&db);
+}
