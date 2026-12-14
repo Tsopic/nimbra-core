@@ -240,7 +240,7 @@ impl Client {
         let labels = mailboxes.labels();
         let ids = crate::listing::count_ids(labels.iter().map(|label| label.id.as_str()));
         let counts = mailboxes.counts(&ids);
-        self.clock.counted(counts.keys());
+        self.clock.counted(&ids);
         *self.mailbox_state.lock().unwrap() = answer["state"].as_str().map(str::to_owned);
         self.keep_mailboxes(generation, &mailboxes);
         Ok(crate::listing::Snapshot {

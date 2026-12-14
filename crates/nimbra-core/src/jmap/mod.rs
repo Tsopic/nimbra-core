@@ -1269,8 +1269,12 @@ impl Provider for Client {
     }
 
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
-        let counts = self.count_labels(label_ids).unwrap_or_default();
-        self.clock.counted(counts.keys());
+        let Ok(counts) = self.count_labels(label_ids) else {
+            return HashMap::new();
+        };
+        // A complete Mailbox/get also settles ids with no corresponding mailbox
+        // (including the sidebar's Gmail categories). Leave their counts absent.
+        self.clock.counted(label_ids);
         counts
     }
 

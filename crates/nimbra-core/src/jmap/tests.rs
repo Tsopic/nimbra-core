@@ -2060,3 +2060,33 @@ fn mailboxes_forgotten_while_a_fetch_is_out_are_not_kept_from_it() {
     client.keep_mailboxes(generation, &first);
     assert!(client.mailboxes.lock().unwrap().is_some());
 }
+
+#[test]
+fn a_successful_jmap_listing_satisfies_the_sidebar_count_clock() {
+    use crate::listing::{count_ids, counts_due};
+    let fake = Fake::start();
+    let client = fake.client();
+    let ids = count_ids([]);
+    assert!(counts_due(&client, &ids));
+    let counts = client.counts(&ids);
+    assert!(counts.contains_key("INBOX"));
+    assert!(!counts.contains_key("CATEGORY_SOCIAL"));
+    assert!(!counts_due(&client, &ids));
+    assert!(counts_due(&client, &["jmap-new".into()]));
+
+    let next = fake.client();
+    let snapshot = next.listing_snapshot().unwrap().unwrap();
+    let ids = count_ids(snapshot.labels.iter().map(|label| label.id.as_str()));
+    assert!(!counts_due(&next, &ids));
+}
+
+#[test]
+fn a_failed_mailbox_get_leaves_counts_due() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let ids = crate::listing::count_ids([]);
+    client.labels().unwrap();
+    fake.model().trouble = Some(Trouble::Status(503));
+    assert!(client.counts(&ids).is_empty());
+    assert!(crate::listing::counts_due(&client, &ids));
+}
