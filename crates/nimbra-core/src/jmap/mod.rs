@@ -47,6 +47,8 @@ use crate::store::Store;
 
 pub mod address_book;
 pub mod calendar;
+mod capabilities;
+pub use capabilities::Capabilities;
 mod discover;
 mod events;
 mod list;
@@ -54,11 +56,12 @@ mod mapping;
 pub mod oauth;
 mod read;
 mod scheduler;
-mod send;
+pub mod send;
 pub mod settings;
-mod shared;
+pub mod shared;
 pub use shared::{Delegation, SharedMailbox};
 pub mod sieve;
+pub mod subscriptions;
 mod sync;
 mod websocket;
 mod write;
@@ -257,6 +260,9 @@ pub(crate) struct Session {
     pub(crate) max_mailboxes: Option<u64>,
     /// The token may send (`urn:ietf:params:jmap:submission`).
     pub(crate) can_send: bool,
+    max_delayed_send: u64,
+    future_release: bool,
+    sieve_extensions: Vec<String>,
 }
 
 impl Session {
@@ -425,7 +431,36 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
             extension_accounts.insert(capability.clone(), target.to_owned());
         }
     }
+    let submission = &account["accountCapabilities"][SUBMISSION];
+    let extension = submission["submissionExtensions"]
+        .as_object()
+        .or_else(|| submission["smtpExtensions"].as_object())
+        .and_then(|ext| {
+            ext.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("FUTURERELEASE"))
+        })
+        .map(|(_, value)| value);
+    let future_release = capabilities.contains_key(SUBMISSION) && extension.is_some();
+    let advertised = submission["maxDelayedSend"].as_u64().unwrap_or_default();
+    let max_delayed_send = extension
+        .and_then(|values| values.get(0))
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .map_or(advertised, |interval| interval.min(advertised));
+    let sieve_extensions = extension_accounts
+        .get(sieve::CAPABILITY)
+        .and_then(|id| {
+            value["accounts"][id]["accountCapabilities"][sieve::CAPABILITY]["sieveExtensions"]
+                .as_array()
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
     Ok(Session {
+        future_release,
+        max_delayed_send,
+        sieve_extensions,
         api_url,
         web_socket_url,
         extension_accounts,
@@ -1016,6 +1051,8 @@ impl Client {
         )?;
         if let Some(shared) = self.server.delegation() {
             session.select_shared(&shared.account_id)?;
+            session.future_release = false;
+            session.max_delayed_send = 0;
         }
         let mut subscriptions = Vec::new();
         for (capability, types) in [
@@ -1252,10 +1289,20 @@ impl Provider for Client {
     fn push_status(&self) -> Option<crate::mail::PushStatus> {
         Some(self.watch.status())
     }
-
     /// Last successful account change check in this session.
     fn last_sync(&self) -> Option<std::time::SystemTime> {
         *self.last_sync.lock().unwrap()
+    }
+    /// Reuse the live connection for JMAP-specific account windows.
+    fn as_jmap(&self) -> Option<&crate::jmap::Client> {
+        Some(self)
+    }
+    fn jmap_capabilities(&self) -> Option<crate::jmap::Capabilities> {
+        self.session
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map(Capabilities::from)
     }
     fn collaboration_generation(&self) -> u64 {
         self.watch.collaboration_generation()
@@ -1335,8 +1382,10 @@ impl Provider for Client {
     }
 
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
+        checked(id, "draft")?;
+        let _claim = self.guard_draft(id)?;
         self.send_message(outgoing)?;
-        if let Err(error) = self.delete_draft(id)
+        if let Err(error) = self.destroy_draft(id)
             && !crate::mail::is_gone(&error)
         {
             eprintln!("nimbra: a sent message's draft was left in Drafts");
@@ -1351,8 +1400,19 @@ impl Provider for Client {
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.send_draft_as_saved(id)
     }
+    fn schedule_saved_draft(&self, id: &str, at_ms: i64) -> Result<bool> {
+        self.schedule_saved_draft(id, at_ms)
+    }
+    fn scheduled_delivery(&self, id: &str) -> Result<Option<crate::jmap::send::Submission>> {
+        self.scheduled_delivery(id)
+    }
+    fn cancel_scheduled_draft(&self, id: &str) -> Result<bool> {
+        self.cancel_scheduled_draft(id)
+    }
 
     fn delete_draft(&self, id: &str) -> Result<()> {
+        checked(id, "draft")?;
+        let _claim = self.guard_draft(id)?;
         self.destroy_draft(id)
     }
 

@@ -1194,7 +1194,9 @@ fn method(
             )
         }
         "Email/import" => {
-            let mut out = json!({ "accountId": ACCOUNT, "created": {}, "notCreated": {} });
+            let mut out = json!({
+                "accountId": ACCOUNT, "created": {}, "notCreated": {}, "updated": {}, "notUpdated": {}
+            });
             for (creation, spec) in args["emails"].as_object().cloned().unwrap_or_default() {
                 let blob = spec["blobId"].as_str().unwrap_or_default().to_string();
                 if !model.blobs.contains_key(&blob) {
@@ -1270,12 +1272,31 @@ fn method(
                 }
                 let id = model.new_id("S");
                 created.insert(creation.clone(), id.clone());
+                // FUTURERELEASE (RFC 4865): held, and cancellable, until released.
+                let held = spec["envelope"]["mailFrom"]["parameters"]
+                    .get("HOLDFOR")
+                    .or_else(|| spec["envelope"]["mailFrom"]["parameters"].get("HOLDUNTIL"))
+                    .is_some();
+                let undo = if held { "pending" } else { "final" };
                 model
                     .submissions
-                    .push(json!({ "id": id, "emailId": email, "spec": spec }));
-                out["created"][&creation] = json!({ "id": id, "undoStatus": "final" });
+                    .push(json!({ "id": id, "emailId": email, "spec": spec, "undoStatus": undo }));
+                out["created"][&creation] = json!({ "id": id, "undoStatus": undo });
                 if let Some(update) = args["onSuccessUpdateEmail"].get(format!("#{creation}")) {
                     updates.push((email, update.clone()));
+                }
+            }
+            // Only cancelling a held submission is possible (RFC 8621 7.5).
+            for (id, change) in args["update"].as_object().cloned().unwrap_or_default() {
+                let Some(held) = model.submissions.iter_mut().find(|s| s["id"] == id) else {
+                    out["notUpdated"][&id] = json!({ "type": "notFound" });
+                    continue;
+                };
+                if change["undoStatus"] == "canceled" && held["undoStatus"] == "pending" {
+                    held["undoStatus"] = json!("canceled");
+                    out["updated"][&id] = Value::Null;
+                } else {
+                    out["notUpdated"][&id] = json!({ "type": "cannotUnsend" });
                 }
             }
             let mut answers = one(out);
@@ -1291,6 +1312,58 @@ fn method(
                 answers.push(("Email/set".into(), set));
             }
             answers
+        }
+        "EmailSubmission/get" => {
+            let mut list = Vec::new();
+            let mut not_found = Vec::new();
+            for id in args["ids"].as_array().cloned().unwrap_or_default() {
+                let Some(held) = model.submissions.iter().find(|s| s["id"] == id) else {
+                    not_found.push(id);
+                    continue;
+                };
+                let delivery = held.get("deliveryStatus").cloned().unwrap_or_else(|| {
+                    let delivered = if held["undoStatus"] == "final" {
+                        "yes"
+                    } else {
+                        "queued"
+                    };
+                    let mut each = Map::new();
+                    for rcpt in held["spec"]["envelope"]["rcptTo"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(email) = rcpt["email"].as_str() {
+                            each.insert(
+                                email.into(),
+                                json!({
+                                    "delivered": delivered, "displayed": "unknown",
+                                    "smtpReply": "250 2.1.5 Queued"
+                                }),
+                            );
+                        }
+                    }
+                    Value::Object(each)
+                });
+                list.push(json!({
+                    "id": held["id"], "emailId": held["emailId"],
+                    "undoStatus": held["undoStatus"], "deliveryStatus": delivery
+                }));
+            }
+            one(json!({ "accountId": ACCOUNT, "state": "s1", "list": list, "notFound": not_found }))
+        }
+        "EmailSubmission/query" => {
+            let wanted: Vec<Value> = args["filter"]["emailIds"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let ids: Vec<Value> = model
+                .submissions
+                .iter()
+                .filter(|s| wanted.is_empty() || wanted.contains(&s["emailId"]))
+                .map(|s| s["id"].clone())
+                .collect();
+            one(json!({ "accountId": ACCOUNT, "queryState": "s1", "ids": ids, "position": 0 }))
         }
         _ => {
             let (n, v) = error("unknownMethod");
