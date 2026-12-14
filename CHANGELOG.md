@@ -4,9 +4,6 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
-### Fixed
-- JMAP accounts no longer ask for sidebar counts on every quiet check when the server has no mailbox for a category.
-
 ## [0.1.72] - 2026-12-13
 
 ### Breaking
