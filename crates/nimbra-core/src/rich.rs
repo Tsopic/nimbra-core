@@ -135,6 +135,142 @@ fn find_urls(text: &str) -> Vec<Range<usize>> {
     found
 }
 
+/// Elements whose text is never linked: a link already, or text not shown as such.
+const UNLINKED: &[&str] = &[
+    "a", "head", "title", "script", "style", "textarea", "svg", "math", "noscript", "template",
+    "button", "select", "option", "iframe", "object",
+];
+/// Of those, the ones whose content is text up to their end tag, never markup.
+const RAW_TEXT: &[&str] = &["title", "script", "style", "textarea"];
+/// Entities that end a web address written in markup (a `;` after one is trimmed with the
+/// punctuation): `&amp;` is part of one, these never.
+const URL_ENDS: &[&str] = &["&lt", "&gt", "&quot", "&apos", "&nbsp", "&#"];
+
+/// `html` with each web address written out as text (`http://` or `https://`, outside a
+/// link) made a link, as Gmail shows one, for the email's own view: the reader links them
+/// itself (`from_html`). Only text between tags changes; tags, comments and the text of
+/// links, scripts, styles and form fields stay byte for byte.
+pub fn link_bare_urls(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + html.len() / 64);
+    // The unlinked element the text is in, and how deep in elements of that name.
+    let mut inside: Option<(String, usize)> = None;
+    let mut at = 0;
+    while at < html.len() {
+        let Some(offset) = html[at..].find('<') else {
+            push_linked(&mut out, &html[at..], inside.is_none());
+            break;
+        };
+        let lt = at + offset;
+        push_linked(&mut out, &html[at..lt], inside.is_none());
+        let rest = &html[lt..];
+        let end = if let Some(comment) = rest.strip_prefix("<!--") {
+            comment.find("-->").map_or(html.len(), |e| lt + 4 + e + 3)
+        } else if rest.starts_with("<!") || rest.starts_with("<?") {
+            rest.find('>').map_or(html.len(), |e| lt + e + 1)
+        } else if let Some(name) = tag_name(&rest[1..]) {
+            let end = tag_end(html, lt);
+            // By the tag's text, not by bytes: what comes before its `>` may be a character
+            // of several bytes (an unquoted attribute's `”`).
+            let closing = html[lt..end].ends_with("/>");
+            if !closing && RAW_TEXT.contains(&name.as_str()) {
+                // Its text, to its end tag, as it is: never markup, wherever it is.
+                let close = format!("</{name}");
+                let text_end = find_ascii_ci(&html[end..], &close).map_or(html.len(), |e| end + e);
+                out.push_str(&html[lt..text_end]);
+                at = text_end;
+                continue;
+            }
+            match &mut inside {
+                Some((open, depth)) if *open == name && !closing => *depth += 1,
+                None if !closing && UNLINKED.contains(&name.as_str()) => {
+                    inside = Some((name, 1));
+                }
+                _ => {}
+            }
+            end
+        } else if let Some(name) = rest.strip_prefix("</").and_then(tag_name) {
+            if let Some((open, depth)) = &mut inside
+                && *open == name
+            {
+                *depth -= 1;
+                if *depth == 0 {
+                    inside = None;
+                }
+            }
+            tag_end(html, lt)
+        } else {
+            // A `<` that starts no tag is text.
+            out.push('<');
+            at = lt + 1;
+            continue;
+        };
+        out.push_str(&html[lt..end]);
+        at = end;
+    }
+    out
+}
+
+/// The lowercase name of a tag that starts `rest` (after its `<` or `</`).
+fn tag_name(rest: &str) -> Option<String> {
+    if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let len = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':'))
+        .unwrap_or(rest.len());
+    Some(rest[..len].to_ascii_lowercase())
+}
+
+/// Where the tag starting at `lt` ends, after its `>`: a `>` in a quoted attribute does not
+/// end it.
+fn tag_end(html: &str, lt: usize) -> usize {
+    let mut quote = None;
+    for (i, c) in html[lt..].char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '>') => return lt + i + 1,
+            _ => {}
+        }
+    }
+    html.len()
+}
+
+/// Where `needle` (ASCII) first is in `hay`, case aside.
+fn find_ascii_ci(hay: &str, needle: &str) -> Option<usize> {
+    hay.as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Text from between tags, with its web addresses linked when `link`.
+fn push_linked(out: &mut String, text: &str, link: bool) {
+    if !link || !text.contains("http") {
+        out.push_str(text);
+        return;
+    }
+    let mut at = 0;
+    for url in find_urls(text) {
+        let mut end = url.end;
+        if let Some(cut) = URL_ENDS
+            .iter()
+            .filter_map(|e| text[url.clone()].find(e))
+            .min()
+        {
+            end = url.start + cut;
+        }
+        let address =
+            text[url.start..end].trim_end_matches(['.', ',', ')', ']', ';', ':', '!', '?', '\'']);
+        if address.len() <= "https://".len() {
+            continue;
+        }
+        out.push_str(&text[at..url.start]);
+        out.push_str(&format!("<a href=\"{address}\">{address}</a>"));
+        at = url.start + address.len();
+    }
+    out.push_str(&text[at..]);
+}
+
 // ------------------------------------------------------------------ html
 
 pub fn from_html(html: &str) -> Vec<Block> {
@@ -452,16 +588,40 @@ impl Builder {
         }
         let end = self.text.len();
         self.chars += end - start;
-        if end > start && (self.bold > 0 || self.italic > 0 || self.code > 0 || self.link.is_some())
-        {
-            self.spans.push(Span {
-                range: start..end,
-                bold: self.bold > 0,
-                italic: self.italic > 0,
-                code: self.code > 0,
-                link: self.link.clone(),
-            });
+        if end <= start {
+            return;
         }
+        // A web address written out as text, outside a link, is linked as plain-text mail's
+        // are: its own span, with the styles of the text around it.
+        let urls = if self.link.is_none() {
+            find_urls(&self.text[start..end])
+        } else {
+            Vec::new()
+        };
+        let styled = self.bold > 0 || self.italic > 0 || self.code > 0 || self.link.is_some();
+        let mut at = start;
+        for url in urls {
+            let url = start + url.start..start + url.end;
+            if styled && at < url.start {
+                self.push_span(at..url.start, self.link.clone());
+            }
+            let link = self.text[url.clone()].to_string();
+            self.push_span(url.clone(), Some(link));
+            at = url.end;
+        }
+        if styled && at < end {
+            self.push_span(at..end, self.link.clone());
+        }
+    }
+
+    fn push_span(&mut self, range: Range<usize>, link: Option<String>) {
+        self.spans.push(Span {
+            range,
+            bold: self.bold > 0,
+            italic: self.italic > 0,
+            code: self.code > 0,
+            link,
+        });
     }
 
     /// Ends the current block, if it has any text.
@@ -1140,5 +1300,78 @@ mod tests {
     fn huge_documents_are_capped() {
         let html = "<p>x</p>".repeat(5_000);
         assert_eq!(from_html(&html).len(), MAX_BLOCKS);
+    }
+
+    #[test]
+    fn a_web_address_written_as_text_in_html_mail_is_linked() {
+        let blocks = from_html(
+            "<p>Get it at https://wormhole.app/x. Or <b>bold http://b.example/y</b> \
+             <a href='https://kept.example'>https://shown.example</a></p>",
+        );
+        let text = &blocks[0].text;
+        let links: Vec<(&str, Option<&str>, bool)> = blocks[0]
+            .spans
+            .iter()
+            .map(|s| (&text[s.range.clone()], s.link.as_deref(), s.bold))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (
+                    "https://wormhole.app/x",
+                    Some("https://wormhole.app/x"),
+                    false
+                ),
+                ("bold ", None, true),
+                ("http://b.example/y", Some("http://b.example/y"), true),
+                // A link's own text keeps its link.
+                ("https://shown.example", Some("https://kept.example"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_emails_own_view_links_web_addresses_written_as_text() {
+        let html = "<p class=\"x>y\">See https://wormhole.app/a?b=1&amp;c=2, then \
+                    &lt;https://angle.example/p&gt; and https://</p>";
+        assert_eq!(
+            link_bare_urls(html),
+            "<p class=\"x>y\">See <a href=\"https://wormhole.app/a?b=1&amp;c=2\">\
+             https://wormhole.app/a?b=1&amp;c=2</a>, then &lt;<a href=\"https://angle.example/p\">\
+             https://angle.example/p</a>&gt; and https://</p>"
+        );
+    }
+
+    #[test]
+    fn the_emails_own_view_leaves_links_scripts_styles_and_comments_alone() {
+        let html = "<head><title>https://t.example</title>\
+                    <style>a::after{content:'https://s.example </a>'}</style></head>\
+                    <body><!-- https://c.example --><a href='https://a.example'><b>https://in.example</b></a>\
+                    <textarea>https://f.example</textarea><SCRIPT>x='</a>https://j.example'</SCRIPT>\
+                    <br/>https://out.example</body>";
+        let linked = link_bare_urls(html);
+        assert_eq!(
+            linked,
+            html.replace(
+                "https://out.example",
+                "<a href=\"https://out.example\">https://out.example</a>"
+            )
+        );
+        // Nothing to link: the same text.
+        assert_eq!(link_bare_urls("<p>a < b</p>"), "<p>a < b</p>");
+    }
+
+    #[test]
+    fn a_tag_ending_in_a_character_of_several_bytes_is_read_whole() {
+        // Curly quotes around an attribute, as some senders write them: the `”` (3 bytes)
+        // is right before the `>`.
+        let html = "<p class=”note”>See https://a.example</p><img alt=é/>";
+        assert_eq!(
+            link_bare_urls(html),
+            "<p class=”note”>See <a href=\"https://a.example\">https://a.example</a></p><img alt=é/>"
+        );
+        // Under a link opened that way, the text stays as it is.
+        let html = "<a href=”x”>https://in.example</a>";
+        assert_eq!(link_bare_urls(html), html);
     }
 }

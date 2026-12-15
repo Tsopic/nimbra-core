@@ -208,6 +208,7 @@ impl MailStore {
         };
         migrate(&mut connection)?;
         index_quotes(&mut connection)?;
+        refetch_html_cut_by_old_limits(&mut connection)?;
         tidy(&mut connection)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
@@ -1248,6 +1249,43 @@ fn leave_spam_and_trash(tx: &Transaction) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Set once the threads kept under the old HTML limits (2 MB of HTML, 6 MB of embedded
+/// images, before 0.1.67) are let go. A mark of its own, as `QUOTES_INDEXED`.
+const HTML_LIMITS_RAISED: &str = "html_limits_raised";
+
+/// Lets go, once, of the kept messages that may have been cut by the old HTML limits: a
+/// message with no HTML (too large then, or plain text) or with an embedded image left out
+/// (a `cid:` link). A kept thread is never fetched again on its own, so without this they
+/// would never show as HTML. They are fetched again when opened; their search entries stay
+/// until then, as when a thread changes (`put_thread`).
+fn refetch_html_cut_by_old_limits(connection: &mut Connection) -> Result<()> {
+    let tx = connection.transaction()?;
+    let done: Option<String> = tx
+        .query_row(
+            "SELECT value FROM state WHERE key = ?1",
+            params![HTML_LIMITS_RAISED],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+    // An earlier message's HTML is in `data` (`Earlier::html`).
+    tx.execute(
+        "DELETE FROM contents
+         WHERE html IS NULL OR html LIKE '%cid:%'
+            OR CAST(data AS TEXT) LIKE '%\"html\":null%'
+            OR CAST(data AS TEXT) LIKE '%cid:%'",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO state (key, value) VALUES (?1, '1')",
+        params![HTML_LIMITS_RAISED],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

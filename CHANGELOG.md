@@ -27,6 +27,29 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - Avoid an extra Keychain read when saving or removing whole credentials. Add `Store::try_names` so clients can stop a protocol switch if pending work cannot be checked.
 - Scope agenda limits to the requested calendar and report an expired shared sign-in against the mailbox that made the request.
 
+## [0.1.77] - 2026-12-14
+
+### Fixed
+- **Mail with a tag ending in a character of several bytes no longer crashes `rich::link_bare_urls`.** A tag whose last character before its `>` took more than one byte (an unquoted attribute in curly quotes, `class=”note”>`) was read by its last two bytes, which split the character and panicked: the app closed as soon as it showed that email. The tag's end is now read by its text.
+
+## [0.1.76] - 2026-12-14
+
+### Added
+- `rich::link_bare_urls` makes each web address written out as text in an email's HTML (`http://` or `https://`, outside a link, a script, a style, a title or a form field) a link, for the email's own view, as Gmail shows one. Tags, comments and the rest of the HTML stay byte for byte.
+
+### Fixed
+- **Web addresses written as text in HTML mail are links in the reader.** `rich::from_html` links them as `from_text` already did for plain-text mail, each in its own span with the styles of the text around it; a link's own text keeps its link.
+
+## [0.1.75] - 2026-12-14
+
+### Fixed
+- **Mail kept under the old HTML limits shows as HTML.** A kept thread is never fetched again on its own, so messages kept before 0.1.67 raised the limits (2 MB of HTML, 6 MB of embedded images) still had no HTML, or had images left out, after the update. The store lets go of those messages once (any with no HTML or with a `cid:` link left in it), and they are fetched again when opened; their search entries stay until then.
+
+## [0.1.74] - 2026-12-14
+
+### Fixed
+- `composing::answer` gives a reply to a message with HTML an `Answered::quoted_html`: the message cleaned (`signature::clean_message`) in Gmail's reply block (`gmail_attr` attribution and `blockquote class="gmail_quote"`), so its links, emphasis and colours are kept, as a forward's already are. None when `quote_replies` is off; `quoted` keeps the text for the plain part. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.73] - 2026-12-14
 
 ### Breaking

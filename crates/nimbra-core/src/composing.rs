@@ -184,7 +184,7 @@ pub struct Source<'a> {
     pub header: &'a Header,
     pub body: &'a [Block],
     /// The message's own HTML, as kept when it was read (its embedded pictures as `data:`
-    /// URLs): a forward carries it as it was (`Answered::quoted_html`).
+    /// URLs): a forward or reply quotes it as it was (`Answered::quoted_html`).
     pub html: Option<&'a str>,
     pub reply_to: Option<ReplyTo>,
     /// For sample data, which has no real headers.
@@ -204,9 +204,9 @@ pub struct Answered {
     pub bcc: Vec<String>,
     /// The earlier message, as text, folded under what is written and added when sent.
     pub quoted: Option<String>,
-    /// A forward of a message with HTML: the forwarded message as it was, cleaned
-    /// (`signature::clean_message`), in Gmail's forward block (`class="gmail_quote"`, which
-    /// `own_html` finds again), to go under what is written in place of `quoted`'s text.
+    /// A message with HTML, forwarded or replied to: as it was, cleaned
+    /// (`signature::clean_message`), in Gmail's forward or reply block (`class="gmail_quote"`,
+    /// which `own_html` finds again), to go under what is written in place of `quoted`'s text.
     pub quoted_html: Option<String>,
     /// The files that go along (a forward's).
     pub kept: Vec<Attachment>,
@@ -418,6 +418,19 @@ pub fn answer(
     } else {
         format!("On {when}, {from} wrote:")
     };
+    // With HTML, quoted as it was (links, emphasis, colours kept), as Gmail does.
+    let quoted_html = source
+        .html
+        .filter(|_| quote_replies)
+        .map(crate::signature::clean_message)
+        .filter(|html| !html.trim().is_empty())
+        .map(|html| {
+            format!(
+                "<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">{}<br></div>\
+                 <blockquote class=\"gmail_quote\" style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\">{html}</blockquote></div>",
+                escape(&intro)
+            )
+        });
     let quoted: Vec<String> = std::iter::once(intro)
         .chain(body.iter().map(|line| format!("> {line}")))
         .collect();
@@ -427,7 +440,7 @@ pub fn answer(
         cc,
         bcc,
         quoted: quote_replies.then(|| quoted.join("\n").trim_end().to_string()),
-        quoted_html: None,
+        quoted_html,
         kept: Vec::new(),
         reply: source.reply_to.clone(),
     }
@@ -934,10 +947,15 @@ mod tests {
                 .quoted_html
                 .is_none()
         );
-        // A reply never has one.
-        source.html = Some("<b>x</b>");
+        // A reply quotes it too, with its links and emphasis, unless replies quote nothing.
+        source.html = Some("<b>x</b> <a href=\"https://example.com\">y</a>");
+        let reply = answer(Answer::Reply, &source, &[""], "Tue", true);
+        let html = reply.quoted_html.unwrap();
+        assert!(html.starts_with("<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On Tue, Ana &lt;&amp;&gt; &lt;ana@example.com&gt; wrote:<br></div><blockquote"));
+        assert!(html.contains("<b>x</b>") && html.contains("href=\"https://example.com/\""));
+        assert!(own_html(&message_html_quoting("Yes.", None, &html)).is_some());
         assert!(
-            answer(Answer::Reply, &source, &[""], "", true)
+            answer(Answer::Reply, &source, &[""], "", false)
                 .quoted_html
                 .is_none()
         );

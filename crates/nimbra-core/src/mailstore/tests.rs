@@ -459,6 +459,56 @@ fn a_thread_kept_with_its_messages_opens_from_the_store_until_it_changes() {
 }
 
 #[test]
+fn messages_kept_under_the_old_html_limits_are_fetched_again_once() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("plain", &["INBOX"], 1_000),
+        ("html", &["INBOX"], 2_000),
+        ("cid", &["INBOX"], 3_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    keep_with(&db, &fake, "plain", None);
+    keep_with(&db, &fake, "html", Some("<p>Shown</p>"));
+    keep_with(&db, &fake, "cid", Some("<img src=\"cid:logo\">"));
+    // Kept before the mark: as a store from before 0.1.67 is.
+    db.write(|tx| {
+        tx.execute(
+            "DELETE FROM state WHERE key = ?1",
+            params![HTML_LIMITS_RAISED],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let reopen = || MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    let db = reopen();
+    let loaded = |db: &MailStore, id: &str| db.thread(id).unwrap().unwrap().loaded;
+    assert!(!loaded(&db, "plain"));
+    assert!(loaded(&db, "html"));
+    assert!(!loaded(&db, "cid"));
+    // Still found by its text until it is fetched again.
+    assert_eq!(ids(&db.typed("Body of plain", 10).unwrap()), ["plain"]);
+    // Once only: kept again, it stays kept.
+    keep_with(&db, &fake, "plain", None);
+    db.close();
+    drop(db);
+    let db = reopen();
+    assert!(loaded(&db, "plain"));
+    remove_db(&db);
+}
+
+/// Keeps a fake thread's messages, each with this HTML.
+fn keep_with(db: &MailStore, fake: &Fake, id: &str, html: Option<&str>) {
+    let mut messages = fake.thread(id).unwrap();
+    for m in &mut messages {
+        m.html = html.map(str::to_string);
+    }
+    assert!(db.keep_thread(id, messages).unwrap());
+}
+
+#[test]
 fn search_finds_words_in_the_subject_people_and_text() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX"], 2_000), ("b", &["INBOX"], 1_000)]);
