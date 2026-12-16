@@ -28,6 +28,9 @@ pub struct Settings {
         std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     /// Notify about new mail in the inbox.
     pub notifications: bool,
+    /// Local account ids whose new mail stays silent, even in All inboxes.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub muted_accounts: std::collections::BTreeSet<String>,
     /// Which new mail notifies: the inboxes', or the user's own folders' and labels' too.
     pub notify_about: NotifyAbout,
     /// Open mail in its original formatting (the web view) rather than the reader.
@@ -873,6 +876,7 @@ impl Default for Settings {
             default_signature: Default::default(),
             alias_signature: Default::default(),
             notifications: true,
+            muted_accounts: Default::default(),
             original_view: true,
             load_images: true,
             reader_images: true,
@@ -954,6 +958,11 @@ impl Settings {
         crate::private_net::Route {
             secure_dns: self.secure_dns,
         }
+    }
+
+    /// Apply both switches to the account that received the mail.
+    pub fn notifies_account(&self, id: &str) -> bool {
+        self.notifications && !self.muted_accounts.contains(id)
     }
 
     /// Shows `action` on new-mail notifications, or not, keeping `NotificationAction::ALL`'s
@@ -1753,6 +1762,28 @@ mod tests {
         assert_eq!(newer.row_buttons, vec![Done, Read, Star, Trash]);
         let none: Settings = serde_json::from_str(r#"{"row_buttons":[]}"#).unwrap();
         assert!(none.row_buttons.is_empty());
+    }
+
+    #[test]
+    fn muting_follows_the_account_through_reordering_and_reloading() {
+        let mut settings = two();
+        // The first account can have the empty id. Older files omit muted_accounts.
+        let old = to_file(&settings).unwrap();
+        assert!(!String::from_utf8_lossy(&old).contains("muted_accounts"));
+        settings = from_file(&old).unwrap();
+        assert!(settings.notifies_account(""));
+        let other = settings.accounts[1].id.clone();
+        settings.muted_accounts.insert(String::new());
+        settings.accounts[0].set_nickname("Work");
+        settings.move_account("", 1);
+        settings.notifications = false;
+        let mut back = from_file(&to_file(&settings).unwrap()).unwrap();
+        assert!(!back.notifies_account(&other));
+        back.notifications = true;
+        assert!(back.notifies_account(&other));
+        assert!(!back.notifies_account(""));
+        crate::accounts::remove(&mut back, "");
+        assert!(back.muted_accounts.is_empty());
     }
 
     #[test]
@@ -2712,6 +2743,7 @@ mod tests {
             owner: owner.id.clone(),
             account_id: "team".into(),
         });
+        settings.muted_accounts.insert(shared.id.clone());
         settings.accounts.insert(1, shared);
         settings.accounts.push(owner);
         let bytes = to_file(&settings).unwrap();
@@ -2719,7 +2751,10 @@ mod tests {
         assert_eq!(file["jmap_accounts"].as_array().unwrap().len(), 1);
         assert_eq!(file["jmap_accounts"][0]["account"]["id"], "a1");
         assert_eq!(file["jmap_shared_accounts"][0]["account"]["id"], "b2");
-        assert_eq!(from_file(&bytes).unwrap().accounts, settings.accounts);
+        let back = from_file(&bytes).unwrap();
+        assert_eq!(back.accounts, settings.accounts);
+        assert!(back.notifies_account("a1"));
+        assert!(!back.notifies_account("b2"));
     }
 
     #[test]
