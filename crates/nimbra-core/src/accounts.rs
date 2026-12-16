@@ -383,6 +383,7 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
 /// own "Keep mail on this Mac for", and its place as the default account.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
+    settings.muted_accounts.remove(id);
     settings.account_budget.remove(id);
     settings.background_push.remove(id);
     settings.account_sync.remove(id);

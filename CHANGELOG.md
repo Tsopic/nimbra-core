@@ -5,6 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Added
+- Remember which accounts have new mail notifications muted, including in settings backups. **Breaking** for exhaustive Rust literals of `Settings` and `AccountBackup`, which gain `muted_accounts` and `notifications_muted` respectively.
 - Schedule JMAP submissions with FUTURERELEASE, confirm cancellations and track recipient delivery. **Breaking** for exhaustive Rust matches on `scheduled::Outcome`, which adds `Undelivered`, `Kept` and `Unavailable`.
 - Read negotiated account features, patch mailbox permissions with a state guard and manage verified notification bridges for this installation.
 - Reuse the JMAP WebSocket for small read-only requests. Report the last successful change check and coalesce contact and calendar notifications.
