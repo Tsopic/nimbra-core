@@ -389,6 +389,7 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
 /// account.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
+    settings.muted_accounts.remove(id);
     settings.forget_signatures(id);
     settings.forget_label_colors(id);
     settings.keep_mail_for.remove(id);

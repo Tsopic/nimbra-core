@@ -236,6 +236,9 @@ pub struct AccountBackup {
     /// Its colour (`AccountRef::color`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Older backups leave the local choice alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notifications_muted: Option<bool>,
     /// The default account.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
@@ -465,6 +468,7 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
                 name: account.name.clone(),
                 nickname: account.nickname.clone(),
                 color: account.color.clone(),
+                notifications_muted: Some(settings.muted_accounts.contains(id)),
                 default: Some(id) == default,
                 aliases: account
                     .aliases
@@ -663,6 +667,13 @@ impl Backup {
         }
 
         for (account, id) in &matched {
+            if let Some(muted) = account.notifications_muted {
+                if muted {
+                    settings.muted_accounts.insert(id.clone());
+                } else {
+                    settings.muted_accounts.remove(id);
+                }
+            }
             if let Some(local) = settings.accounts.iter_mut().find(|a| a.id == *id) {
                 local.set_name(&account.name);
                 local.set_nickname(&account.nickname);
@@ -799,6 +810,31 @@ mod tests {
         // The file's account had none: that is what it is set to.
         assert_eq!(into.accounts[1].nickname, "");
         assert_eq!(into.accounts[1].color, None);
+    }
+
+    #[test]
+    fn mutes_follow_matched_accounts_across_devices() {
+        let mut from = set_up();
+        from.muted_accounts.insert(String::new());
+        let mut into = Settings {
+            accounts: vec![
+                account("changed", "ana@example.com"),
+                account("other", "bo@example.com"),
+                account("extra", "extra@example.com"),
+            ],
+            muted_accounts: ["other".into(), "extra".into()].into(),
+            ..Settings::default()
+        };
+        round_trip(&from, &mut into);
+        assert_eq!(
+            into.muted_accounts,
+            ["changed".into(), "extra".into()].into()
+        );
+
+        let mut legacy = Backup::read(&export(&from, BTreeMap::new()).unwrap()).unwrap();
+        legacy.accounts[0].notifications_muted = None;
+        legacy.apply(&mut into);
+        assert!(!into.notifies_account("changed"));
     }
 
     #[test]
