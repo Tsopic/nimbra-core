@@ -276,7 +276,7 @@ fn watch_stream(
         if opened.elapsed() >= LASTED {
             retry = RETRY_FIRST;
         }
-        let (keep_going, reset) = watch.pause(retry);
+        let (keep_going, reset) = watch.pause(crate::watching::jittered(retry));
         if !keep_going {
             return;
         }

@@ -1469,6 +1469,8 @@ pub struct Client {
     /// One follow-up inbox look is pending after IDLE announced a change that this
     /// connection did not yet observe (`after_inbox_look`).
     inbox_retry: Mutex<bool>,
+    /// Refused passwords in a row: no sign-in is tried until the wait after the last ends.
+    refusals: crate::watching::Refusals,
     /// The user's own folders are looked at each time for new mail too, not only every
     /// `SLOW_SYNC` (`Provider::watch_elsewhere`): mail filed there notifies.
     elsewhere: std::sync::atomic::AtomicBool,
@@ -1706,6 +1708,7 @@ impl Client {
             watch: Arc::default(),
             inbox_heard: Mutex::new(None),
             inbox_retry: Mutex::new(false),
+            refusals: crate::watching::Refusals::default(),
             elsewhere: std::sync::atomic::AtomicBool::new(false),
             proton: std::sync::atomic::AtomicBool::new(false),
             said_proton: Mutex::new(None),
@@ -1849,6 +1852,13 @@ impl Client {
                 Ok((session, before, socket))
             })
         };
+        // Refused a moment ago: asked again only after a wait, not on every look.
+        if self.refusals.holding() {
+            return Err(SignedOut {
+                account: self.account.clone(),
+            }
+            .into());
+        }
         let secret = self.credential.secret()?;
         let signed_in = match attempt(&secret) {
             Err(error) if error.is::<SignedOut>() && self.credential.refused(&secret) => {
@@ -1865,8 +1875,14 @@ impl Client {
             result => result,
         };
         let (mut session, before, socket) = match signed_in {
-            Ok(signed_in) => signed_in,
+            Ok(signed_in) => {
+                self.refusals.accepted();
+                signed_in
+            }
             Err(error) => {
+                if error.is::<SignedOut>() {
+                    self.refusals.refused();
+                }
                 // What was known may be what failed: the next sign-in asks.
                 if known.is_some() {
                     self.watch.keep_known(None);
@@ -6227,9 +6243,10 @@ fn signed_in_or_refused<S: Read + Write>(
         Ok(session) => Ok(session),
         // What the server said goes along (cleaned, short): "enable IMAP first" and the like
         // is what tells someone setting up an account what to do.
-        // Gmail's limits at sign-in (too many connections, the day's bandwidth): busy, not
-        // refused.
-        Err((error, _)) if servers.is_gmail() && limited_by(&error) => {
+        // A server's limits at sign-in (too many connections, the day's bandwidth, a backend
+        // down for the moment): busy, not refused, so a password that is right is not held
+        // back (`watching::Refusals`).
+        Err((error, _)) if limited_by(&error) => {
             Err(anyhow!(RateLimited).context(error.to_string()))
         }
         Err((::imap::Error::No(no), _)) => {
@@ -6347,7 +6364,7 @@ fn idle_inbox(watch: &Watch, servers: &Servers, credential: &Credential) {
         if reset_during_session {
             continue;
         }
-        let (keep_going, reset) = watch.pause_until_reset(retry);
+        let (keep_going, reset) = watch.pause_until_reset(crate::watching::jittered(retry));
         if !keep_going {
             return;
         }
@@ -6536,6 +6553,7 @@ fn limited_said(said: &str) -> bool {
         "[limit]",
         "unavailable",
         "too many simultaneous connections",
+        "too many connections",
         "bandwidth limits",
         "command or bandwidth",
     ]
@@ -11959,6 +11977,27 @@ mod tests {
     }
 
     #[test]
+    fn another_servers_busy_sign_in_is_not_a_refused_password() {
+        let caps = "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n";
+        for no in ["[UNAVAILABLE] Backend down", "[LIMIT] Too many connections"] {
+            let (result, _) = scripted_sign_in(
+                &format!("{caps}+ \r\na2 NO {no}\r\n"),
+                &Secret::Password("pw".into()),
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error.is::<RateLimited>() && !error.is::<SignedOut>(),
+                "{no}: {error:#}"
+            );
+        }
+        let (result, _) = scripted_sign_in(
+            &format!("{caps}+ \r\na2 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n"),
+            &Secret::Password("pw".into()),
+        );
+        assert!(result.unwrap_err().is::<SignedOut>());
+    }
+
+    #[test]
     fn gmails_limits_are_busy_not_a_refusal() {
         for said in [
             "[THROTTLED] Too many requests",
@@ -12398,6 +12437,10 @@ mod live {
     use crate::servers::Server;
 
     fn client(user: &str) -> Client {
+        client_with(user, "pass")
+    }
+
+    fn client_with(user: &str, password: &str) -> Client {
         let servers = Servers {
             username: user.to_string(),
             imap: Server::new("localhost", 10993, Security::Tls),
@@ -12407,8 +12450,27 @@ mod live {
             "acct".into(),
             user.to_string(),
             servers,
-            Credential::Password("pass".into()),
+            Credential::Password(password.into()),
         )
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_refused_password_is_not_sent_again_until_its_wait_ends() {
+        let user = format!("r{}@example.org", std::process::id());
+        let wrong = client_with(&user, "wrong");
+        assert!(wrong.open().is_err_and(|e| e.is::<SignedOut>()));
+        assert!(wrong.refusals.holding());
+        // Held back: refused without asking, even a password that would work.
+        let right = client(&user);
+        right.refusals.refused();
+        let began = Instant::now();
+        assert!(right.open().is_err_and(|e| e.is::<SignedOut>()));
+        assert!(began.elapsed() < Duration::from_millis(50));
+        // Once the wait is over, it signs in, and the run of refusals ends.
+        *right.refusals.0.lock().unwrap() = Some((1, Instant::now()));
+        assert!(right.open().is_ok());
+        assert!(right.refusals.0.lock().unwrap().is_none());
     }
 
     fn put(client: &Client, folder: &str, raw: &str, seen: bool) {

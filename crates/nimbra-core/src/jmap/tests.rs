@@ -314,9 +314,13 @@ fn a_token_is_one_line_of_plain_characters() {
 #[test]
 fn a_refused_token_signs_its_account_out() {
     let fake = Fake::start();
-    let error = fake.client_with("wrong").profile().unwrap_err();
+    let client = fake.client_with("wrong");
+    let error = client.profile().unwrap_err();
     let signed_out = error.downcast_ref::<crate::mail::SignedOut>().unwrap();
     assert_eq!(signed_out.account, "a1");
+    // Not sent again on the next look: servers lock an account that keeps failing.
+    assert!(client.refusals.holding());
+    assert!(client.profile().unwrap_err().is::<crate::mail::SignedOut>());
 }
 
 #[test]

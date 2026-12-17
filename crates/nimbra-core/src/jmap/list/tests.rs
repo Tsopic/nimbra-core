@@ -667,7 +667,11 @@ fn a_rate_limit_or_a_sign_out_in_a_delta_is_the_callers_and_no_full_read_follows
     let (fake, client, error) = a_delta_refused_with(401);
     assert!(error.is::<crate::mail::SignedOut>(), "{error:#}");
     assert_eq!(api_calls(&fake), ["Email/query", "Email/queryChanges"]);
-    // The kept page stays: asked again, it is still brought up to date by a delta.
+    // Not asked again while the refusal's wait runs.
+    assert!(client.page(View::Inbox, None, 2, None).is_err());
+    assert_eq!(api_calls(&fake), ["Email/query", "Email/queryChanges"]);
+    // The kept page stays: asked again after it, it is still brought up to date by a delta.
+    client.refusals.accepted();
     assert!(client.page(View::Inbox, None, 2, None).is_err());
     assert_eq!(
         api_calls(&fake),

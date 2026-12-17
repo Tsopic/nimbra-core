@@ -348,6 +348,7 @@ impl Client {
         );
         child.authorization = self.authorization.clone();
         child.scheduler = self.scheduler.clone();
+        child.refusals = self.refusals.clone();
         child.loading_session = self.loading_session.clone();
         child.session = self.session.clone();
         child.watch = self.watch.clone();
