@@ -2518,3 +2518,43 @@ fn a_row_keeps_who_it_can_name_until_the_thread_changes() {
     assert_eq!(row.cast.senders, vec![person("Ana", "ana@x.test")]);
     remove_db(&db);
 }
+
+#[test]
+fn reading_a_stored_row_preserves_all_message_ids_with_latest_last() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    fake.threads.lock().unwrap()[0].message_ids =
+        vec!["<first@x>".into(), "<second@x>".into(), "<latest@x>".into()];
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.latest_message_id.as_deref(), Some("<latest@x>"));
+    assert_eq!(row.message_ids.len(), 3);
+    assert!(row.message_ids.contains(&"<first@x>".to_string()));
+    assert!(row.message_ids.contains(&"<second@x>".to_string()));
+    assert_eq!(
+        row.message_ids.last().map(String::as_str),
+        Some("<latest@x>")
+    );
+
+    let single = db.thread("a").unwrap().unwrap();
+    assert_eq!(single.message_ids.len(), 3);
+    assert_eq!(
+        single.message_ids.last().map(String::as_str),
+        Some("<latest@x>")
+    );
+
+    // Loading messages keeps the additional header message_id too.
+    let mut message = fake.thread("a").unwrap().remove(0);
+    message.message_id = "<loaded@x>".into();
+    assert!(db.keep_thread("a", vec![message]).unwrap());
+    let loaded = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert!(loaded.message_ids.contains(&"<first@x>".to_string()));
+    assert!(loaded.message_ids.contains(&"<second@x>".to_string()));
+    assert!(loaded.message_ids.contains(&"<loaded@x>".to_string()));
+    assert_eq!(
+        loaded.message_ids.last().map(String::as_str),
+        Some("<latest@x>")
+    );
+    remove_db(&db);
+}

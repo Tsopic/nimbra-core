@@ -2,8 +2,8 @@
 //! (blocked senders' never do: it is put away first), how much of it is named, the badge's
 //! number, and when an opened thread counts as read. The apps show the notifications.
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, SystemTime};
 
 use crate::mail::{self, Summary};
 use crate::settings::{BadgeCount, MarkRead};
@@ -11,6 +11,15 @@ use crate::store::Store;
 
 /// New mail named in notifications of its own; the rest are summed up in one.
 pub const NAMED: usize = 3;
+
+/// Default maximum threads inspected when deduplicating notifications and overflow counts.
+pub const MAX_INSPECT: usize = 20;
+
+/// Default time a notified Message-ID is remembered for cross-account deduplication.
+pub const DEFAULT_DEDUP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Default maximum number of Message-IDs remembered by [`Deduplicator`].
+pub const DEFAULT_DEDUP_MAX: usize = 4096;
 
 /// How long a thread stays open before it counts as read, with `MarkRead::Delay`.
 pub const MARK_READ_DELAY: Duration = Duration::from_secs(2);
@@ -25,20 +34,191 @@ pub struct NewMail {
     pub more: usize,
 }
 
-/// New unread threads in an inbox (`Changes::new_unread_inbox`): blocked senders' mail is
-/// moved away first and never notifies; the first `NAMED` are named. Blocking (network).
-pub fn new_mail(client: &mail::Client, store: Option<&Store>, fresh: Vec<String>) -> NewMail {
+/// Screens blocked senders and fetches summaries for up to `limit` fresh threads so callers
+/// can deduplicate both named notifications and overflow counts. Blocking (network).
+pub fn fresh_summaries(
+    client: &mail::Client,
+    store: Option<&Store>,
+    fresh: Vec<String>,
+    limit: usize,
+) -> (Vec<String>, Vec<Summary>) {
     let fresh = match store {
         Some(store) => crate::blocking::screen(client, store, fresh),
         None => fresh,
     };
-    let named: Vec<Summary> = fresh
+    let summaries = fresh
         .iter()
-        .take(NAMED)
+        .take(limit)
         .filter_map(|id| client.summary(id, false).ok())
         .collect();
+    (fresh, summaries)
+}
+
+/// New unread threads in an inbox (`Changes::new_unread_inbox`): blocked senders' mail is
+/// moved away first and never notifies; the first `NAMED` are named. Blocking (network).
+pub fn new_mail(client: &mail::Client, store: Option<&Store>, fresh: Vec<String>) -> NewMail {
+    let (fresh, named) = fresh_summaries(client, store, fresh, NAMED);
     let more = fresh.len().saturating_sub(named.len());
     NewMail { fresh, named, more }
+}
+
+/// Tracks recently notified canonical Message-IDs across accounts so duplicate copies do
+/// not produce repeated notifications. Uses `SystemTime` so sleep does not pause TTL expiry.
+#[derive(Debug, Clone)]
+pub struct Deduplicator {
+    ttl: Duration,
+    max_entries: usize,
+    seen: HashMap<String, SystemTime>,
+    order: VecDeque<(String, SystemTime)>,
+}
+
+impl Default for Deduplicator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Deduplicator {
+    /// Creates a deduplicator with `DEFAULT_DEDUP_TTL` and `DEFAULT_DEDUP_MAX`.
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_DEDUP_TTL, DEFAULT_DEDUP_MAX)
+    }
+
+    /// Creates a deduplicator with explicit TTL and maximum remembered entries.
+    pub fn with_limits(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries,
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune_at(&mut self, now: SystemTime) {
+        while let Some((id, at)) = self.order.front() {
+            let expired = now
+                .duration_since(*at)
+                .is_ok_and(|elapsed| elapsed >= self.ttl);
+            let stale = self.seen.get(id) != Some(at);
+            if expired || stale {
+                let (id, at) = self.order.pop_front().expect("front exists");
+                if self.seen.get(&id) == Some(&at) {
+                    self.seen.remove(&id);
+                }
+            } else {
+                break;
+            }
+        }
+        while self.seen.len() > self.max_entries {
+            let Some((id, at)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&id) == Some(&at) {
+                self.seen.remove(&id);
+            }
+        }
+    }
+
+    /// Whether `message_id` was recently recorded.
+    pub fn is_duplicate(&mut self, message_id: &str) -> bool {
+        self.is_duplicate_at(message_id, SystemTime::now())
+    }
+
+    /// `is_duplicate` evaluated at `now`.
+    pub fn is_duplicate_at(&mut self, message_id: &str, now: SystemTime) -> bool {
+        if self.max_entries == 0 {
+            return false;
+        }
+        self.prune_at(now);
+        let Some(id) = mail::dedup_message_id(message_id) else {
+            return false;
+        };
+        self.seen.contains_key(&id)
+    }
+
+    /// Records `message_id` as notified now. Callers must skip this for muted accounts.
+    pub fn record(&mut self, message_id: &str) {
+        self.record_at(message_id, SystemTime::now());
+    }
+
+    /// `record` evaluated at `now`.
+    pub fn record_at(&mut self, message_id: &str, now: SystemTime) {
+        if self.max_entries == 0 {
+            return;
+        }
+        self.prune_at(now);
+        let Some(id) = mail::dedup_message_id(message_id) else {
+            return;
+        };
+        self.seen.insert(id.clone(), now);
+        self.order.push_back((id, now));
+        self.prune_at(now);
+    }
+
+    /// Filters a `NewMail` batch against recently notified IDs and `already_read`.
+    /// When `record` is true, every surviving summary's canonical Message-ID is recorded
+    /// (including overflow summaries beyond `NAMED`). Returned `named` is capped at `NAMED`.
+    pub fn filter_new_mail(
+        &mut self,
+        news: &NewMail,
+        already_read: impl Fn(&str) -> bool,
+        record: bool,
+    ) -> NewMail {
+        self.filter_new_mail_at(news, already_read, record, SystemTime::now())
+    }
+
+    /// `filter_new_mail` evaluated at `now`.
+    pub fn filter_new_mail_at(
+        &mut self,
+        news: &NewMail,
+        already_read: impl Fn(&str) -> bool,
+        record: bool,
+        now: SystemTime,
+    ) -> NewMail {
+        let mut dropped: HashSet<&str> = HashSet::new();
+        let mut surviving: Vec<Summary> = Vec::new();
+        let mut to_record: Vec<String> = Vec::new();
+        let mut batch_seen: HashSet<String> = HashSet::new();
+
+        for summary in &news.named {
+            let key = summary
+                .message_ids
+                .last()
+                .and_then(|id| mail::dedup_message_id(id));
+            if let Some(ref id) = key
+                && (self.is_duplicate_at(id, now)
+                    || already_read(id)
+                    || !batch_seen.insert(id.clone()))
+            {
+                dropped.insert(summary.id.as_str());
+                continue;
+            }
+            if record && let Some(id) = key {
+                to_record.push(id);
+            }
+            surviving.push(summary.clone());
+        }
+
+        if record {
+            for id in to_record {
+                self.record_at(&id, now);
+            }
+        }
+
+        let fresh: Vec<String> = news
+            .fresh
+            .iter()
+            .filter(|id| !dropped.contains(id.as_str()))
+            .cloned()
+            .collect();
+        surviving.truncate(NAMED);
+        let more = fresh.len().saturating_sub(surviving.len());
+        NewMail {
+            fresh,
+            named: surviving,
+            more,
+        }
+    }
 }
 
 /// When an opened thread counts as read: at once, after `MARK_READ_DELAY`, or only when
@@ -234,5 +414,119 @@ mod tests {
         assert_eq!(news.more, 1);
         assert_eq!(mark_read_after(MarkRead::Delay), Some(MARK_READ_DELAY));
         assert_eq!(mark_read_after(MarkRead::Never), None);
+    }
+
+    fn summary_with_id(id: &str, message_id: Option<&str>) -> Summary {
+        let mut s = crate::testing::Fake::thread(id, &["INBOX", "UNREAD"], 1);
+        s.message_ids = message_id.map(str::to_string).into_iter().collect();
+        s
+    }
+
+    #[test]
+    fn deduplicator_normalizes_expires_and_evicts_oldest() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let mut dedup = Deduplicator::with_limits(Duration::from_secs(60), 2);
+
+        assert!(!dedup.is_duplicate_at("<AbC@EXAMPLE.COM>", t0));
+        dedup.record_at("<AbC@EXAMPLE.COM>", t0);
+        assert!(dedup.is_duplicate_at("<AbC@example.com>", t0));
+        assert!(!dedup.is_duplicate_at("<abc@example.com>", t0));
+        assert!(!dedup.is_duplicate_at("no-at-sign", t0));
+
+        // Clock moving backward keeps entry alive.
+        assert!(dedup.is_duplicate_at("<AbC@example.com>", t0 - Duration::from_secs(5)));
+
+        // Re-record refreshes position so the other entry is evicted first.
+        dedup.record_at("<second@example.com>", t0 + Duration::from_secs(10));
+        dedup.record_at("<AbC@example.com>", t0 + Duration::from_secs(20));
+        dedup.record_at("<third@example.com>", t0 + Duration::from_secs(30));
+        assert!(dedup.is_duplicate_at("<AbC@example.com>", t0 + Duration::from_secs(30)));
+        assert!(dedup.is_duplicate_at("<third@example.com>", t0 + Duration::from_secs(30)));
+        assert!(!dedup.is_duplicate_at("<second@example.com>", t0 + Duration::from_secs(30)));
+
+        // Past TTL expires cleanly.
+        assert!(!dedup.is_duplicate_at("<AbC@example.com>", t0 + Duration::from_secs(80)));
+        assert!(!dedup.is_duplicate_at("<third@example.com>", t0 + Duration::from_secs(90)));
+
+        // Zero capacity never records or reports duplicates.
+        let mut disabled = Deduplicator::with_limits(Duration::from_secs(60), 0);
+        disabled.record_at("<a@example.com>", t0);
+        assert!(!disabled.is_duplicate_at("<a@example.com>", t0));
+    }
+
+    #[test]
+    fn filter_new_mail_deduplicates_named_overflow_and_respects_record_flag() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let mut dedup = Deduplicator::new();
+        let news = NewMail {
+            fresh: vec!["t1", "t2", "t3", "t4", "t5"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            named: vec![
+                summary_with_id("t1", Some("<m1@EXAMPLE.COM>")),
+                summary_with_id("t2", Some("<m2@example.com>")),
+                summary_with_id("t3", Some("<m3@example.com>")),
+                summary_with_id("t4", Some("<m4@example.com>")),
+                summary_with_id("t5", None),
+            ],
+            more: 2,
+        };
+
+        // Muted account (record = false): does not pollute deduplicator.
+        let muted = dedup.filter_new_mail_at(&news, |id| id == "<m2@example.com>", false, t0);
+        assert_eq!(muted.fresh, vec!["t1", "t3", "t4", "t5"]);
+        assert_eq!(muted.named.len(), NAMED);
+        assert_eq!(muted.more, 1);
+        assert!(!dedup.is_duplicate_at("<m1@example.com>", t0));
+
+        // Delivered account (record = true): records all surviving inspected IDs including overflow.
+        let delivered = dedup.filter_new_mail_at(&news, |id| id == "<m2@example.com>", true, t0);
+        assert_eq!(delivered.fresh, vec!["t1", "t3", "t4", "t5"]);
+        let ids: Vec<_> = delivered.named.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1", "t3", "t4"]);
+        assert_eq!(delivered.more, 1);
+        assert!(dedup.is_duplicate_at("<m1@example.com>", t0));
+        assert!(!dedup.is_duplicate_at("<m2@example.com>", t0));
+        assert!(dedup.is_duplicate_at("<m3@example.com>", t0));
+        assert!(dedup.is_duplicate_at("<m4@example.com>", t0));
+
+        // Second account receiving copies of the same burst stays quiet for all recorded IDs.
+        let second = NewMail {
+            fresh: vec!["x1", "x4", "x5"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            named: vec![
+                summary_with_id("x1", Some("<m1@example.com>")),
+                summary_with_id("x4", Some("<m4@example.com>")),
+                summary_with_id("x5", Some("<m5@example.com>")),
+            ],
+            more: 0,
+        };
+        let filtered = dedup.filter_new_mail_at(&second, |_| false, true, t0);
+        assert_eq!(filtered.fresh, vec!["x5"]);
+        assert_eq!(filtered.named.len(), 1);
+        assert_eq!(filtered.named[0].id, "x5");
+        assert_eq!(filtered.more, 0);
+    }
+
+    #[test]
+    fn fresh_summaries_screens_blocked_and_respects_limit() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        for i in 0..5 {
+            fake.add(crate::testing::Fake::thread(
+                &format!("t{i}"),
+                &["INBOX", "UNREAD"],
+                i,
+            ));
+        }
+        crate::blocking::set(&store, "t4@example.com", true).unwrap();
+        let ids: Vec<String> = (0..5).map(|i| format!("t{i}")).collect();
+        let (screened, summaries) = fresh_summaries(&*client, Some(&store), ids, 4);
+        assert_eq!(screened.len(), 4);
+        assert_eq!(summaries.len(), 4);
     }
 }
