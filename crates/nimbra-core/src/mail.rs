@@ -1778,6 +1778,19 @@ pub fn normal_message_id(raw: &str) -> Option<String> {
     (!inner.is_empty() && !inner.contains(['<', '>']) && is_message_id(&id)).then_some(id)
 }
 
+/// A Message-ID canonicalized for cross-account duplicate matching: `normal_message_id`,
+/// requiring a non-empty `left@right` inside the brackets, preserving the left part's case
+/// and lowercasing the domain on the right.
+pub fn dedup_message_id(raw: &str) -> Option<String> {
+    let normal = normal_message_id(raw)?;
+    let inner = normal.strip_prefix('<')?.strip_suffix('>')?;
+    let (left, right) = inner.rsplit_once('@')?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some(format!("<{left}@{}>", right.to_ascii_lowercase()))
+}
+
 pub(crate) fn is_message_id(value: &str) -> bool {
     value.len() <= 998
         && value.starts_with('<')
@@ -3042,6 +3055,33 @@ mod tests {
         );
         assert_eq!(sanitize_address("a\r\nb\"<x>@y"), "abx@y");
         assert_eq!(sanitize("ana@example.com"), "anaexample.com");
+    }
+
+    #[test]
+    fn dedup_message_id_lowercases_domain_and_keeps_left_case() {
+        assert_eq!(
+            dedup_message_id(" <AbC@EXAMPLE.COM> "),
+            Some("<AbC@example.com>".into())
+        );
+        assert_eq!(
+            dedup_message_id("AbC@Sub.Example.COM"),
+            Some("<AbC@sub.example.com>".into())
+        );
+        assert_eq!(
+            dedup_message_id("<a@b@EXAMPLE.COM>"),
+            Some("<a@b@example.com>".into())
+        );
+        assert_eq!(dedup_message_id("<no-at-sign>"), None);
+        assert_eq!(dedup_message_id("<@example.com>"), None);
+        assert_eq!(dedup_message_id("<local@>"), None);
+        assert_eq!(dedup_message_id("<@>"), None);
+        assert_eq!(dedup_message_id(""), None);
+        assert_eq!(dedup_message_id("<>"), None);
+        assert_eq!(dedup_message_id("<has space@example.com>"), None);
+        assert_ne!(
+            dedup_message_id("<AbC@example.com>"),
+            dedup_message_id("<abc@example.com>")
+        );
     }
 
     #[test]

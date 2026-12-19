@@ -88,6 +88,12 @@ pub struct Settings {
     /// row of its own (`Provider::messages_page`), as Gmail's "Conversation view: off". On
     /// unless it was turned off (settings kept before it too).
     pub conversations: bool,
+    /// Combine identical messages across accounts into one row in All inboxes. On unless
+    /// turned off (settings kept before it too).
+    pub deduplicate_mail: bool,
+    /// When duplicate copies across accounts share one row, whether it counts as unread
+    /// while any copy is unread or as read once any copy is read.
+    pub duplicate_unread: DuplicateUnread,
     /// The last few searches, newest first.
     pub recent_searches: Vec<String>,
     /// When an opened thread counts as read.
@@ -421,6 +427,17 @@ pub enum BadgeCount {
     /// And the unread in the user's own folders and labels that are not in the inbox
     /// (`mail::Provider::unread_elsewhere`). Saved as "allfolders".
     AllFolders,
+}
+
+/// How a combined row of duplicate copies counts as unread (`Settings::duplicate_unread`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateUnread {
+    /// A combined row is unread while any copy is unread.
+    #[default]
+    AnyUnread,
+    /// A combined row is read once any copy is read.
+    AnyRead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1091,6 +1108,8 @@ impl Default for Settings {
             newest_first: false,
             subject_own_line: true,
             conversations: true,
+            deduplicate_mail: true,
+            duplicate_unread: DuplicateUnread::default(),
             recent_searches: Vec::new(),
             mark_read: MarkRead::Open,
             check_every: 30,
@@ -2173,6 +2192,37 @@ mod tests {
         let back: Settings = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
         assert!(!back.conversations);
         assert!(Settings::default().conversations);
+    }
+
+    #[test]
+    fn deduplication_defaults_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"list_width":500}"#).unwrap();
+        assert!(old.deduplicate_mail);
+        assert_eq!(old.duplicate_unread, DuplicateUnread::AnyUnread);
+        assert!(Settings::default().deduplicate_mail);
+        assert_eq!(
+            Settings::default().duplicate_unread,
+            DuplicateUnread::AnyUnread
+        );
+        for mode in [DuplicateUnread::AnyUnread, DuplicateUnread::AnyRead] {
+            let set = Settings {
+                deduplicate_mail: false,
+                duplicate_unread: mode,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&set).unwrap();
+            let back: Settings = serde_json::from_str(&json).unwrap();
+            assert!(!back.deduplicate_mail);
+            assert_eq!(back.duplicate_unread, mode);
+        }
+        assert_eq!(
+            serde_json::to_string(&DuplicateUnread::AnyUnread).unwrap(),
+            "\"anyunread\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DuplicateUnread::AnyRead).unwrap(),
+            "\"anyread\""
+        );
     }
 
     #[test]

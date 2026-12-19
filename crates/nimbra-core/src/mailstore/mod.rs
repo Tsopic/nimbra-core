@@ -1998,7 +1998,7 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
-    t.message_id";
+    t.message_id, (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid)";
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {
@@ -2054,9 +2054,15 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             labels: json(row.get(13)?),
             message_labels: json(row.get(14)?),
             senders: json(row.get(15)?),
-            // The latest message's alone (`threads.message_id`); every message's is in
-            // `message_ids`, for `find_message`.
-            message_ids: row.get::<_, Option<String>>(24)?.into_iter().collect(),
+            // Every known Message-ID from `message_ids`, keeping `threads.message_id` last.
+            message_ids: {
+                let mut ids: Vec<String> = json(row.get(25)?);
+                if let Some(latest) = row.get::<_, Option<String>>(24)? {
+                    ids.retain(|id| id != &latest);
+                    ids.push(latest);
+                }
+                ids
+            },
             has_attachments: row.get::<_, Option<i64>>(22)?.map(|n| n != 0),
             has_invite: row.get::<_, Option<i64>>(23)?.map(|n| n != 0),
             people: Vec::new(),

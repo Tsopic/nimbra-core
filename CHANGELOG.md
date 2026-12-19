@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- Cross-account email and notification deduplication primitives: `settings::Settings::deduplicate_mail` and `settings::DuplicateUnread` (`AnyUnread`, `AnyRead`), `mail::dedup_message_id`, `listing::Row::message_ids` (populated from `Summary::message_ids`, `Row::fill`, and all `message_ids` rows in `MailStore`), `listing::Row::all_message_ids`, `listing::Grouped`, `listing::deduplicate`, `listing::duplicate_unread_overlap`, `notifying::fresh_summaries`, and `notifying::Deduplicator`.
+
 ## [0.1.100] - 2026-12-19
 
 ### Breaking
