@@ -1985,6 +1985,37 @@ pub fn dedup_message_id(raw: &str) -> Option<String> {
     Some(format!("<{left}@{}>", right.to_ascii_lowercase()))
 }
 
+/// What makes two accounts' emails the same one: the latest message's Message-ID and who
+/// sent it. The sender writes the Message-ID, so it alone says nothing, and an email whose
+/// sender check failed (`Authenticity::Fail`) has no key: it is never taken for another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EmailKey {
+    message_id: String,
+    sender: String,
+}
+
+impl EmailKey {
+    pub(crate) fn new(
+        latest: Option<&str>,
+        sender: &str,
+        authenticity: Authenticity,
+    ) -> Option<Self> {
+        let sender = sender.trim().to_lowercase();
+        if sender.is_empty() || authenticity == Authenticity::Fail {
+            return None;
+        }
+        Some(Self {
+            message_id: dedup_message_id(latest?)?,
+            sender,
+        })
+    }
+
+    pub fn of_summary(summary: &Summary) -> Option<Self> {
+        let latest = summary.message_ids.last().map(String::as_str);
+        Self::new(latest, &summary.sender_address, summary.authenticity)
+    }
+}
+
 pub(crate) fn is_message_id(value: &str) -> bool {
     value.len() <= 998
         && value.starts_with('<')

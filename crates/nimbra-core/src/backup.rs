@@ -476,8 +476,6 @@ preferences! {
     reader_text: TextSize,
     newest_first: bool,
     subject_own_line: bool,
-    deduplicate_mail: bool,
-    duplicate_unread: crate::settings::DuplicateUnread,
     collapsed: Vec<String>,
     sidebar_hidden: Vec<String>,
     sidebar_auto_hide: bool,
