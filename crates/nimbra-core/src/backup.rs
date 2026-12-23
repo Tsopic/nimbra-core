@@ -214,6 +214,7 @@ impl Connection {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             id,
             email: email.to_string(),
             name: String::new(),
@@ -228,7 +229,8 @@ impl Connection {
     }
 }
 
-/// A Space (`settings::Space`), and whether its accounts' new mail is silent.
+/// A Space (`settings::Space`), whether its accounts' new mail is silent, and whether their
+/// unread is kept off the app's badge.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpaceBackup {
@@ -241,6 +243,8 @@ pub struct SpaceBackup {
     pub color: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub off_badge: bool,
 }
 
 /// What is set up for one account.
@@ -276,6 +280,17 @@ pub struct AccountBackup {
     /// keeps those it does.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shared_mailboxes: Vec<String>,
+    /// The folders it uses for Archive, Trash and the rest (`AccountRef::mailboxes`).
+    #[serde(default, skip_serializing_if = "crate::settings::Mailboxes::is_empty")]
+    pub mailboxes: crate::settings::Mailboxes,
+    /// Its inbox categories (`Settings::inbox_categories`). Older backups leave the local
+    /// choice alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_categories: Option<crate::settings::CategoryStyle>,
+    /// Whether it notifies only for important mail (`Settings::important_only`). Written only
+    /// when on: a phone, which has no such setting, never turns it off on a Mac.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub important_only: Option<bool>,
     /// Its signatures, shared ones too. Their ids hold only within the file.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<SignatureBackup>,
@@ -468,11 +483,13 @@ preferences! {
     sidebar_auto_hide: bool,
     mark_read: MarkRead,
     space_next_unread: bool,
+    attachments_above: bool,
     check_every: u32,
     undo_send: u32,
     quote_replies: bool,
     done_after_answer: bool,
     attachment_reminder: bool,
+    compose_in_window: bool,
     keep_mail: crate::mailstore::Window,
     avatar_sources: Vec<AvatarSourceSetting>,
     secure_dns: bool,
@@ -603,6 +620,9 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
                     .iter()
                     .map(|mailbox| mailbox.address.clone())
                     .collect(),
+                mailboxes: account.mailboxes.clone(),
+                inbox_categories: settings.inbox_categories.get(id).copied(),
+                important_only: settings.important_only.contains(id).then_some(true),
                 signatures: settings
                     .signatures
                     .iter()
@@ -652,6 +672,7 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
                 icon: space.icon.clone(),
                 color: space.color.clone(),
                 muted: settings.muted_spaces.contains(&space.id),
+                off_badge: settings.unbadged_spaces.contains(&space.id),
             })
             .collect()
     } else {
@@ -828,6 +849,16 @@ impl Backup {
                     settings.muted_accounts.remove(id);
                 }
             }
+            if let Some(style) = account.inbox_categories {
+                settings.inbox_categories.insert(id.clone(), style);
+            }
+            if let Some(only) = account.important_only {
+                if only {
+                    settings.important_only.insert(id.clone());
+                } else {
+                    settings.important_only.remove(id);
+                }
+            }
             if let Some(local) = settings.accounts.iter_mut().find(|a| a.id == *id) {
                 if let Some(spaces) = &spaces {
                     local.space = account.space.as_ref().and_then(|s| spaces.get(s)).cloned();
@@ -848,6 +879,9 @@ impl Backup {
                     .take(crate::settings::MOST_SHARED_MAILBOXES)
                 {
                     let _ = local.add_shared_mailbox(address);
+                }
+                if !account.mailboxes.is_empty() {
+                    local.mailboxes = account.mailboxes.clone();
                 }
             }
             match account.default_signature.as_deref() {
@@ -890,13 +924,14 @@ impl Backup {
     }
 
     /// Replaces this device's Spaces with the file's, when it has two or more: their names,
-    /// icons, colours, order and mutes. The Space shown stays when it is still one. Returns
+    /// icons, colours, order, mutes and which are off the badge. The Space shown stays when it is still one. Returns
     /// the file's Space ids turned into this device's, or None when the file has no Spaces
     /// (this device's are left as they are).
     fn put_spaces(&self, settings: &mut Settings) -> Option<HashMap<String, String>> {
         let mut ids: HashMap<String, String> = HashMap::new();
         let mut spaces: Vec<Space> = Vec::new();
         let mut muted = std::collections::BTreeSet::new();
+        let mut unbadged = std::collections::BTreeSet::new();
         for space in self.spaces.iter().take(MAX_SPACES) {
             if ids.contains_key(&space.id) {
                 continue;
@@ -920,6 +955,9 @@ impl Backup {
             if space.muted {
                 muted.insert(id.clone());
             }
+            if space.off_badge {
+                unbadged.insert(id.clone());
+            }
             let name = crate::settings::space_name(&space.name);
             spaces.push(Space {
                 id: id.clone(),
@@ -938,6 +976,7 @@ impl Backup {
         }
         settings.spaces = spaces;
         settings.muted_spaces = muted;
+        settings.unbadged_spaces = unbadged;
         Some(ids)
     }
 }
@@ -952,6 +991,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -1106,6 +1146,7 @@ mod tests {
         );
         from.set_account_space("b1", &work);
         from.mute_space(&work, true);
+        from.hide_space_from_badge(&work, true);
         let mut into = Settings {
             accounts: vec![
                 account("x2", "bo@example.com"),
@@ -1117,6 +1158,7 @@ mod tests {
         round_trip(&from, &mut into);
         assert_eq!(into.spaces, from.spaces);
         assert_eq!(into.muted_spaces, from.muted_spaces);
+        assert_eq!(into.unbadged_spaces, from.unbadged_spaces);
         assert_eq!(into.space_of("x2"), work);
         assert_eq!(into.space_of("x1"), from.spaces[0].id);
         // An account the file does not have goes to the first Space.
@@ -1390,6 +1432,8 @@ mod tests {
                 "theme": "sepia",
                 "mark_read": "never",
                 "space_next_unread": true,
+                "attachments_above": true,
+                "compose_in_window": true,
                 "collapsed": ["labels", "", "labels", "a\u{7}b"],
                 "sidebar_order": { "labels:a": ["x"], "split": ["one"] },
             },
@@ -1413,6 +1457,8 @@ mod tests {
         assert_eq!(into.theme, Settings::default().theme);
         assert_eq!(into.mark_read, MarkRead::Never);
         assert!(into.space_next_unread);
+        assert!(into.attachments_above);
+        assert!(into.compose_in_window);
         assert_eq!(into.collapsed, ["labels"]);
         // Only the shared sections' order comes from the preferences.
         assert_eq!(into.sidebar_order.get("labels:a"), None);

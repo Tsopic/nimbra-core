@@ -43,6 +43,10 @@ pub(crate) struct Index {
     origins: HashMap<String, (Vec<String>, u64)>,
     #[serde(default)]
     clock: u64,
+    /// The `sorting::VERSION` that sorted the rows the app keeps (`Client::sorted_anew`):
+    /// 0 for an index kept before.
+    #[serde(default)]
+    pub(super) sorted: u32,
 }
 
 impl Index {
@@ -148,16 +152,20 @@ impl Client {
     fn mailboxes_in(&self, answer: &Value) -> Mailboxes {
         let mut mailboxes = Mailboxes::from_answer(answer);
         mailboxes.shared = self.scope.as_ref().map(|shared| shared.place());
+        if mailboxes.shared.is_none() {
+            mailboxes.choose(&self.chosen);
+        }
         mailboxes
     }
 
     /// Takes up the index kept in the store, unless one is already in use.
     pub(super) fn take_up_index(&self, store: &Arc<Store>) {
-        if let Some(saved) = store.load::<Index>(&self.index_record()) {
-            let mut index = self.index.lock().unwrap();
-            if index.threads.is_empty() && index.origins.is_empty() {
-                *index = saved;
-            }
+        let mut index = self.index.lock().unwrap();
+        match store.load::<Index>(&self.index_record()) {
+            Some(saved) if index.threads.is_empty() && index.origins.is_empty() => *index = saved,
+            Some(_) => {}
+            // A new account: nothing kept was sorted by another version.
+            None => index.sorted = crate::sorting::VERSION,
         }
     }
 

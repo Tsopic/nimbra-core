@@ -267,6 +267,14 @@ fn is_apns_token(token: &str) -> bool {
         && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// An FCM registration token: 32 to 4096 of `A-Z a-z 0-9 _ : -`.
+fn is_fcm_token(token: &str) -> bool {
+    (32..=4096).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(&b))
+}
+
 /// 16 to 128 base64url characters.
 fn is_client_state(state: &str) -> bool {
     (16..=128).contains(&state.len())
@@ -408,6 +416,22 @@ impl Device {
                 GmailMode::Background => "background",
                 GmailMode::Alert => "alert",
             },
+        });
+        self.send("POST", "/v1/devices", &body, None).map(drop)
+    }
+
+    /// Tells the server to push to an Android device through Firebase Cloud Messaging
+    /// (`fcm_token`, its registration token). FCM pushes are data-only, so there is no
+    /// environment or Gmail mode. The same 30 registrations a day as `register`: call it
+    /// only when the token changed, or about once a day. Blocking (network: the push
+    /// server).
+    pub fn register_fcm(&self, fcm_token: &str) -> Result<()> {
+        if !is_fcm_token(fcm_token) {
+            bail!("That is not an FCM registration token.");
+        }
+        let body = serde_json::json!({
+            "platform": "fcm",
+            "fcmToken": fcm_token,
         });
         self.send("POST", "/v1/devices", &body, None).map(drop)
     }
@@ -1142,6 +1166,10 @@ mod tests {
         assert!(!is_hint("x y") && !is_hint("tab\there") && !is_hint("é") && !is_hint("\x7f"));
         assert!(is_apns_token(&"ab".repeat(32)));
         assert!(!is_apns_token(&"a".repeat(65)) && !is_apns_token(&"zz".repeat(32)));
+        assert!(is_fcm_token(&format!("{}:APA91b-_x", "a".repeat(32))));
+        assert!(!is_fcm_token(&"a".repeat(31)) && !is_fcm_token(&"a".repeat(4097)));
+        assert!(!is_fcm_token(&format!("{} ", "a".repeat(32))));
+        assert!(!is_fcm_token(&format!("{}/=", "a".repeat(32))));
         assert!(is_client_state(&gmail::random_token().unwrap()));
         assert!(!is_client_state("short") && !is_client_state(&"a/".repeat(10)));
         let now = chrono::Utc::now().timestamp_millis();
@@ -1164,6 +1192,9 @@ mod tests {
         }
         pub fn apns_token() -> Regex {
             Regex::new(r"(?i)^(?:[0-9a-f]{2}){32,100}$").unwrap()
+        }
+        pub fn fcm_token() -> Regex {
+            Regex::new(r"^[A-Za-z0-9_:-]{32,4096}$").unwrap()
         }
         // JS `[^\s@<>()",;:\\[\]]`: a class can't hold a bare `[` in Rust's syntax.
         pub fn email() -> Regex {
@@ -1229,6 +1260,20 @@ mod tests {
                 "ab".repeat(31),
                 "a".repeat(65),
                 "zz".repeat(32),
+            ],
+        );
+        agree(
+            "fcm token",
+            server_regex::fcm_token(),
+            &is_fcm_token,
+            &[
+                "a".repeat(32),
+                format!("{}:APA91b_-Z9", "x".repeat(140)),
+                "a".repeat(4096),
+                "a".repeat(4097),
+                "a".repeat(31),
+                format!("{}é", "a".repeat(32)),
+                format!("{}.", "a".repeat(32)),
             ],
         );
         // The server also decodes the secret to 32 bytes: any 43 base64url characters do.

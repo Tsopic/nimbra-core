@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use nimbra_core::{gmail, mail, microsoft, push};
 
-use crate::engine::{Engine, kind_of, now_ms};
+use crate::engine::{Engine, kind_of, locked, now_ms};
 use crate::error::{NimbraError, Result};
 use crate::secrets::{self, SecretStore};
 use crate::types::{AccountKind, Authenticity, AvatarSourceId, EngineConfig, SenderPicture};
@@ -241,6 +241,15 @@ impl Engine {
         Ok(device(&server)?.register(&apns_token, environment, mode)?)
     }
 
+    /// Tells the push server to push to this Android device through Firebase Cloud
+    /// Messaging (`fcm_token`, its FCM registration token): data-only pushes, so no
+    /// environment or Gmail mode. Refused (`failed`) for a token that is not one. The same
+    /// 30 registrations a day as `register_push_device`: call it only when the token
+    /// changed, or about once a day, never at every launch. Network (the push server only).
+    pub fn register_push_device_fcm(&self, server: PushServer, fcm_token: String) -> Result<()> {
+        Ok(device(&server)?.register_fcm(&fcm_token)?)
+    }
+
     /// Forgets the device at the push server, with every account pushed to it (turning push
     /// off). The providers' own watches end by themselves within a week. Network (the push
     /// server only).
@@ -343,6 +352,9 @@ impl Engine {
         let account = self
             .account(account_id)?
             .ok_or_else(|| NimbraError::invalid("There is no such account."))?;
+        if locked(&self.settings).is_off(account_id) {
+            return Err(NimbraError::invalid(crate::engine::OFF));
+        }
         let device = device(&target.server)?;
         let named = |error: anyhow::Error| NimbraError::from(error).for_account(&account.id);
         let kept: Option<push::Registration> = kept.map(Into::into);
@@ -586,6 +598,7 @@ mod tests {
                 google_client_secret: None,
                 microsoft_client_id: None,
                 push: true,
+                inbox_categories: false,
             },
             memory,
         )

@@ -47,6 +47,18 @@ fn shared_role(role: &str) -> Option<Role> {
     })
 }
 
+/// A role's name in JMAP (`ROLES`).
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Inbox => "inbox",
+        Role::Sent => "sent",
+        Role::Drafts => "drafts",
+        Role::Trash => "trash",
+        Role::Spam => "junk",
+        Role::Archive => "archive",
+    }
+}
+
 pub(crate) const SEEN: &str = "$seen";
 pub(crate) const FLAGGED: &str = "$flagged";
 pub(crate) const DRAFT: &str = "$draft";
@@ -121,6 +133,59 @@ impl Mailboxes {
             .unwrap_or_default();
         all.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then(a.name.cmp(&b.name)));
         Mailboxes { all, shared: None }
+    }
+
+    /// With the mailboxes chosen in Settings doing their jobs (`settings::Mailboxes`): each
+    /// takes its role from the one the server gave it to, which is a label from then on. One
+    /// that is not here (any more), has a role of its own or holds the account's own
+    /// (`home`) leaves the server's, even once a chosen one took that role from it: Empty
+    /// Trash would wipe the inbox or the archive chosen as Trash or Spam.
+    pub(crate) fn choose(&mut self, chosen: &crate::settings::Mailboxes) {
+        let free: Vec<bool> = self.all.iter().map(|m| m.role.is_none()).collect();
+        for wanted in crate::settings::Mailboxes::ROLES {
+            let Some(id) = chosen
+                .get(wanted)
+                .and_then(|label| label.strip_prefix(LABEL_PREFIX))
+            else {
+                continue;
+            };
+            let home = self.home().map(str::to_string);
+            let Some(at) = self
+                .all
+                .iter()
+                .position(|m| m.id == id && m.role.is_none() && home.as_deref() != Some(id))
+            else {
+                continue;
+            };
+            if !free[at] {
+                continue;
+            }
+            let role = role_name(wanted);
+            for mailbox in self.all.iter_mut() {
+                if mailbox.role.as_deref() == Some(role) {
+                    mailbox.role = None;
+                }
+            }
+            self.all[at].role = Some(role.to_string());
+        }
+    }
+
+    /// The mailbox doing each job Settings can give another one (`mail::Client::
+    /// role_folders`), as a label of the user's: its id as one, and its path.
+    pub(crate) fn role_folders(&self) -> Vec<(Role, Label)> {
+        crate::settings::Mailboxes::ROLES
+            .into_iter()
+            .filter_map(|role| {
+                let mailbox = self.with_role(role_name(role))?;
+                Some((
+                    role,
+                    Label::new(
+                        format!("{LABEL_PREFIX}{}", mailbox.id),
+                        self.path(&mailbox.id),
+                    ),
+                ))
+            })
+            .collect()
     }
 
     /// The mailbox with this role (the first, should a server have two).
@@ -230,6 +295,19 @@ impl Mailboxes {
         })
     }
 
+    /// The mailbox whose path is `path` that a label can go inside: a label (`by_path`), or
+    /// else one with a role, as the Inbox, which a server lets hold the user's own (folders
+    /// kept under INBOX on the IMAP server they came from).
+    pub(crate) fn parent_by_path(&self, path: &str) -> Option<&Mailbox> {
+        self.by_path(path).or_else(|| {
+            self.all.iter().find(|m| {
+                m.role.is_some()
+                    && self.label_of(&m.id).is_some()
+                    && self.path(&m.id).eq_ignore_ascii_case(path)
+            })
+        })
+    }
+
     /// The labels: every mailbox without a role, by path, in name order. In a shared
     /// account, every shown mailbox, each with its role.
     pub(crate) fn labels(&self) -> Vec<Label> {
@@ -250,6 +328,7 @@ impl Mailboxes {
                     ..shared
                 }),
                 fixed: false,
+                kind: crate::mail::LabelKind::Folder,
             })
             .collect();
         crate::listing::sort_labels(&mut labels);
@@ -292,6 +371,17 @@ impl Mailboxes {
         }
         if email.has(FLAGGED) {
             labels.push("STARRED".into());
+        }
+        labels
+    }
+
+    /// A message's labels from all its copies (`by_message`), each once.
+    pub(crate) fn labels_of_copies(&self, copies: &[&Email]) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        for label in copies.iter().flat_map(|copy| self.labels_of(copy)) {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
         }
         labels
     }
@@ -398,6 +488,8 @@ impl Mailboxes {
             View::Updates
             | View::Promotions
             | View::Social
+            | View::Other
+            | View::Priority
             | View::Important
             | View::Snoozed
             | View::Reminders

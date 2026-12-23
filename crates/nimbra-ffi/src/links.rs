@@ -13,6 +13,11 @@ pub struct MailtoDraft {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
+    /// The address `from=` asks to write from (not in RFC 6068), as it is given: the app
+    /// starts the message from that account or alias only when it is one of the user's
+    /// own, and otherwise leaves From as it would be.
+    #[uniffi(default = None)]
+    pub from: Option<String>,
 }
 
 /// How to leave a mailing list (`MailMessage.unsubscribe`).
@@ -39,7 +44,34 @@ pub fn parse_mailto(link: String) -> Option<MailtoDraft> {
         bcc: found.bcc,
         subject: found.subject,
         body: found.body,
+        from: found.from,
     })
+}
+
+/// The `nimbra://message/…` link to the email with this Message-ID (with or without its
+/// angle brackets), to copy and open again in Nimbra on any device that has it; `None`
+/// when it is not a Message-ID. The link names the email only: opening one only ever shows
+/// it. Memory only.
+#[uniffi::export]
+pub fn message_link(message_id: String) -> Option<String> {
+    nimbra_core::links::message_link(&message_id)
+}
+
+/// The Message-ID (in angle brackets) a Nimbra link names, for `Engine::find_linked_message`;
+/// `None` when it is not one this version understands (another scheme, another kind, too
+/// long, or not a Message-ID). Memory only.
+#[uniffi::export]
+pub fn parse_message_link(link: String) -> Option<String> {
+    match nimbra_core::links::parse(&link)? {
+        nimbra_core::links::Link::Message(id) => Some(id),
+    }
+}
+
+/// Whether `text` is a Nimbra link at all (`nimbra:`), understood or not: one
+/// `parse_message_link` does not read is then from a newer version. Memory only.
+#[uniffi::export]
+pub fn is_nimbra_link(text: String) -> bool {
+    nimbra_core::links::is_link(&text)
 }
 
 /// What a list's unsubscribe link asks for, or `None` when it is not valid. A `mailto:`
@@ -97,5 +129,30 @@ mod tests {
         }
         assert!(unsubscribe_action("javascript:alert(1)".into()).is_none());
         assert!(fetch_remote_image("http://127.0.0.1/x.png".into()).is_err());
+    }
+
+    #[test]
+    fn a_mailto_link_says_who_it_asks_to_write_from() {
+        let draft = parse_mailto("mailto:ana@example.com?from=me@example.com".into()).unwrap();
+        assert_eq!(draft.from.as_deref(), Some("me@example.com"));
+        assert_eq!(
+            parse_mailto("mailto:ana@example.com".into()).unwrap().from,
+            None
+        );
+    }
+
+    #[test]
+    fn a_message_link_is_made_and_read_back() {
+        let link = message_link("abc@example.com".into()).unwrap();
+        assert!(link.starts_with("nimbra://message/"));
+        assert!(is_nimbra_link(link.clone()));
+        assert_eq!(
+            parse_message_link(link).as_deref(),
+            Some("<abc@example.com>")
+        );
+        assert_eq!(parse_message_link("nimbra://other/x".into()), None);
+        assert!(is_nimbra_link("NIMBRA://other/x".into()));
+        assert!(!is_nimbra_link("https://example.com".into()));
+        assert_eq!(message_link(String::new()), None);
     }
 }

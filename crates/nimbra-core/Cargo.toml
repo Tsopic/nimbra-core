@@ -1,6 +1,6 @@
 [package]
 name = "nimbra-core"
-version = "0.1.103"
+version = "0.1.119"
 edition = "2024"
 description = "Nimbra's mail engine, without any UI: providers (Gmail, Microsoft, IMAP and SMTP), MIME, discovery, the encrypted store, sending, contacts, signatures and preferences."
 license = "GPL-3.0-or-later"
@@ -13,7 +13,8 @@ test-support = []
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23"
-chacha20poly1305 = "0.11"
+# The store's ChaCha20-Poly1305 (`store`), from the aws-lc rustls already builds.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 chrono = "0.4.45"
 futures = "0.3"
 getrandom = "0.4"
@@ -67,6 +68,14 @@ rustls-platform-verifier = "0.7"
 # S/MIME (`smime`): CMS, PKCS#12 and X.509. Linux links the system libcrypto SQLCipher
 # already uses; every other target builds OpenSSL from source (below).
 openssl = "0.10.82"
+# OpenPGP (`openpgp`): rPGP, pure Rust, so it builds unchanged for every target. Pinned
+# exactly: it is before 1.0 and every minor release has changed its API, and an update is
+# a reviewed change of its own (its advisories, `openpgp/engine_*.rs`, the interop tests).
+# Only `openpgp/engine_*.rs` may use it.
+pgp = "=0.23.0"
+# The randomness rPGP takes (a `rand_core` 0.10 `CryptoRng`): `rand::rng()`, the OS-seeded
+# thread generator, for making keys, locking a backup and signing and encrypting.
+rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
 
 # No system OpenSSL to link on Apple targets, Windows or Android: S/MIME's is built in. It
 # never reaches SQLCipher, which keeps CommonCrypto on Apple targets.
@@ -83,7 +92,14 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 [target.'cfg(target_os = "ios")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["protected"] }
 
+# The certificate authorities S/MIME signatures are trusted through on iOS and Android
+# (`smime::trust`): Mozilla's, compiled in. Already built for `rustls-platform-verifier`.
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+webpki-root-certs = "1"
+
 [target.'cfg(target_os = "windows")'.dependencies]
+# The system's own DNS (`DnsQuery_W`, `dns::system`): Windows has no `/etc/resolv.conf`.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns"] }
 schannel = "0.1.31"
 # Credential Manager, with keyring 3's target names (`{user}.{service}`).
 windows-native-keyring-store = { version = "1.1", default-features = false }
@@ -99,6 +115,8 @@ secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 [dev-dependencies]
 # Already built for `imap`: the push server's own format regexes, checked against ours.
 regex = "1"
+# Mozilla's roots, for the test of the ones iOS and Android trust (`smime::trust`).
+webpki-root-certs = "1"
 
 # Android has neither CommonCrypto nor a system libcrypto to link: SQLCipher gets OpenSSL's
 # libcrypto built from source into the engine (`scripts/build-android-core.sh`).

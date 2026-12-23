@@ -1,6 +1,7 @@
 //! What is still on its way to the server, and what quitting does about it: wait a while,
 //! and have on disk whatever might not make it. Changes to one thread go in order (`Steps`).
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Instant;
 
@@ -168,28 +169,31 @@ impl Step {
     }
 }
 
-/// The changes that are not settled, in the order they were made.
+/// A thread's changes that are not settled, each with its place among all those made.
+type OfThread = VecDeque<(u64, Arc<Step>)>;
+
+/// The changes that are not settled, by account and by thread: a selection of thousands
+/// starts and settles one for each, and neither looks through the others'.
 #[derive(Default)]
-pub struct Steps(Vec<Arc<Step>>);
+pub struct Steps {
+    made: u64,
+    unsettled: HashMap<String, HashMap<String, OfThread>>,
+}
 
 impl Steps {
     pub fn start(&mut self, account: String, id: String, change: impl Into<Action>) -> Arc<Step> {
-        let change = change.into();
-        let before = self
-            .0
-            .iter()
-            .rev()
-            .find(|step| step.account == account && step.id == id)
-            .cloned();
+        let threads = self.unsettled.entry(account.clone()).or_default();
+        let steps = threads.entry(id.clone()).or_default();
         let step = Arc::new(Step {
             account,
             id,
-            change,
-            before: Mutex::new(before),
+            change: change.into(),
+            before: Mutex::new(steps.back().map(|(_, step)| step.clone())),
             end: Mutex::new(None),
             ended: Condvar::new(),
         });
-        self.0.push(step.clone());
+        steps.push_back((self.made, step.clone()));
+        self.made += 1;
         step
     }
 
@@ -197,27 +201,32 @@ impl Steps {
     /// answers can arrive out of order, and what goes into the offline queue must not.
     pub fn settle(&mut self, account: &str, id: &str) -> Vec<(Arc<Step>, End)> {
         let mut settled = Vec::new();
-        let mut waiting = false;
-        self.0.retain(|step| {
-            if waiting || step.account != account || step.id != id {
-                return true;
-            }
+        let Some(threads) = self.unsettled.get_mut(account) else {
+            return settled;
+        };
+        let Some(steps) = threads.get_mut(id) else {
+            return settled;
+        };
+        while let Some((_, step)) = steps.front() {
             let Some(end) = step.end() else {
-                waiting = true;
-                return true;
+                return settled;
             };
             settled.push((step.clone(), end));
-            false
-        });
+            steps.pop_front();
+        }
+        threads.remove(id);
         settled
     }
 
     pub fn forget(&mut self, account: &str) {
-        self.0.retain(|step| step.account != account);
+        self.unsettled.remove(account);
     }
 
     pub fn all(&self) -> Vec<Arc<Step>> {
-        self.0.clone()
+        let threads = self.unsettled.values().flat_map(HashMap::values);
+        let mut steps: Vec<_> = threads.flatten().collect();
+        steps.sort_unstable_by_key(|(made, _)| *made);
+        steps.into_iter().map(|(_, step)| step.clone()).collect()
     }
 }
 
@@ -460,6 +469,40 @@ mod tests {
         assert!(next.run_with(|| Ok(())).is_ok());
         assert_eq!(steps.settle("", "t").len(), 2);
         assert!(Arc::ptr_eq(&steps.all()[0], &other));
+    }
+
+    #[test]
+    fn what_is_not_settled_stays_in_the_order_it_was_made() {
+        let mut steps = Steps::default();
+        let mut made = Vec::new();
+        for change in [mail::Change::Star, mail::Change::Archive] {
+            for thread in ["c", "a", "b"] {
+                for account in ["two", "one"] {
+                    made.push(steps.start(account.into(), thread.into(), change));
+                }
+            }
+        }
+        let same = |steps: &Steps, expected: &[&Arc<Step>]| {
+            let all = steps.all();
+            assert_eq!(all.len(), expected.len());
+            assert!(all.iter().zip(expected).all(|(a, b)| Arc::ptr_eq(a, b)));
+        };
+        same(&steps, &made.iter().collect::<Vec<_>>());
+        // Every star goes through but that of "b" in "one", so its thread keeps both.
+        let held = |step: &Step| step.account == "one" && step.id == "b";
+        for star in made[..6].iter().filter(|step| !held(step)) {
+            assert!(star.run_with(|| Ok(())).is_ok());
+        }
+        for star in &made[..6] {
+            let settled = steps.settle(&star.account, &star.id);
+            assert_eq!(settled.len(), usize::from(!held(star)));
+        }
+        let left = made[..6].iter().filter(|step| held(step)).chain(&made[6..]);
+        same(&steps, &left.collect::<Vec<_>>());
+        steps.forget("one");
+        let left = made[6..].iter().filter(|step| step.account == "two");
+        same(&steps, &left.collect::<Vec<_>>());
+        assert!(steps.settle("one", "b").is_empty());
     }
 
     #[test]

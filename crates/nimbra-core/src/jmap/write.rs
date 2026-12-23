@@ -129,7 +129,13 @@ pub(crate) fn plan(
             if folders_only && !own(email) {
                 if let Some(first) = add_ids.first() {
                     new = vec![first.clone()];
-                } else if new.is_empty() {
+                } else if new.is_empty()
+                    && !inbox
+                        .as_ref()
+                        .is_some_and(|inbox| remove_ids.contains(inbox))
+                {
+                    // Out of a label's mailbox, back to the inbox; out of the inbox (Done),
+                    // to Archive below.
                     new.extend(inbox.clone());
                 }
             }
@@ -682,22 +688,23 @@ impl Client {
         self.destroy(&[email.id])
     }
 
-    /// The mailboxes to create for `parts` (a label's path), under the ones there are:
-    /// `create` gets each one missing, by creation id ("m0"...); the parent the last one
-    /// goes under (an id, or a creation id as "#m1"), or `None` for the top (`home`, where
-    /// the server keeps the account's own in one mailbox).
+    /// The mailboxes to create for `parents` (the path a label goes in): `create` gets each
+    /// one missing, by creation id ("m0"...); the parent the label goes under (an id, or a
+    /// creation id as "#m1"), or `None` for the top (`home`, where the server keeps the
+    /// account's own in one mailbox). A parent can be a mailbox with a role, as the Inbox
+    /// (`parent_by_path`): it is never made again.
     fn missing_path(
         mailboxes: &Mailboxes,
-        parts: &[String],
+        parents: &[String],
         create: &mut Map<String, Value>,
     ) -> Option<String> {
         // At the top: in the mailbox the account's own are kept in, where there is one
         // (Mailflare makes none outside it).
         let mut parent: Option<String> = mailboxes.home().map(str::to_string);
-        for (at, name) in parts.iter().enumerate() {
-            let path = parts[..=at].join("/");
+        for (at, name) in parents.iter().enumerate() {
+            let path = parents[..=at].join("/");
             if create.is_empty()
-                && let Some(found) = mailboxes.by_path(&path)
+                && let Some(found) = mailboxes.parent_by_path(&path)
             {
                 parent = Some(found.id.clone());
                 continue;
@@ -726,11 +733,14 @@ impl Client {
                 proton: None,
                 shared: None,
                 fixed: false,
+                kind: crate::mail::LabelKind::Folder,
             });
         }
         let mut create = Map::new();
-        Self::missing_path(&mailboxes, &parts, &mut create);
-        let last = format!("m{}", create.len() - 1);
+        let (name, parents) = parts.split_last().expect("a label's path has a name");
+        let parent = Self::missing_path(&mailboxes, parents, &mut create);
+        let last = format!("m{}", create.len());
+        create.insert(last.clone(), json!({ "name": name, "parentId": parent }));
         self.wrote();
         let answer = self.call_one(
             "Mailbox/set",
@@ -752,6 +762,7 @@ impl Client {
             proton: None,
             shared: None,
             fixed: false,
+            kind: crate::mail::LabelKind::Folder,
         })
     }
 

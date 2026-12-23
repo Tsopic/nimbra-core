@@ -1,6 +1,6 @@
 [package]
 name = "nimbra-ffi"
-version = "0.1.103"
+version = "0.1.119"
 edition = "2024"
 description = "Nimbra's mail engine for Swift: a UniFFI facade over nimbra-core."
 license = "GPL-3.0-or-later"

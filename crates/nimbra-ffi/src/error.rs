@@ -3,6 +3,8 @@
 
 use nimbra_core::{gmail, mail, push, smtp};
 
+use crate::security::{KeyImportProblem, ProtectionProblem};
+
 #[derive(Debug, uniffi::Error)]
 pub enum NimbraError {
     /// A sign-in or password was not taken. `account_id` is the account on this device
@@ -68,6 +70,15 @@ pub enum NimbraError {
         names: Vec<String>,
         suggested: Option<String>,
     },
+    /// The message cannot be signed or encrypted as its `protection` asks (OpenPGP or
+    /// S/MIME): no key or certificate for the account or the address it is from, an
+    /// expired one, or recipients without one (`ProtectionProblem`). Nothing was sent or
+    /// saved. `queue_send` and `schedule_send` check before keeping it; a draft saved
+    /// encrypted needs the account's own key.
+    Protection { problem: ProtectionProblem },
+    /// An OpenPGP key or S/MIME certificate was not imported: `problem` says why (on
+    /// `needsPassphrase`, ask for the passphrase and import again with it).
+    KeyImport { problem: KeyImportProblem },
 }
 
 /// Whose servers want an app password (`NimbraError::NeedsAppPassword`).
@@ -129,6 +140,8 @@ impl std::fmt::Display for NimbraError {
                     names: names.clone(),
                 }
             ),
+            NimbraError::Protection { problem } => write!(f, "{problem}"),
+            NimbraError::KeyImport { problem } => write!(f, "{problem}"),
             NimbraError::Keychain { message }
             | NimbraError::Invalid { message }
             | NimbraError::Failed { message } => f.write_str(message),
@@ -187,6 +200,9 @@ impl From<anyhow::Error> for NimbraError {
         }
         if error.is::<mail::Offline>() {
             return NimbraError::Offline;
+        }
+        if let Some(problem) = crate::security::problem_in(&error) {
+            return NimbraError::Protection { problem };
         }
         if error.is::<mail::HistoryExpired>() {
             return NimbraError::HistoryExpired;

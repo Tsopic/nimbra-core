@@ -14,6 +14,27 @@ use crate::{
     types::*,
 };
 
+/// Nimbra: the deepest a body structure, or an extension's lists, may nest. Each level is
+/// a call inside another, and the sender of a message chooses how deep its parts go: 80
+/// messages attached one in another ran a 512 KiB thread out of stack, which ends the app.
+/// Deeper, the reply does not parse.
+const MAX_DEPTH: usize = 32;
+
+/// Nimbra: `parser` for what is `depth` levels down, or a failure past `MAX_DEPTH`.
+fn nested<'a, O>(
+    depth: usize,
+    i: &'a [u8],
+    parser: impl FnOnce(&'a [u8]) -> IResult<&'a [u8], O>,
+) -> IResult<&'a [u8], O> {
+    if depth > MAX_DEPTH {
+        return Err(nom::Err::Failure(nom::error::Error::new(
+            i,
+            nom::error::ErrorKind::TooLarge,
+        )));
+    }
+    parser(i)
+}
+
 // body-fields     = body-fld-param SP body-fld-id SP body-fld-desc SP
 //                   body-fld-enc SP body-fld-octets
 fn body_fields(i: &[u8]) -> IResult<&[u8], BodyFields<'_>> {
@@ -23,10 +44,10 @@ fn body_fields(i: &[u8]) -> IResult<&[u8], BodyFields<'_>> {
         // body id seems to refer to the Message-ID or possibly Content-ID header, which
         // by the definition in RFC 2822 seems to resolve to all ASCII characters (through
         // a large amount of indirection which I did not have the patience to fully explore)
-        nstring_utf8,
+        nstring_text,
         tag(" "),
         // Per https://tools.ietf.org/html/rfc2045#section-8, description should be all ASCII
-        nstring_utf8,
+        nstring_text,
         tag(" "),
         body_encoding,
         tag(" "),
@@ -36,8 +57,8 @@ fn body_fields(i: &[u8]) -> IResult<&[u8], BodyFields<'_>> {
         i,
         BodyFields {
             param,
-            id: id.map(Cow::Borrowed),
-            description: description.map(Cow::Borrowed),
+            id,
+            description,
             transfer_encoding,
             octets,
         },
@@ -55,7 +76,7 @@ fn body_ext_1part(i: &[u8]) -> IResult<&[u8], BodyExt1Part<'_>> {
         opt_opt(preceded(tag(" "), body_disposition)),
         opt_opt(preceded(tag(" "), body_lang)),
         // Location appears to reference a URL, which by RFC 1738 (section 2.2) should be ASCII
-        opt_opt(preceded(tag(" "), nstring_utf8)),
+        opt_opt(preceded(tag(" "), nstring_text)),
         opt(preceded(tag(" "), body_extension)),
     ))(i)?;
     Ok((
@@ -64,7 +85,7 @@ fn body_ext_1part(i: &[u8]) -> IResult<&[u8], BodyExt1Part<'_>> {
             md5: md5.map(Cow::Borrowed),
             disposition,
             language,
-            location: location.map(Cow::Borrowed),
+            location,
             extension,
         },
     ))
@@ -80,7 +101,7 @@ fn body_ext_mpart(i: &[u8]) -> IResult<&[u8], BodyExtMPart<'_>> {
         opt_opt(preceded(tag(" "), body_disposition)),
         opt_opt(preceded(tag(" "), body_lang)),
         // Location appears to reference a URL, which by RFC 1738 (section 2.2) should be ASCII
-        opt_opt(preceded(tag(" "), nstring_utf8)),
+        opt_opt(preceded(tag(" "), nstring_text)),
         opt(preceded(tag(" "), body_extension)),
     ))(i)?;
     Ok((
@@ -89,7 +110,7 @@ fn body_ext_mpart(i: &[u8]) -> IResult<&[u8], BodyExtMPart<'_>> {
             param,
             disposition,
             language,
-            location: location.map(Cow::Borrowed),
+            location,
             extension,
         },
     ))
@@ -139,8 +160,8 @@ fn body_param(i: &[u8]) -> IResult<&[u8], BodyParams<'_>> {
         map(tag("()"), |_| None),
         map(
             parenthesized_nonempty_list(map(
-                tuple((string_utf8, tag(" "), string_utf8)),
-                |(key, _, val)| (Cow::Borrowed(key), Cow::Borrowed(val)),
+                tuple((string_text, tag(" "), string_text)),
+                |(key, _, val)| (key, val),
             )),
             Option::from,
         ),
@@ -148,16 +169,24 @@ fn body_param(i: &[u8]) -> IResult<&[u8], BodyParams<'_>> {
 }
 
 fn body_extension(i: &[u8]) -> IResult<&[u8], BodyExtension<'_>> {
-    alt((
-        map(number, BodyExtension::Num),
-        // Cannot find documentation on character encoding for body extension values.
-        // So far, assuming UTF-8 seems fine, please report if you run into issues here.
-        map(nstring_utf8, |v| BodyExtension::Str(v.map(Cow::Borrowed))),
-        map(
-            parenthesized_nonempty_list(body_extension),
-            BodyExtension::List,
-        ),
-    ))(i)
+    body_extension_at(0, i)
+}
+
+fn body_extension_at(depth: usize, i: &[u8]) -> IResult<&[u8], BodyExtension<'_>> {
+    nested(
+        depth,
+        i,
+        alt((
+            map(number, BodyExtension::Num),
+            // Cannot find documentation on character encoding for body extension values.
+            // So far, assuming UTF-8 seems fine, please report if you run into issues here.
+            map(nstring_text, BodyExtension::Str),
+            map(
+                parenthesized_nonempty_list(|i| body_extension_at(depth + 1, i)),
+                BodyExtension::List,
+            ),
+        )),
+    )
 }
 
 fn body_disposition(i: &[u8]) -> IResult<&[u8], Option<ContentDisposition<'_>>> {
@@ -251,7 +280,7 @@ fn body_type_text(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
     )(i)
 }
 
-fn body_type_message(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
+fn body_type_message(depth: usize, i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
     map(
         tuple((
             tag_no_case("\"MESSAGE\" \"RFC822\""),
@@ -262,7 +291,7 @@ fn body_type_message(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
             // Nimbra: optional. Proton Mail Bridge (gluon) writes the attached message's
             // body right after its envelope, `NIL)("text" …`, with no space.
             opt(tag(" ")),
-            body,
+            |i| body_at(depth + 1, i),
             tag(" "),
             number,
             body_ext_1part,
@@ -293,9 +322,14 @@ fn body_type_message(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
     )(i)
 }
 
-fn body_type_multipart(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
+fn body_type_multipart(depth: usize, i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
     map(
-        tuple((many1(body), tag(" "), string_utf8, body_ext_mpart)),
+        tuple((
+            many1(|i| body_at(depth + 1, i)),
+            tag(" "),
+            string_utf8,
+            body_ext_mpart,
+        )),
         |(bodies, _, subtype, ext)| BodyStructure::Multipart {
             common: BodyContentCommon {
                 ty: ContentType {
@@ -314,12 +348,20 @@ fn body_type_multipart(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
 }
 
 pub(crate) fn body(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
-    paren_delimited(alt((
-        body_type_text,
-        body_type_message,
-        body_type_basic,
-        body_type_multipart,
-    )))(i)
+    body_at(0, i)
+}
+
+fn body_at(depth: usize, i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
+    nested(
+        depth,
+        i,
+        paren_delimited(alt((
+            body_type_text,
+            |i| body_type_message(depth, i),
+            body_type_basic,
+            |i| body_type_multipart(depth, i),
+        ))),
+    )
 }
 
 pub(crate) fn msg_att_body_structure(i: &[u8]) -> IResult<&[u8], AttributeValue<'_>> {
@@ -334,6 +376,105 @@ mod tests {
     use assert_matches::assert_matches;
 
     const EMPTY: &[u8] = &[];
+
+    // Nimbra: Dovecot's reply for a file name written in raw Latin-1.
+    #[test]
+    fn a_file_name_in_latin_1_is_read() {
+        let param = body_param(b"(\"name\" {7}\r\nGr\xfc\xdfe.x) ");
+        assert_matches!(param, Ok((b" ", Some(params))) => {
+            assert_eq!(params, [("name".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+        let param = body_param("(\"name\" \"Gr\u{fc}\u{df}e.x\") ".as_bytes());
+        assert_matches!(param, Ok((b" ", Some(params))) => {
+            assert_eq!(params, [("name".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+        // The same bytes in a quoted string, and in a disposition's parameters.
+        let param = body_param(b"(\"name\" \"Gr\xfc\xdfe.x\") ");
+        assert_matches!(param, Ok((b" ", Some(params))) => {
+            assert_eq!(params, [("name".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+        let disposition =
+            body_disposition(b"(\"attachment\" (\"filename\" {7}\r\nGr\xfc\xdfe.x)) ");
+        assert_matches!(disposition, Ok((b" ", Some(ContentDisposition { ty, params: Some(params) }))) => {
+            assert_eq!(ty, "attachment");
+            assert_eq!(params, [("filename".into(), "Gr\u{fc}\u{df}e.x".into())]);
+        });
+    }
+
+    // Nimbra: valid UTF-8 is borrowed as before, not copied.
+    #[test]
+    fn utf_8_text_is_borrowed() {
+        assert_matches!(
+            string_text("\"Gr\u{fc}\u{df}e.x\" ".as_bytes()),
+            Ok((b" ", Cow::Borrowed("Gr\u{fc}\u{df}e.x")))
+        );
+        assert_matches!(nstring_text(b"NIL "), Ok((b" ", None)));
+    }
+
+    const LEAF: &str = r#"("text" "plain" NIL NIL NIL "7bit" 2 1 NIL NIL NIL NIL)"#;
+
+    /// A text part inside `levels` attached messages.
+    fn in_messages(levels: usize) -> String {
+        around(levels, LEAF)
+    }
+
+    /// `leaf` inside `levels` attached messages.
+    fn around(levels: usize, leaf: &str) -> String {
+        let open = r#"("message" "rfc822" NIL NIL NIL "7bit" 2 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) "#;
+        let close = " 1 NIL NIL NIL NIL)";
+        format!("{}{leaf}{}", open.repeat(levels), close.repeat(levels))
+    }
+
+    /// A text part inside `levels` multiparts.
+    fn in_multiparts(levels: usize) -> String {
+        let close = r#" "mixed" NIL NIL NIL NIL)"#;
+        format!("{}{LEAF}{}", "(".repeat(levels), close.repeat(levels))
+    }
+
+    /// A part with an extension of `levels` lists, one in another.
+    fn in_extension(levels: usize) -> String {
+        format!(
+            r#"("text" "plain" NIL NIL NIL "7bit" 2 1 NIL NIL NIL NIL {}1{})"#,
+            "(".repeat(levels),
+            ")".repeat(levels)
+        )
+    }
+
+    fn parses(structure: String) -> bool {
+        // macOS gives its worker threads 512 KiB, which an optimised build stays well
+        // under. An unoptimised one takes some ten times more.
+        let stack = if cfg!(debug_assertions) { 8 << 20 } else { 512 << 10 };
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let reply = format!("* 1 FETCH (UID 1 BODYSTRUCTURE {structure})\r\n");
+                crate::parser::parse_response(reply.as_bytes()).is_ok()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    // Nimbra: a sender's nesting ends in an error, never in a stack overflow.
+    #[test]
+    fn a_structure_nested_too_deep_is_refused() {
+        for nest in [in_messages, in_multiparts, in_extension] {
+            assert!(parses(nest(1)));
+            assert!(parses(nest(MAX_DEPTH)));
+            for levels in [MAX_DEPTH + 1, 400, 100_000] {
+                assert!(!parses(nest(levels)), "{levels}");
+            }
+        }
+    }
+
+    // Nimbra: an extension's depth is counted from its own part, so the deepest part may
+    // carry the deepest extension, and both limits hold together.
+    #[test]
+    fn the_deepest_part_may_carry_the_deepest_extension() {
+        assert!(parses(around(MAX_DEPTH, &in_extension(MAX_DEPTH))));
+        assert!(!parses(around(MAX_DEPTH, &in_extension(MAX_DEPTH + 1))));
+        assert!(!parses(around(MAX_DEPTH + 1, &in_extension(MAX_DEPTH))));
+    }
 
     // Nimbra: iCloud's reply for a part with no Content-Transfer-Encoding header.
     #[test]

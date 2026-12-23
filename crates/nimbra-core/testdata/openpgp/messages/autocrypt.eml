@@ -1,0 +1,23 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Autocrypt test
+Date: Tue, 22 Dec 2026 13:05:00 +0100
+Message-ID: <autocrypt-0013@example.org>
+MIME-Version: 1.0
+Autocrypt: addr=alice@example.org; prefer-encrypt=mutual; keydata=
+ mDMEaypILBYJKwYBBAHaRw8BAQdAhOhvWp7Wfzgkh7CmOOx+tu3k5xbv7ESr1xWBuI3qXZu0
+ IUFsaWNlIEV4YW1wbGUgPGFsaWNlQGV4YW1wbGUub3JnPoiQBBMWCgA4FiEE+4KQdm7TskTl
+ FSRO+Nf1nXswJJkFAmsqSCwCGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQ+Nf1nXsw
+ JJlknwD+OslngRwB1tBBv49jkmbEeNRQmFNvbSAAzqXXSFz/1D0A/iM+rPj/4GlSfcNduJih
+ a75hmnyR9s0oPGCj7WiLnfgNuDgEaypILBIKKwYBBAGXVQEFAQEHQG8nEb3P5qnkfmMbEHgI
+ kwteC/dQY1BZ2bD2hLvOWAwlAwEIB4h4BBgWCgAgFiEE+4KQdm7TskTlFSRO+Nf1nXswJJkF
+ AmsqSCwCGwwACgkQ+Nf1nXswJJltpQD/cXeLZPW8x76Zey7lbfYEy6N3q9B/wST2P7wMuDgL
+ KxABAKKvIbiotQghnF7gCsI5CKkRSqyXa6PAD82kvb2X46AM
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hi Bob,
+
+My mail client sends my key in the Autocrypt header now.
+
+Alice

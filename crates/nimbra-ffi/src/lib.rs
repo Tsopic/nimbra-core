@@ -8,40 +8,70 @@
 //! - Push (`push.rs`): `Engine` registers the device and its accounts with Nimbra's push
 //!   server; `PushPeek` is what the Notification Service Extension reads, without the
 //!   store or the settings.
+//! - Signed and encrypted mail (`security.rs`): OpenPGP keys and the key book in
+//!   `openpgp.rs`, S/MIME certificates in `smime.rs`.
+//! - Inbox categories for each account (`categories.rs`).
 //! - Settings backup (`backup.rs`): the file the Mac exports and imports, made and read here.
 //! - The free functions below need no account and do not touch the network.
 
 uniffi::setup_scaffolding!();
 
+mod account_settings;
 mod backup;
+mod categories;
 mod composing;
 mod dns;
 mod engine;
 mod error;
 mod links;
 mod mailboxes;
+mod messages;
+mod openpgp;
 mod push;
 mod secrets;
+mod security;
 mod sending;
+mod signature_pictures;
+mod smime;
 mod spaces;
 mod system_contacts;
 mod types;
 mod watching;
 
+pub use account_settings::{FolderRole, RoleFolder};
 pub use backup::{BackupReview, settings_backup_file_name};
+pub use categories::{CategoryStyle, InboxCategories, InboxCategory};
 pub use composing::{
     draft_parts, message_html, message_html_quoting, split_draft_html, text_to_html,
 };
 pub use dns::{DnsError, DnsResolver, MxRecord, use_dns_resolver};
 pub use engine::Engine;
 pub use error::{AppPasswordProvider, NimbraError};
-pub use links::{MailtoDraft, Unsubscribe, fetch_remote_image, parse_mailto, unsubscribe_action};
+pub use links::{
+    MailtoDraft, Unsubscribe, fetch_remote_image, is_nimbra_link, message_link, parse_mailto,
+    parse_message_link, unsubscribe_action,
+};
+pub use messages::{
+    CalendarDay, LinkedMessage, SnoozeGuess, SnoozeLabel, next_time_of_day, parse_snooze_text,
+    parse_time_of_day, snooze_text_examples,
+};
+pub use openpgp::{
+    KnownOpenPgpKey, OpenPgpKey, OpenPgpKeyOrigin, OpenPgpKeyTrust, is_openpgp_key_file,
+};
 pub use push::{
     GmailPushMode, PushEnvironment, PushItem, PushNews, PushPeek, PushPictures, PushProvider,
     PushRegistration, PushServer, PushTarget, use_shared_folder,
 };
 pub use secrets::{SecretError, SecretStore};
+pub use security::{
+    AccountSecurity, EncryptionState, KeyImportProblem, MessageProtection, MessageSecurity,
+    MessageSignature, ProtectionProblem, SecurityCertificate, SecurityScheme, SignatureVerdict,
+};
 pub use sending::{OutgoingSend, send_later_times};
+pub use signature_pictures::{
+    KeptSignaturePicture, SignaturePicturePlacement, SignaturePictureSize, add_signature_picture,
+    signature_html_shown, signature_picture_data_uri, signature_picture_html,
+};
 pub use system_contacts::{ContactEmail, FoundPerson, SystemContact};
 pub use types::*;
 pub use watching::ChangeWatch;
@@ -74,6 +104,16 @@ pub fn parse_message(raw: Vec<u8>) -> Option<MailMessage> {
 #[uniffi::export]
 pub fn known_servers(email: String) -> Option<Discovery> {
     discover::known(&email).map(Discovery::from)
+}
+
+/// The host of a JMAP `session_url` (with its port, when not 443) when it is of another
+/// organisation than the address `email`, as `JmapDiscovery::foreign_host` says it for one
+/// found: for a session URL typed in or kept. The app shows it and gets the user's
+/// agreement before it sends a password or token there. `None` for Fastmail's session and a
+/// server under the address's domain or of its registered domain. Memory only.
+#[uniffi::export]
+pub fn jmap_foreign_host(session_url: String, email: String) -> Option<String> {
+    nimbra_core::jmap::foreign_host(&session_url, &email)
 }
 
 /// Whether a message from `address` shows its remote images: every message's with

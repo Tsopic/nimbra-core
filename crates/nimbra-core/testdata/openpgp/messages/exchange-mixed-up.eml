@@ -1,0 +1,41 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Lab door code
+Date: Tue, 22 Dec 2026 11:00:00 +0100
+Message-ID: <encrypted-0005@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed;
+ boundary="_000_mixedup0011_"
+
+--_000_mixedup0011_
+Content-Type: text/plain; charset="us-ascii"
+Content-Transfer-Encoding: quoted-printable
+
+
+--_000_mixedup0011_
+Content-Type: application/pgp-encrypted; name="PGPMIME Versions Identification"
+Content-Description: PGP/MIME Versions Identification
+Content-Disposition: attachment; filename="PGPMIME Versions Identification"; size=11
+Content-Transfer-Encoding: base64
+
+VmVyc2lvbjogMQ0K
+
+--_000_mixedup0011_
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message.asc
+Content-Disposition: attachment; filename="encrypted.asc"
+Content-Transfer-Encoding: base64
+
+LS0tLS1CRUdJTiBQR1AgTUVTU0FHRS0tLS0tDQoNCmhGNEQ2VVFRYk9rQkpmTVNBUWRBS0JDN1k2
+WWlvRUJkRHVyUTNVbDlieTFiZldQT2Uxb1FBN3c0QXR1VTJnY3cNCkUxSDRucGZDTE9TZGxzK3pG
+N0xZTU12aWtBV2lkMm01dHJFN3p5a3hjZkFsOC9IWGxGOWVxd2hNalJCdFo3dG4NCmhGNERwdW9x
+VWFvSDRhOFNBUWRBT0tEbldBTDh4VlgyYVdkYXBJOTExUjVTdHk0SXRpRnZaVWcwb3RlVit3RXcN
+CjBVbmlWWDdSaFpIOUpmYTNtajJ1WlNHMXIyL3d5ZFJuOWJab0hzZmJvUnlBem0xeXU2VVFkRHVS
+MGppWXFwWHoNCjBzQUhBV2JNS1RTTW4zdVAyNHJRSnBrdkhkZnlreUxpcVBoR3dDUU1GSTI3NmI5
+SVFRUDFBS2VkTkdNZFl3cVINCk9Vdmhkck92bkM2Ui9kd24wZ25iNk1TRDNqcklPRWQ1WDZHTmNK
+TkIvY2pXd3dldTdjSEtjajZzajlpdFhsLzQNClFrV0dVak5mOTNGRzlML3ZtaWx2cWdSRlRLL2ZV
+SXVSa1hsbW96QzZteGtQZ1ZhSHBqVmdncW1QMHpQOXVUM0gNClNhWHZ4cEx1b0JObVM1UCszKzhO
+NkJ1R2l6KzA3U0x4RUxlM0RuMHZvOGxTd1grZENwMDRjVXY3NENzUnM5anQNCk9QcTZiM1FFZjdz
+c1h3PT0NCj1hS3loDQotLS0tLUVORCBQR1AgTUVTU0FHRS0tLS0tDQo=
+
+--_000_mixedup0011_--

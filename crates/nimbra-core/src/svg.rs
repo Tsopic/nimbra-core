@@ -160,11 +160,16 @@ pub fn to_png(bytes: &[u8], pixels: u32) -> Option<Vec<u8>> {
             resources_dir: None,
             ..Default::default()
         };
+        // An app whose own resvg has the `text` feature (GPUI's does) turns it on here too,
+        // and with it `font`: no fonts then, from `Default`. Without it, there is nothing
+        // left to fill.
+        #[allow(clippy::needless_update)]
         let resolvers = usvg::Resolvers {
             image_href: usvg::ImageHrefResolver {
                 resolve_data: Box::new(|_, _, _, _| None),
                 resolve_string: Box::new(|_, _, _| None),
             },
+            ..Default::default()
         };
         let tree = usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
         // `is_plain` already refused these as written; this is what usvg made of it.

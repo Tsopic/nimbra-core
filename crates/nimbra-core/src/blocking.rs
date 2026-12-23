@@ -536,6 +536,7 @@ mod tests {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 

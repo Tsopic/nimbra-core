@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow};
 
 use crate::mail::{
     Busy, Change, Changes, Draft, DraftGone, HistoryExpired, Label, Message, Offline, Outgoing,
-    Person, Provider, SavedDraft, SearchCount, Summary, View,
+    Person, Provider, RateLimited, SavedDraft, SearchCount, Summary, View,
 };
 use crate::store::Store;
 
@@ -49,6 +49,10 @@ pub struct Fake {
     pub draft_threads: Mutex<HashMap<String, String>>,
     /// Everything fails as offline.
     pub offline: AtomicBool,
+    /// Everything fails as the server saying to slow down (`RateLimited`).
+    pub rate_limited: AtomicBool,
+    /// Bytes "downloaded" (`Provider::downloaded`): a thousand for each thread read.
+    pub downloaded: AtomicU64,
     /// Changes to these threads fail as offline while the server answers the rest (a
     /// server that drops the connection on one request).
     pub unreachable_threads: Mutex<Vec<String>>,
@@ -59,6 +63,13 @@ pub struct Fake {
     pub empty_threads: Mutex<Vec<String>>,
     /// Sending fails as offline while the server answers the rest (its SMTP server, say).
     pub sending_unreachable: AtomicBool,
+    /// The server accepts submissions but filing in Sent cannot be confirmed.
+    pub sent_copy_missing: AtomicBool,
+    /// Copies kept on the device for a later filing (`retry_sent_copies`): one for each
+    /// message sent while `sent_copy_missing`.
+    pub kept_copies: AtomicUsize,
+    /// The server takes what is sent, but its answer never comes (`MayHaveArrived`).
+    pub send_answer_lost: AtomicBool,
     /// Changes and sending fail as `Busy` (the server had no room for them) while the
     /// server answers the rest.
     pub busy: AtomicBool,
@@ -66,6 +77,11 @@ pub struct Fake {
     pub changed: AtomicBool,
     /// How many times `counts` was asked.
     pub counts_asked: AtomicU64,
+    /// It keeps tags (`Provider::keeps_tags`), as an IMAP server with keywords does. Off
+    /// unless a test turns it on.
+    pub keeps_tags: AtomicBool,
+    /// The names `create_tag` was asked for, in order (refused ones too).
+    pub tags_asked: Mutex<Vec<String>>,
     /// How many times `message_rows` was asked.
     pub message_rows_asked: AtomicU64,
     /// `message_rows` fails (the server had no room for it) while the rest is answered.
@@ -75,11 +91,24 @@ pub struct Fake {
     pub messages_cost: AtomicBool,
     /// The rows the background fill lists in a step (`Provider::fill_page`).
     pub fill_page: AtomicUsize,
+    /// Whether the account's inbox is sorted, as it was last told (`Provider::sort_inbox`).
+    pub sorts: AtomicBool,
+    /// The senders put in a category, in order (`Provider::choose_category`).
+    pub chosen: Mutex<Vec<(String, Option<crate::sorting::Category>)>>,
     clock: crate::listing::CountClock,
     serial: AtomicU64,
 }
 
 impl Fake {
+    fn filing_result(&self) -> crate::mail::SentCopy {
+        if self.sent_copy_missing.load(Ordering::SeqCst) {
+            self.kept_copies.fetch_add(1, Ordering::SeqCst);
+            crate::mail::SentCopy::SavedLocally
+        } else {
+            crate::mail::SentCopy::ProviderManaged
+        }
+    }
+
     pub fn new(email: &str) -> Arc<Self> {
         Arc::new(Fake {
             email: email.to_string(),
@@ -93,17 +122,26 @@ impl Fake {
             drafts: Mutex::new(HashMap::new()),
             draft_threads: Mutex::new(HashMap::new()),
             offline: AtomicBool::new(false),
+            rate_limited: AtomicBool::new(false),
+            downloaded: AtomicU64::new(0),
             unreachable_threads: Mutex::new(Vec::new()),
             refused_threads: Mutex::new(Vec::new()),
             empty_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
+            sent_copy_missing: AtomicBool::new(false),
+            kept_copies: AtomicUsize::new(0),
+            send_answer_lost: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             counts_asked: AtomicU64::new(0),
+            keeps_tags: AtomicBool::new(false),
+            tags_asked: Mutex::new(Vec::new()),
             message_rows_asked: AtomicU64::new(0),
             message_rows_fail: AtomicBool::new(false),
             messages_cost: AtomicBool::new(false),
             fill_page: AtomicUsize::new(50),
+            sorts: AtomicBool::new(false),
+            chosen: Mutex::new(Vec::new()),
             clock: crate::listing::CountClock::default(),
             serial: AtomicU64::new(0),
         })
@@ -130,6 +168,7 @@ impl Fake {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -209,9 +248,20 @@ impl Fake {
         locked(&self.asked).clone()
     }
 
+    /// After a message was taken: fails as an answer that never came, when it is to.
+    fn answered(&self) -> Result<()> {
+        if self.send_answer_lost.load(Ordering::SeqCst) {
+            return Err(anyhow!(Offline).context(crate::mail::MayHaveArrived));
+        }
+        Ok(())
+    }
+
     fn online(&self) -> Result<()> {
         if self.offline.load(Ordering::SeqCst) {
             return Err(Offline.into());
+        }
+        if self.rate_limited.load(Ordering::SeqCst) {
+            return Err(RateLimited.into());
         }
         Ok(())
     }
@@ -299,10 +349,12 @@ impl Fake {
             html: None,
             authenticity: Default::default(),
             own_copy: summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT"),
+            draft: crate::mail::is_unsent(&summary.labels),
             unread: false,
             bin: crate::mail::Bin::of_labels(&summary.labels),
             delivered_to: Vec::new(),
             security: Default::default(),
+            protected_subject: None,
         }
     }
 }
@@ -328,7 +380,23 @@ impl Provider for Fake {
     fn writes(&self) -> u64 {
         locked(&self.asked).len() as u64
     }
+    fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::SeqCst)
+    }
     fn forget_rows(&self) {}
+    fn sort_inbox(&self, on: bool) {
+        self.sorts.store(on, Ordering::SeqCst);
+    }
+    fn chosen_category(&self, address: &str) -> Option<crate::sorting::Category> {
+        locked(&self.chosen)
+            .iter()
+            .rev()
+            .find(|(sender, _)| sender == address)
+            .and_then(|(_, category)| *category)
+    }
+    fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
+        locked(&self.chosen).push((address.to_string(), category));
+    }
     fn keep_rows_in(&self, _: &Arc<Store>) {}
     fn history(&self, start: &str) -> Result<Changes> {
         self.online()?;
@@ -486,6 +554,7 @@ impl Provider for Fake {
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let summary = self.summary(id, false)?;
+        self.downloaded.fetch_add(1_000, Ordering::SeqCst);
         if locked(&self.empty_threads).iter().any(|t| t == id) {
             return Ok(Vec::new());
         }
@@ -594,7 +663,7 @@ impl Provider for Fake {
         locked(&self.drafts).remove(id);
         locked(&self.draft_threads).remove(id);
         locked(&self.sent).push(outgoing.clone());
-        Ok(())
+        self.answered()
     }
     fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
         self.save_draft(id, outgoing)
@@ -606,13 +675,28 @@ impl Provider for Fake {
             .remove(id)
             .ok_or_else(|| anyhow!("Gmail error 404: no such draft"))?;
         locked(&self.sent).push(draft);
-        Ok(())
+        self.answered()
     }
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.online()?;
         locked(&self.drafts).remove(id);
         locked(&self.draft_threads).remove(id);
         Ok(())
+    }
+    fn send_with_copy(
+        &self,
+        draft: Option<&str>,
+        outgoing: &Outgoing,
+    ) -> Result<crate::mail::SentCopy> {
+        match draft {
+            Some(id) => self.send_draft(id, outgoing)?,
+            None => self.send_message(outgoing)?,
+        }
+        Ok(self.filing_result())
+    }
+    fn send_saved_with_copy(&self, id: &str) -> Result<crate::mail::SentCopy> {
+        self.send_saved_draft(id)?;
+        Ok(self.filing_result())
     }
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
         self.online()?;
@@ -623,7 +707,19 @@ impl Provider for Fake {
             return Err(anyhow!(Offline).context("the mail server closed the connection"));
         }
         locked(&self.sent).push(outgoing.clone());
-        Ok(())
+        self.answered()
+    }
+    /// Files the kept copies, unless the server still cannot (offline, or
+    /// `sent_copy_missing`).
+    fn retry_sent_copies(&self) -> Option<crate::mail::SentCopy> {
+        if self.kept_copies.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        if self.offline.load(Ordering::SeqCst) || self.sent_copy_missing.load(Ordering::SeqCst) {
+            return Some(crate::mail::SentCopy::SavedLocally);
+        }
+        self.kept_copies.store(0, Ordering::SeqCst);
+        Some(crate::mail::SentCopy::Confirmed)
     }
     /// A message row's id deletes that message alone.
     fn delete_thread(&self, id: &str) -> Result<()> {
@@ -654,8 +750,29 @@ impl Provider for Fake {
             proton: None,
             shared: None,
             fixed: false,
+            kind: crate::mail::LabelKind::Folder,
         };
         locked(&self.labels).push(label.clone());
+        Ok(label)
+    }
+    fn keeps_tags(&self) -> bool {
+        self.keeps_tags.load(Ordering::SeqCst)
+    }
+    /// Recorded (`tags_asked`), then made with the id an IMAP account gives it (`k` and its
+    /// keyword in hex) and listed by `labels`; one already listed is returned as it is.
+    fn create_tag(&self, name: &str) -> Result<Label> {
+        locked(&self.tags_asked).push(name.to_string());
+        if !self.keeps_tags() {
+            anyhow::bail!("This mail server does not keep tags.");
+        }
+        self.online()?;
+        let id = crate::imap_mail::tag_label_id(name)?;
+        let mut labels = locked(&self.labels);
+        if let Some(kept) = labels.iter().find(|l| l.id == id) {
+            return Ok(kept.clone());
+        }
+        let label = Label::tag(id, name.trim());
+        labels.push(label.clone());
         Ok(label)
     }
     fn rename_label(&self, id: &str, name: &str) -> Result<()> {

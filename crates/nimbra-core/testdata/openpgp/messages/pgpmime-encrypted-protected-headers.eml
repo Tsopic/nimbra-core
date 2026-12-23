@@ -1,0 +1,44 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: ...
+Date: Tue, 22 Dec 2026 11:15:00 +0100
+Message-ID: <protected-0008@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted;
+ protocol="application/pgp-encrypted";
+ boundary="------------enc-0008"
+
+This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)
+--------------enc-0008
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--------------enc-0008
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4D6UQQbOkBJfMSAQdAGDBYKRJ/zWSHP1nEjYeswZSl9DHnr2My7JEyvmJiuGgw
+moCTZSXsLDoHPzY0caNUzzieQ1fBPKQXoilmP3k5iJfBCfgnYtgesmL1Uqu8Nl4I
+hF4DpuoqUaoH4a8SAQdALF+jdVR0WjM7CQt4k3/9gUgeDKypsYEvmEMkAUrwchMw
+qtcu8CGQnpW9x3O9i8DQf0caFDPUSO3uF/+AN8pdXhhT+XKldDhA10XBmDhJn9Jy
+0ukBdUpEvI/k00wehw7Tfr3m50fPp9E8cjYr7zgO3kmu9PN76Us83Dj66MWFn3T5
+R35iQVUZ5UP6k3TInaXPG4JxT68v/oJN6kzyIk5k4uLFbNS0ARXqKC7ukdl+kU3q
+Lt9DBpuN4ms0o4CgvBvylBr6XVkNtLHeQdpo98x1bam1/yhwGkfrZ8SnsKWLA+GG
+NH/6mGrgCcREUYcQOvoMBClXArk2n+wYNQ3MbVaOH6E5o+X+OA4WW6RrqHtH7Pqz
+xL2pW2teLKxfea/iLhJMNOCXd9UBcspFUWGtiIBBl9whVqf2ZVJexUeo3YVXa9Cw
+D5/eFDSUSFeUF7wnP7WI3C0z9wQxUI2zg+n7H6Wl+VqO2ytuqdGtres8oJesEQmY
+z/BPfs+LUhJakX3wiOKlinceVpeXihpwxeJLhQMR+/rytzawkS/hyVzKwhBUZy/0
+I97pd5ui5hP+P9ji8QJQpr/gXOf7U5B9+TL+Ox46BpahV9hAfIgNSHgsn/iW6uV7
+SNX+UE30G4P0KhKzd9sabEgVZH2LY2GJSNqzEjg4PDtSfdPeN19cXZS7ueGPHGPh
+/5t4FnfKTU+4Dy4yEpdVhUzc58D/oCwHqfBT2G6FcA//vrNLyGUt9N9TClKWdFjT
+u8ehfUMHe5jjyzBu7lwB8BickLOkmqOknZ/uovI7y5qr5i0fXWTdwVgEbUmatm1I
+dv6eLTOj5OSHeTh5ufCLcnJn8gRmvx1DGciZXaIlbY0=
+=sB4L
+-----END PGP MESSAGE-----
+
+--------------enc-0008--

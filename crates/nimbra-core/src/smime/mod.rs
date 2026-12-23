@@ -35,145 +35,23 @@ pub(crate) mod tests;
 use std::sync::Arc;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 
 pub use book::missing_certificates;
 pub use identity::{ImportError, certificate, import, remove};
 pub(crate) use open::open;
-pub(crate) use seal::{PROTECTION_HEADER, protection_of, seal};
+pub(crate) use seal::seal;
 
-use identity::Identity;
-
-/// What the user asked for a message they write.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Protection {
-    /// Signed with the sender's certificate.
-    pub sign: bool,
-    /// Encrypted to every recipient's certificate and the sender's own.
-    pub encrypt: bool,
-}
-
-impl Protection {
-    pub fn any(self) -> bool {
-        self.sign || self.encrypt
-    }
-}
-
-/// What a message read was protected with.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Security {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature: Option<Signature>,
-    #[serde(skip_serializing_if = "Encryption::is_none")]
-    pub encryption: Encryption,
-}
-
-impl Security {
-    pub fn is_none(&self) -> bool {
-        self.signature.is_none() && self.encryption.is_none()
-    }
-}
-
-/// A message's signature, as checked.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Signature {
-    pub verdict: Verdict,
-    /// The certificate it was signed with, when the signature names one it carries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signer: Option<Certificate>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Verdict {
-    /// Intact, by a certificate for the sender's address that a certificate authority the
-    /// system trusts vouches for.
-    Trusted,
-    /// Intact, but no trusted authority vouches for the certificate (self-signed, an
-    /// unknown authority, expired).
-    Untrusted,
-    /// Intact, but the certificate is for another address than the sender's.
-    Mismatch,
-    /// Changed since it was signed, or not a signature that can be checked.
-    Invalid,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Encryption {
-    #[default]
-    None,
-    /// It was encrypted, and was opened with the account's certificate.
-    Decrypted,
-    /// It is encrypted to a certificate this device does not have.
-    Locked,
-}
-
-impl Encryption {
-    pub fn is_none(&self) -> bool {
-        *self == Encryption::None
-    }
-}
-
-/// A certificate, as the user is shown it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Certificate {
-    /// Its subject's common name.
-    pub name: String,
-    /// The addresses it is for, lowercase.
-    pub addresses: Vec<String>,
-    /// Who issued it: the issuer's organisation, else its common name.
-    pub issuer: String,
-    /// When it expires, in milliseconds since the epoch.
-    pub expires_ms: i64,
-    /// Its SHA-256 fingerprint, as uppercase hex pairs joined by colons.
-    pub fingerprint: String,
-}
-
-impl Certificate {
-    /// Whether it is for `address` (any case).
-    pub fn is_for(&self, address: &str) -> bool {
-        let address = address.trim().to_lowercase();
-        self.addresses.contains(&address)
-    }
-}
-
-/// An account's certificates, for reading and writing its mail: the account id says which
-/// identity in the keychain, the address is the sender's when a message names none.
-#[derive(Clone, Debug, Default)]
-pub struct Keys {
-    account: Option<String>,
-    address: String,
-    #[cfg(test)]
-    held: Option<Arc<Identity>>,
-}
+/// The types both standards share, where they always were for S/MIME.
+pub use crate::protection::{
+    Certificate, Encryption, Keys, Protection, Scheme, Security, Signature, Verdict,
+};
+#[cfg(test)]
+use crate::protection::{PROTECTION_HEADER, protection_of};
+pub(crate) use identity::Identity;
 
 impl Keys {
-    pub fn of(account: &str, address: &str) -> Self {
-        Self {
-            account: Some(account.to_string()),
-            address: address.trim().to_lowercase(),
-            #[cfg(test)]
-            held: None,
-        }
-    }
-
-    /// No account's: signatures are still checked, nothing is decrypted or signed (a
-    /// message opened from a file).
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    /// The account's own address, lowercase.
-    pub(crate) fn address(&self) -> &str {
-        &self.address
-    }
-
-    /// The account's identity, if it has one. Blocking: may wait on the keychain the first
-    /// time.
+    /// The account's S/MIME identity, if it has one. Blocking: may wait on the keychain
+    /// the first time.
     fn identity(&self) -> Result<Option<Arc<Identity>>> {
         #[cfg(test)]
         if let Some(held) = &self.held {
@@ -188,9 +66,9 @@ impl Keys {
     #[cfg(test)]
     fn holding(identity: Identity, address: &str) -> Self {
         Self {
-            account: None,
             address: address.to_string(),
             held: Some(Arc::new(identity)),
+            ..Self::default()
         }
     }
 }

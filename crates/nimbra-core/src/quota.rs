@@ -107,6 +107,9 @@ impl Priority {
 pub struct Context {
     priority: Priority,
     hold: Option<Arc<AtomicBool>>,
+    /// `hold` stops for good (`unless`): nobody waits for the work any more. Else it pauses
+    /// it (`background_unless`), and it goes on later.
+    stops: bool,
 }
 
 thread_local! {
@@ -116,6 +119,12 @@ thread_local! {
 /// The calling thread's priority.
 pub fn current() -> Priority {
     CONTEXT.with_borrow(|c| c.priority)
+}
+
+/// Whether what the calling thread does was given up on for good (`unless`), not paused:
+/// work it handed over and nothing has begun yet can be taken back.
+pub(crate) fn stopped() -> bool {
+    CONTEXT.with_borrow(|context| context.stops) && held()
 }
 
 pub(crate) fn held() -> bool {
@@ -150,9 +159,11 @@ pub(crate) fn enter(context: &Context) -> impl Drop + use<> {
 /// the caller (`unless`) holds `work` too: a load given up on stops whatever priority its
 /// parts ask at.
 pub fn with<R>(priority: Priority, work: impl FnOnce() -> R) -> R {
+    let (hold, stops) = CONTEXT.with_borrow(|c| (c.hold.clone(), c.stops));
     let _restore = enter(&Context {
         priority,
-        hold: CONTEXT.with_borrow(|c| c.hold.clone()),
+        hold,
+        stops,
     });
     work()
 }
@@ -174,6 +185,7 @@ pub fn background_unless<R>(hold: &Arc<AtomicBool>, work: impl FnOnce() -> R) ->
     let _restore = enter(&Context {
         priority: Priority::Background,
         hold: Some(hold.clone()),
+        stops: false,
     });
     work()
 }
@@ -186,6 +198,7 @@ pub fn unless<R>(stop: &Arc<AtomicBool>, work: impl FnOnce() -> R) -> R {
     let _restore = enter(&Context {
         priority: current(),
         hold: Some(stop.clone()),
+        stops: true,
     });
     work()
 }
@@ -465,7 +478,7 @@ impl Quota {
         if cost == 0 {
             return Ok(());
         }
-        let Context { priority, hold } = context();
+        let Context { priority, hold, .. } = context();
         let held = || hold.as_ref().is_some_and(|h| h.load(Ordering::SeqCst));
         if held() {
             return Err(Stop::Held);

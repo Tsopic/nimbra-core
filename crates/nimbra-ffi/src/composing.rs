@@ -2,11 +2,36 @@
 //! app builds them (`nimbra_core::composing`).
 
 use nimbra_core::composing::{self, Answer};
-use nimbra_core::listing;
+use nimbra_core::{listing, mail};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Open};
 use crate::error::{NimbraError, Result};
 use crate::types::*;
+
+/// The row whose latest message a reply or forward of `id` answers, with its messages: a
+/// thread's, from the device when it is kept with them, else fetched; or, for a message row
+/// (`mail::message_row_id`), that message alone, always fetched, its reply still in its
+/// thread.
+fn row_to_answer(open: &Open, id: &str) -> Result<listing::Row> {
+    if let Some((thread, _)) = mail::message_row(id) {
+        let message = open.client.message(id)?;
+        let mut row = listing::Row::from_summary(mail::row_of(&*open.client, id, false)?);
+        // Before the message is filled in, which says what thread its reply goes in.
+        row.id = Some(thread.to_string());
+        row.message = None;
+        row.fill(vec![message]);
+        return Ok(row);
+    }
+    if let Some(row) = listing::kept_thread(&open.store, id) {
+        return Ok(row);
+    }
+    let mut row = match listing::find_kept(&open.store, id) {
+        Some(row) => row,
+        None => listing::Row::from_summary(open.client.summary(id, false)?),
+    };
+    row.fill(open.client.thread(id)?);
+    Ok(row)
+}
 
 #[uniffi::export]
 impl Engine {
@@ -17,8 +42,14 @@ impl Engine {
     /// carries (a forward as an attachment: the message itself, as an `.eml`, and nothing
     /// quoted), the account's default signature, and the address it is from (the alias the
     /// message was sent to, else the account's own). `date_text` is that message's date as the app writes
-    /// it (it goes into "On …, … wrote:"). From the device when the thread is kept with its
-    /// messages, else fetched (network) and kept.
+    /// it (it goes into "On …, … wrote:").
+    ///
+    /// `thread_id` may also be a message's row id (`messages_page`, `search_messages`): then
+    /// it answers exactly that message, whatever came after it in its conversation, and
+    /// `DraftStart::reply` names the conversation, so the answer joins it.
+    ///
+    /// From the device when the thread is kept with its messages; else, and always for a
+    /// message's row, network.
     pub fn start_answer(
         &self,
         account_id: String,
@@ -27,18 +58,7 @@ impl Engine {
         date_text: String,
     ) -> Result<DraftStart> {
         let open = self.connect(&account_id)?;
-        let row = match listing::kept_thread(&open.store, &thread_id) {
-            Some(row) => row,
-            None => {
-                let mut row = match listing::find_kept(&open.store, &thread_id) {
-                    Some(row) => row,
-                    None => listing::Row::from_summary(open.client.summary(&thread_id, false)?),
-                };
-                let messages = open.client.thread(&thread_id)?;
-                row.fill(messages);
-                row
-            }
-        };
+        let row = row_to_answer(&open, &thread_id)?;
         let account = self
             .account(&account_id)?
             .ok_or_else(|| NimbraError::invalid("There is no such account."))?;
@@ -128,4 +148,73 @@ pub fn message_html_quoting(written: String, signature: Option<String>, quote: S
 #[uniffi::export]
 pub fn text_to_html(text: String) -> String {
     nimbra_core::rich::text_to_html(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tests::{engine, fake_account};
+
+    /// A conversation of two messages, the older from Old, the newer from New.
+    fn two(engine: &Engine, email: &str) -> (String, std::sync::Arc<nimbra_core::testing::Fake>) {
+        let (id, fake) = fake_account(engine, email);
+        fake.add_message("t", "old", &["INBOX"], 1);
+        fake.add_message("t", "new", &["INBOX"], 2);
+        (id, fake)
+    }
+
+    #[test]
+    fn a_message_row_is_answered_itself_not_its_conversations_latest() {
+        let engine = engine();
+        let (id, _fake) = two(&engine, "answer-row@example.com");
+        let answer = |row: &str, kind| {
+            engine
+                .start_answer(id.clone(), row.into(), kind, "Tue".into())
+                .unwrap()
+        };
+        let row = mail::message_row_id("t", "old");
+        for kind in [AnswerKind::Reply, AnswerKind::ReplyAll] {
+            let start = answer(&row, kind);
+            assert_eq!(start.to, ["old@example.com"]);
+            assert_eq!(start.subject, "Re: Subject t");
+            let reply = start.reply.unwrap();
+            assert_eq!(
+                reply.thread_id, "t",
+                "in its conversation, never the row's id"
+            );
+            assert_eq!(reply.message_id, format!("<{row}@example.com>"));
+        }
+        let forward = answer(&row, AnswerKind::Forward);
+        assert_eq!(forward.subject, "Fwd: Subject t");
+        assert!(forward.to.is_empty() && forward.reply.is_none());
+        let quoted = forward.quoted.unwrap();
+        assert!(quoted.contains("old@example.com") && !quoted.contains("new@example.com"));
+        assert!(quoted.contains(&format!("Body of {row}")), "{quoted}");
+        let attached = answer(&row, AnswerKind::ForwardAsAttachment);
+        assert_eq!(attached.kept.len(), 1);
+        assert_eq!(attached.kept[0].message_id, "old");
+        // The conversation still answers its latest, also once it is kept.
+        engine.read_thread(id.clone(), "t".into()).unwrap();
+        assert_eq!(answer("t", AnswerKind::Reply).to, ["new@example.com"]);
+        assert_eq!(answer(&row, AnswerKind::Reply).to, ["old@example.com"]);
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
+    fn a_trashed_message_is_answered_and_a_deleted_one_is_not_found() {
+        let engine = engine();
+        let (id, fake) = two(&engine, "answer-gone@example.com");
+        fake.add_message("t", "binned", &["TRASH"], 3);
+        let start = |message: &str| {
+            engine.start_answer(
+                id.clone(),
+                mail::message_row_id("t", message),
+                AnswerKind::Reply,
+                String::new(),
+            )
+        };
+        assert_eq!(start("binned").unwrap().to, ["binned@example.com"]);
+        assert!(matches!(start("deleted"), Err(NimbraError::NotFound)));
+        engine.remove_account(id).unwrap();
+    }
 }

@@ -9,10 +9,10 @@ use anyhow::{Context as _, Result};
 use rusqlite::{Transaction, params};
 
 use super::{
-    Cursor, HISTORY, MESSAGES_DUE, MailStore, Mailbox, PAST_WINDOW, add_mailbox, all_mail_of,
-    cutoff_of, delete_messages_of, delete_thread, get_value, in_window, lists_messages, mailbox,
-    mailboxes, names_recipient, past_window_in, place, put_thread, set_edge, set_value,
-    stored_name, stored_name_of, stored_thread,
+    Cursor, HISTORY, MESSAGES_DUE, MailStore, Mailbox, PAST_WINDOW, RELIST_DUE, add_mailbox,
+    all_mail_of, cutoff_of, delete_messages_of, delete_thread, get_value, in_window,
+    lists_messages, mailbox, mailboxes, names_recipient, past_window_in, place, put_thread,
+    set_edge, set_value, shown_down_to, stored_name, stored_name_of, stored_thread,
 };
 use crate::listing::Row;
 use crate::mail::{self, HistoryExpired, Summary, View};
@@ -219,7 +219,8 @@ fn page_at(
 
 /// The rows past the window, after `rows` from the store: from the server, from `token`
 /// (the page that crosses the window; `None`: the first), leaving out what the store
-/// lists already. Nothing is kept.
+/// lists already: down to where its pages go, not the older rows it keeps for their drafts,
+/// which no page of the store shows. Nothing is kept.
 #[allow(clippy::too_many_arguments)]
 fn past_window(
     client: &mail::Client,
@@ -233,13 +234,20 @@ fn past_window(
 ) -> Result<Page> {
     let listed: HashSet<String> = {
         let name = name.to_string();
+        let shared = db.shared_label(view, label_id);
         db.read(move |db| {
+            let Some(kept) = mailbox(db, &name)? else {
+                return Ok(HashSet::new());
+            };
+            let (floor, _) = shown_down_to(db, &kept, shared)?;
             let mut statement = db.prepare_cached(
                 "SELECT t.id FROM members m JOIN threads t ON t.rowid = m.thread
-                 WHERE m.mailbox = ?1",
+                 WHERE m.mailbox = ?1 AND (m.timestamp_ms, m.thread) >= (?2, ?3)",
             )?;
             let ids = statement
-                .query_map(params![name], |r| r.get::<_, String>(0))?
+                .query_map(params![name, floor.timestamp_ms, floor.thread], |r| {
+                    r.get::<_, String>(0)
+                })?
                 .collect::<rusqlite::Result<HashSet<String>>>()?;
             Ok(ids)
         })?
@@ -615,6 +623,14 @@ pub fn sync(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resu
 
 fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Result<Synced> {
     let kept = db.read(mailboxes)?;
+    // A relist cut short (the check given up, the app quit) goes on where it stopped.
+    if let Some(due) = db.value::<RelistDue>(RELIST_DUE)? {
+        eprintln!(
+            "nimbra: listing kept mailboxes again goes on ({} left)",
+            due.names.len()
+        );
+        return finish_relist(client, db, kept, due, count_ids);
+    }
     let Some(point) = db.history()? else {
         if kept.is_empty() {
             return Ok(Synced::default());
@@ -938,15 +954,16 @@ pub fn recheck(client: &mail::Client, db: &MailStore, row_id: &str) -> Result<Op
     })
 }
 
-/// The feed's point moves on, never back (two syncs at once land in any order).
+/// The feed's point moves on, never back (two syncs at once land in any order), and is
+/// not written again where it already is.
 fn move_point(tx: &Transaction, latest: &str) -> Result<()> {
     if latest.is_empty() {
         return Ok(());
     }
     let now: Option<String> = get_value(tx, HISTORY)?;
     let newer = match now.as_deref().map(str::parse::<u128>) {
-        Some(Ok(now)) => latest.parse::<u128>().is_ok_and(|latest| latest >= now),
-        _ => true,
+        Some(Ok(now)) => latest.parse::<u128>().is_ok_and(|latest| latest > now),
+        _ => now.as_deref() != Some(latest),
     };
     if newer {
         set_value(tx, HISTORY, &latest)?;
@@ -954,9 +971,19 @@ fn move_point(tx: &Transaction, latest: &str) -> Result<()> {
     Ok(())
 }
 
+/// A relist under way (`RELIST_DUE`).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct RelistDue {
+    /// The feed's point from before the first mailbox was listed: kept once all are.
+    pub(super) point: String,
+    /// The kept mailboxes not listed yet.
+    pub(super) names: BTreeSet<String>,
+}
+
 /// The feed expired: the point now first, then every kept mailbox's first page afresh,
 /// each marked to be checked as it is paged. The point is kept only once all of them
-/// were listed, so a failure lists them again next time.
+/// were listed. What is still to list is kept as it goes (`RELIST_DUE`), so one cut short
+/// goes on where it stopped: on a big account, starting over each time could never end.
 fn relist(
     client: &mail::Client,
     db: &MailStore,
@@ -964,11 +991,38 @@ fn relist(
     count_ids: &[String],
 ) -> Result<Synced> {
     let (_, point) = client.profile()?;
-    for listed in kept {
+    let due = RelistDue {
+        point,
+        names: kept.iter().map(|listed| listed.name.clone()).collect(),
+    };
+    eprintln!(
+        "nimbra: the change feed expired; listing {} kept mailboxes again",
+        due.names.len()
+    );
+    let saved = due.clone();
+    db.write(move |tx| set_value(tx, RELIST_DUE, &saved))?;
+    finish_relist(client, db, kept, due, count_ids)
+}
+
+/// Lists the kept mailboxes a relist has still to list (each taken off `RELIST_DUE` as it
+/// lands), then keeps its point.
+fn finish_relist(
+    client: &mail::Client,
+    db: &MailStore,
+    kept: Vec<Mailbox>,
+    due: RelistDue,
+    count_ids: &[String],
+) -> Result<Synced> {
+    for listed in kept.into_iter().filter(|m| due.names.contains(&m.name)) {
         crate::quota::go_on()?;
         relist_mailbox(client, db, listed)?;
     }
-    db.write(move |tx| set_value(tx, HISTORY, &point))?;
+    let point = due.point;
+    db.write(move |tx| {
+        set_value(tx, HISTORY, &point)?;
+        tx.execute("DELETE FROM state WHERE key = ?1", params![RELIST_DUE])?;
+        Ok(())
+    })?;
     Ok(Synced {
         relisted: true,
         counts: (!count_ids.is_empty()).then(|| client.counts(count_ids)),
@@ -993,6 +1047,12 @@ fn relist_mailbox(client: &mail::Client, db: &MailStore, listed: Mailbox) -> Res
             "UPDATE mailboxes SET stale = 1 WHERE name = ?1",
             params![listed.name],
         )?;
+        // Listed: off a relist's list, with its page.
+        if let Some(mut due) = get_value::<RelistDue>(tx, RELIST_DUE)?
+            && due.names.remove(&listed.name)
+        {
+            set_value(tx, RELIST_DUE, &due)?;
+        }
         let cutoff = cutoff_of(tx)?;
         land(
             tx,

@@ -22,7 +22,8 @@ use crate::mail::{Role as R, SHARED};
 use crate::settings::AccountRef;
 
 /// The test certificate's fingerprint (`tls::tests::LOCAL_FINGERPRINT`).
-const FINGERPRINT: &str = "af5dff95cf02e54f8d11ae3ceaf0302ef4de928f617fc59a9fae31a4376a4bca";
+pub(super) const FINGERPRINT: &str =
+    "af5dff95cf02e54f8d11ae3ceaf0302ef4de928f617fc59a9fae31a4376a4bca";
 
 /// The account's own address, and its user's access token.
 const ME: &str = "me@contoso.com";
@@ -121,18 +122,31 @@ const NOT_MAIL: &[&str] = &[
 
 /// A message in a mailbox's INBOX.
 #[derive(Clone)]
-struct Mail {
-    uid: u32,
-    seen: bool,
-    internal_date: &'static str,
-    raw: String,
+pub(super) struct Mail {
+    pub(super) uid: u32,
+    pub(super) seen: bool,
+    pub(super) internal_date: &'static str,
+    pub(super) raw: String,
+    /// Its keywords, as the server spells them (none on Exchange: `keyword_tests`).
+    pub(super) keywords: Vec<String>,
+    /// When it last changed (CONDSTORE's MODSEQ, `keyword_tests`).
+    pub(super) mod_seq: u64,
 }
 
 impl Mail {
-    fn new(uid: u32, seen: bool, from: &str, to: &str, subject: &str, body: &str) -> Mail {
+    pub(super) fn new(
+        uid: u32,
+        seen: bool,
+        from: &str,
+        to: &str,
+        subject: &str,
+        body: &str,
+    ) -> Mail {
         Mail {
             uid,
             seen,
+            keywords: Vec::new(),
+            mod_seq: 1,
             internal_date: "14-Dec-2026 09:30:00 +0000",
             raw: format!(
                 "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\
@@ -534,7 +548,7 @@ struct Session {
 }
 
 /// A line the client sent, without its CRLF; a literal in it (`{n}`, `{n+}`) read whole.
-fn read_line<S: Read + Write>(stream: &mut BufReader<S>) -> Option<String> {
+pub(super) fn read_line<S: Read + Write>(stream: &mut BufReader<S>) -> Option<String> {
     let mut line = Vec::new();
     loop {
         let mut part = Vec::new();
@@ -572,7 +586,7 @@ fn read_line<S: Read + Write>(stream: &mut BufReader<S>) -> Option<String> {
 }
 
 /// A mailbox name at the start of `args`, quoted or not, and what follows it.
-fn mailbox_arg(args: &str) -> (String, &str) {
+pub(super) fn mailbox_arg(args: &str) -> (String, &str) {
     let args = args.trim_start();
     if let Some(rest) = args.strip_prefix('"') {
         let mut name = String::new();
@@ -597,7 +611,7 @@ fn mailbox_arg(args: &str) -> (String, &str) {
 }
 
 /// A name as Exchange writes it in a reply: quoted when it has a space.
-fn astring(name: &str) -> String {
+pub(super) fn astring(name: &str) -> String {
     if name.contains(' ') {
         format!("\"{name}\"")
     } else {
@@ -613,13 +627,13 @@ fn validity(folder: &str) -> u32 {
     }
 }
 
-fn uid_next(mail: &[Mail]) -> u32 {
+pub(super) fn uid_next(mail: &[Mail]) -> u32 {
     mail.iter().map(|m| m.uid).max().unwrap_or(0) + 1
 }
 
 /// Whether `uid` is in the UID set `set` (`3,7`, `1:*`, `9:*`), `*` being the largest UID
 /// there is (`largest`), as RFC 3501 has it.
-fn in_set(uid: u32, set: &str, largest: u32) -> bool {
+pub(super) fn in_set(uid: u32, set: &str, largest: u32) -> bool {
     let value = |text: &str| {
         if text == "*" {
             largest
@@ -638,7 +652,7 @@ fn in_set(uid: u32, set: &str, largest: u32) -> bool {
 
 /// SEARCH: `UID <set>`, `UNSEEN`, `SEEN`; anything else is everything. Each found with
 /// its sequence number.
-fn search<'a>(mail: &'a [Mail], criteria: &str) -> Vec<(usize, &'a Mail)> {
+pub(super) fn search<'a>(mail: &'a [Mail], criteria: &str) -> Vec<(usize, &'a Mail)> {
     let words: Vec<&str> = criteria.split_whitespace().collect();
     let largest = uid_next(mail) - 1;
     mail.iter()
@@ -647,6 +661,7 @@ fn search<'a>(mail: &'a [Mail], criteria: &str) -> Vec<(usize, &'a Mail)> {
         .filter(|(_, m)| match words.as_slice() {
             ["UID", set, ..] => in_set(m.uid, set, largest),
             ["UNSEEN", ..] => !m.seen,
+            ["KEYWORD", keyword, ..] => m.keywords.iter().any(|k| k.eq_ignore_ascii_case(keyword)),
             ["SEEN", ..] => m.seen,
             _ => true,
         })
@@ -654,7 +669,7 @@ fn search<'a>(mail: &'a [Mail], criteria: &str) -> Vec<(usize, &'a Mail)> {
 }
 
 /// The items of a FETCH, each whole: `BODY.PEEK[HEADER.FIELDS (A B)]` is one.
-fn fetch_items(items: &str) -> Vec<String> {
+pub(super) fn fetch_items(items: &str) -> Vec<String> {
     let items = items.trim();
     let items = items
         .strip_prefix('(')
@@ -680,7 +695,7 @@ fn fetch_items(items: &str) -> Vec<String> {
 
 /// A message's FETCH reply, as Exchange writes it.
 /// A UID FETCH always says the UID, asked or not.
-fn fetched(seq: usize, m: &Mail, items: &str, by_uid: bool) -> String {
+pub(super) fn fetched(seq: usize, m: &Mail, items: &str, by_uid: bool) -> String {
     let mut parts = Vec::new();
     let mut items = fetch_items(items);
     if by_uid && !items.iter().any(|i| i.eq_ignore_ascii_case("UID")) {
@@ -690,7 +705,12 @@ fn fetched(seq: usize, m: &Mail, items: &str, by_uid: bool) -> String {
         let upper = item.to_ascii_uppercase();
         match upper.as_str() {
             "UID" => parts.push(format!("UID {}", m.uid)),
-            "FLAGS" => parts.push(format!("FLAGS ({})", if m.seen { "\\Seen" } else { "" })),
+            "FLAGS" => {
+                let seen = m.seen.then(|| "\\Seen".to_string());
+                let flags: Vec<String> = seen.into_iter().chain(m.keywords.clone()).collect();
+                parts.push(format!("FLAGS ({})", flags.join(" ")));
+            }
+            "MODSEQ" => parts.push(format!("MODSEQ ({})", m.mod_seq)),
             "INTERNALDATE" => parts.push(format!("INTERNALDATE \"{}\"", m.internal_date)),
             "RFC822.SIZE" => parts.push(format!("RFC822.SIZE {}", m.raw.len())),
             "BODYSTRUCTURE" => parts.push(format!(
@@ -776,6 +796,7 @@ fn microsoft_account(exchange: &Exchange, shared: &[&str]) -> AccountRef {
     let mut account = AccountRef {
         space: None,
         shared_mailboxes: Vec::new(),
+        mailboxes: Default::default(),
         nickname: String::new(),
         color: None,
         id: "a1b2c3d4e5f6".into(),
@@ -1172,4 +1193,32 @@ fn exchange_shared_mailbox_rows_are_its_own_and_out_of_the_accounts_inbox() {
         exchange.seen()
     );
     assert!(tokens.holds(TOKEN));
+}
+
+/// Client::keeps_tags on Exchange Online, whose inbox's PERMANENTFLAGS have no `\*`: a
+/// client may not make keywords there, so the account keeps no tags, lists none, makes
+/// none, and refuses a tag's id in a change. Its `$MDNSent` is no tag either.
+#[test]
+fn exchange_keeps_no_tags_as_its_permanent_flags_have_no_star() {
+    let exchange = Exchange::start(vec![(ME, own_mail())]);
+    let (_, credential) = signed_in();
+    let own = Client::new("a1".into(), ME.into(), exchange.servers(ME), credential);
+    assert!(!own.keeps_tags(), "not known before the inbox was opened");
+    let (rows, _) = own.threads_page(View::Inbox, None, 50, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(own.state.lock().unwrap().keywords_ok, Some(false));
+    assert!(!own.keeps_tags());
+    assert!(own.labels().unwrap().iter().all(|l| !l.is_tag()));
+    assert!(own.create_tag("Later").is_err());
+    let tag = tag_id(&keyword_key(&tag_keyword("Later").unwrap()));
+    assert!(own.add_label(&rows[0].id, &tag).is_err());
+    assert!(
+        exchange
+            .of(ME)
+            .iter()
+            .flat_map(|s| &s.commands)
+            .all(|c| !c.contains("STORE")),
+        "{:?}",
+        exchange.seen()
+    );
 }

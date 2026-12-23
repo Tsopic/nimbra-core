@@ -37,6 +37,19 @@ pub struct Settings {
     /// them all on.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub off_accounts: std::collections::BTreeSet<String>,
+    /// By local account id, the inbox categories an account was set to show
+    /// (`categories`). One not in it has its default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inbox_categories: std::collections::BTreeMap<String, CategoryStyle>,
+    /// Local account ids whose inbox notifies only for its important categories
+    /// (`notifies_only`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub important_only: std::collections::BTreeSet<String>,
+    /// The Gmail accounts, by id, whose inbox is also sorted on Gmail itself
+    /// (`mail::Provider::sort_inbox`), which changes the user's own Gmail: none unless
+    /// turned on. The mobile apps' (the desktop app keeps its own beside its settings), for
+    /// this device alone: never in a backup.
+    pub sort_on_gmail: std::collections::BTreeSet<String>,
     /// Which new mail notifies: the inboxes', or the user's own folders' and labels' too.
     pub notify_about: NotifyAbout,
     /// Open mail in its original formatting (the web view) rather than the reader.
@@ -75,6 +88,10 @@ pub struct Settings {
     /// Space ids whose accounts' new mail stays silent (`notifies_account`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub muted_spaces: std::collections::BTreeSet<String>,
+    /// Space ids whose accounts' unread stays off the app's badge, though their new mail
+    /// still notifies (`badges_account`). A muted Space is off it anyway.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unbadged_spaces: std::collections::BTreeSet<String>,
     /// Sidebar sections folded away ("split", "mailbox", "labels").
     pub collapsed: Vec<String>,
     /// The sidebar's order, by section ("split", "mailbox", "labels:<account>"): mailbox
@@ -111,6 +128,9 @@ pub struct Settings {
     /// Space, at the bottom of a message, opens the next unread conversation (desktop app).
     /// Off unless turned on.
     pub space_next_unread: bool,
+    /// A message's attachments show between its sender and its text, rather than under its
+    /// text. Off unless turned on.
+    pub attachments_above: bool,
     /// How often to check Gmail for new mail, in seconds.
     pub check_every: u32,
     /// How long a sent message can still be taken back, in seconds (0: sent at once).
@@ -123,6 +143,9 @@ pub struct Settings {
     /// Before a message goes (or is scheduled), it asks when what was written mentions an
     /// attachment and none is attached. On unless turned off.
     pub attachment_reminder: bool,
+    /// New messages, replies and forwards open in a window of their own rather than in the
+    /// main window (desktop app). Off unless turned on.
+    pub compose_in_window: bool,
     /// New-mail notifications play a sound.
     pub notify_sound: bool,
     /// The first screen's hello has played (it plays once, ever).
@@ -164,6 +187,20 @@ pub struct Settings {
     /// S/MIME certificate: by account id, only those that chose it. Read and change it
     /// through `smime_of` and `set_smime_of`.
     pub smime: std::collections::HashMap<String, crate::smime::Protection>,
+    /// The same with its OpenPGP key: by account id, only those that chose it. Read and
+    /// change it through `openpgp_of` and `set_openpgp_of`. An account with both uses
+    /// OpenPGP's when it asks for anything (`protection_of`).
+    pub openpgp: std::collections::HashMap<String, crate::protection::Protection>,
+    /// Which standard an account with both an S/MIME certificate and an OpenPGP key chose,
+    /// kept even while neither asks for anything: by account id, only those that chose.
+    /// Read and change it through `scheme_of` and `set_scheme_of`.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub scheme: std::collections::HashMap<String, crate::protection::Scheme>,
+    /// "Always Bcc": addresses every message an account sends gets as Bcc, its aliases'
+    /// too, by account id, only accounts with some. Read and change it through
+    /// `always_bcc_of` and `set_always_bcc_of`. An older version passes over the field.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub always_bcc: std::collections::HashMap<String, Vec<String>>,
     /// Where sender pictures come from, in the order they are asked (`avatars::Source`), each
     /// on or off. Always whole (`avatars::normalize`): read it as is, change it through
     /// `set_avatar_sources`.
@@ -188,6 +225,10 @@ pub struct Settings {
     /// then label id, a `#rrggbb` (`label_colors`). Read and change them through
     /// `label_color` and `set_label_color`.
     pub label_colors: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// Colours picked for people's avatars where no picture shows (their initials): by
+    /// address in lower case, one of `label_colors::PALETTE`. The user's own addresses too.
+    /// Read and change them through `avatar_color` and `set_avatar_color`.
+    pub avatar_colors: std::collections::HashMap<String, String>,
 }
 
 /// One source of sender pictures, as kept: its id (`avatars::Source::id`) and whether it is
@@ -331,6 +372,19 @@ impl PictureSize {
             Self::Large => 96,
         }
     }
+}
+
+/// How an account's inbox is divided (`listing::split_mailboxes`). Gmail's are its own
+/// categories; another account's are sorted on this device (`sorting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CategoryStyle {
+    /// The inbox alone.
+    Off,
+    /// People, Notifications and Newsletters.
+    Categories,
+    /// Important and Other. Saved as "importantother".
+    ImportantOther,
 }
 
 /// Which new mail notifies.
@@ -565,6 +619,10 @@ pub struct AccountRef {
     /// the first Space. Set with `Settings::set_account_space`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// The folders it uses for Archive, Trash, Spam, Sent and Drafts in place of those its
+    /// server marks (`Mailboxes`). Set with `Mailboxes::set`.
+    #[serde(default, skip_serializing_if = "Mailboxes::is_empty")]
+    pub mailboxes: Mailboxes,
 }
 
 /// A named group of accounts (`Settings::spaces`). A scope, not a partition: each account
@@ -614,6 +672,89 @@ pub(crate) fn space_name(name: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// The folders an account uses for its Archive, Trash, Spam, Sent and Drafts in place of
+/// those its server marks for them (`AccountRef::mailboxes`): each one of its folders by
+/// its label id while that folder is an ordinary label (`mail::Client::role_folders`), or
+/// `None` for the server's own. A folder that is not there (any more) leaves the server's
+/// own in its place. Gmail takes only Archive: a label that Done adds as it takes mail out
+/// of the inbox; its Trash, Spam, Sent and Drafts are Gmail's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mailboxes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spam: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafts: Option<String>,
+}
+
+impl Mailboxes {
+    /// The roles that can be given another folder, in the order Settings lists them.
+    pub const ROLES: [crate::mail::Role; 5] = [
+        crate::mail::Role::Archive,
+        crate::mail::Role::Trash,
+        crate::mail::Role::Spam,
+        crate::mail::Role::Sent,
+        crate::mail::Role::Drafts,
+    ];
+
+    pub fn is_empty(&self) -> bool {
+        Self::ROLES.iter().all(|role| self.get(*role).is_none())
+    }
+
+    /// The folder chosen for `role`; `None` for the server's own (always for the inbox).
+    pub fn get(&self, role: crate::mail::Role) -> Option<&str> {
+        self.slot(role).and_then(|slot| slot.as_deref())
+    }
+
+    /// Chooses `label` (a label id) for `role`, or the server's own with `None`. A folder
+    /// chosen for another role is taken off it: one folder does one job.
+    pub fn set(&mut self, role: crate::mail::Role, label: Option<&str>) {
+        let label = label.map(str::trim).filter(|l| !l.is_empty());
+        if let Some(label) = label {
+            for other in Self::ROLES {
+                if let Some(slot) = self.slot_mut(other)
+                    && slot.as_deref() == Some(label)
+                {
+                    *slot = None;
+                }
+            }
+        }
+        if let Some(slot) = self.slot_mut(role) {
+            *slot = label.map(str::to_string);
+        }
+    }
+
+    fn slot(&self, role: crate::mail::Role) -> Option<&Option<String>> {
+        use crate::mail::Role as R;
+        match role {
+            R::Archive => Some(&self.archive),
+            R::Trash => Some(&self.trash),
+            R::Spam => Some(&self.spam),
+            R::Sent => Some(&self.sent),
+            R::Drafts => Some(&self.drafts),
+            R::Inbox => None,
+        }
+    }
+
+    fn slot_mut(&mut self, role: crate::mail::Role) -> Option<&mut Option<String>> {
+        use crate::mail::Role as R;
+        match role {
+            R::Archive => Some(&mut self.archive),
+            R::Trash => Some(&mut self.trash),
+            R::Spam => Some(&mut self.spam),
+            R::Sent => Some(&mut self.sent),
+            R::Drafts => Some(&mut self.drafts),
+            R::Inbox => None,
+        }
+    }
 }
 
 /// A shared mailbox a Microsoft account opens beside its own (`AccountRef::shared_mailboxes`).
@@ -1154,6 +1295,9 @@ impl Default for Settings {
             notifications: true,
             muted_accounts: Default::default(),
             off_accounts: Default::default(),
+            inbox_categories: Default::default(),
+            important_only: Default::default(),
+            sort_on_gmail: Default::default(),
             original_view: true,
             load_images: true,
             reader_images: true,
@@ -1168,6 +1312,7 @@ impl Default for Settings {
             spaces: Vec::new(),
             active_space: String::new(),
             muted_spaces: Default::default(),
+            unbadged_spaces: Default::default(),
             collapsed: Vec::new(),
             sidebar_order: Default::default(),
             sidebar_hidden: Vec::new(),
@@ -1182,11 +1327,13 @@ impl Default for Settings {
             recent_searches: Vec::new(),
             mark_read: MarkRead::Open,
             space_next_unread: false,
+            attachments_above: false,
             check_every: 30,
             undo_send: 6,
             quote_replies: true,
             done_after_answer: false,
             attachment_reminder: true,
+            compose_in_window: false,
             notify_sound: true,
             welcomed: false,
             dock_badge: true,
@@ -1201,12 +1348,16 @@ impl Default for Settings {
             keep_mail: crate::mailstore::Window::default(),
             keep_mail_for: Default::default(),
             smime: Default::default(),
+            openpgp: Default::default(),
+            scheme: Default::default(),
+            always_bcc: Default::default(),
             avatar_sources: crate::avatars::normalize(&[]),
             notification_pictures: true,
             notification_actions: vec![NotificationAction::Archive, NotificationAction::MarkRead],
             row_buttons: vec![RowButton::Done, RowButton::Snooze, RowButton::Remind],
             secure_dns: true,
             label_colors: Default::default(),
+            avatar_colors: Default::default(),
         }
     }
 }
@@ -1246,6 +1397,17 @@ impl Settings {
         self.notifications
             && !self.muted_accounts.contains(id)
             && !(self.spaces_on() && self.muted_spaces.contains(self.space_of(id)))
+    }
+
+    /// Whether the account's Space lets its unread count on the app's badge: not when the
+    /// Space is muted or kept off the badge (`hide_space_from_badge`). The account's own
+    /// mute is the app's to weigh.
+    pub fn badges_account(&self, id: &str) -> bool {
+        if !self.spaces_on() {
+            return true;
+        }
+        let space = self.space_of(id);
+        !self.muted_spaces.contains(space) && !self.unbadged_spaces.contains(space)
     }
 
     /// Shows `action` on new-mail notifications, or not, keeping `NotificationAction::ALL`'s
@@ -1343,6 +1505,42 @@ impl Settings {
     /// check, list, count, notify about and send from.
     pub fn on_accounts(&self) -> impl Iterator<Item = &AccountRef> {
         self.accounts.iter().filter(|a| !self.is_off(&a.id))
+    }
+
+    /// The account's inbox categories (`inbox_categories`): by default Gmail's own, and
+    /// none for an account that would have them sorted on this device.
+    pub fn categories(&self, account: &AccountRef) -> CategoryStyle {
+        self.inbox_categories
+            .get(&account.id)
+            .copied()
+            .unwrap_or(match account.kind() {
+                crate::accounts::Kind::Gmail => CategoryStyle::Categories,
+                _ => CategoryStyle::Off,
+            })
+    }
+
+    /// Which of the account's inbox mail notifies (`notifying::important`): with
+    /// `important_only`, its categories' important ones; otherwise all of it (`Off`).
+    pub fn notifies_only(&self, account: &AccountRef) -> CategoryStyle {
+        if self.important_only.contains(&account.id) {
+            self.categories(account)
+        } else {
+            CategoryStyle::Off
+        }
+    }
+
+    /// Whether the account's inbox is divided into categories (`categories`).
+    pub fn has_split(&self, account: &AccountRef) -> bool {
+        self.categories(account) != CategoryStyle::Off
+    }
+
+    /// Whether the account's connection sorts its inbox (`mail::Provider::sort_inbox`):
+    /// with its categories on and, on Gmail, only once that was turned on
+    /// (`sort_on_gmail`).
+    pub fn sorts_inbox(&self, account: &AccountRef) -> bool {
+        self.has_split(account)
+            && (account.kind() != crate::accounts::Kind::Gmail
+                || self.sort_on_gmail.contains(&account.id))
     }
 
     /// Whether the account was turned off (`accounts::turn_off`).
@@ -1470,6 +1668,7 @@ impl Settings {
                 color: None,
             });
             self.muted_spaces.clear();
+            self.unbadged_spaces.clear();
         }
         self.pin_spaces();
         let id = self.new_space_id();
@@ -1515,6 +1714,7 @@ impl Settings {
         self.pin_spaces();
         self.spaces.retain(|s| s.id != id);
         self.muted_spaces.remove(id);
+        self.unbadged_spaces.remove(id);
         if self.spaces.len() < 2 {
             self.clear_spaces();
             return true;
@@ -1536,6 +1736,7 @@ impl Settings {
         self.spaces.clear();
         self.active_space.clear();
         self.muted_spaces.clear();
+        self.unbadged_spaces.clear();
         for account in &mut self.accounts {
             account.space = None;
         }
@@ -1586,6 +1787,19 @@ impl Settings {
         }
     }
 
+    /// Keeps a Space's accounts' unread off the app's badge, or counts it again; nothing
+    /// when it is not one. Its new mail still notifies.
+    pub fn hide_space_from_badge(&mut self, id: &str, hidden: bool) {
+        if self.space(id).is_none() {
+            return;
+        }
+        if hidden {
+            self.unbadged_spaces.insert(id.to_string());
+        } else {
+            self.unbadged_spaces.remove(id);
+        }
+    }
+
     /// The account new mail is from in the Space shown: the default account when it is in
     /// it, else the Space's first account that is on.
     pub fn space_default_account(&self) -> Option<&AccountRef> {
@@ -1597,7 +1811,7 @@ impl Settings {
     }
 
     /// Keeps the Spaces to what is consistent: each id once, accounts' Spaces, the one shown
-    /// and the muted ones among them, and no Spaces at all with fewer than two.
+    /// and the muted and unbadged ones among them, and no Spaces at all with fewer than two.
     pub(crate) fn migrate_spaces(&mut self) {
         let mut seen = std::collections::BTreeSet::new();
         self.spaces.retain(|s| seen.insert(s.id.clone()));
@@ -1616,6 +1830,7 @@ impl Settings {
             self.active_space.clear();
         }
         self.muted_spaces.retain(|s| ids.contains(s));
+        self.unbadged_spaces.retain(|s| ids.contains(s));
     }
 }
 
@@ -1876,6 +2091,29 @@ impl Settings {
         self.set_label_color(account, to, Some(&color))
     }
 
+    /// The colour picked for the avatar of `address` (any case), if one was.
+    pub fn avatar_color(&self, address: &str) -> Option<&str> {
+        self.avatar_colors
+            .get(&address.trim().to_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Keeps a colour for the avatar of `address`: one of `label_colors::PALETTE`. None, or
+    /// anything else, forgets it. Returns whether anything changed.
+    pub fn set_avatar_color(&mut self, address: &str, color: Option<&str>) -> bool {
+        let address = address.trim().to_lowercase();
+        if address.is_empty() {
+            return false;
+        }
+        let color = color
+            .and_then(crate::label_colors::normalize)
+            .filter(|c| crate::label_colors::PALETTE.iter().any(|(_, p)| p == c));
+        match color {
+            Some(color) => self.avatar_colors.insert(address, color.clone()) != Some(color),
+            None => self.avatar_colors.remove(&address).is_some(),
+        }
+    }
+
     /// How long `account`'s mail is kept on the device: its own choice, else `keep_mail`.
     pub fn keep_mail_of(&self, account: &str) -> crate::mailstore::Window {
         self.keep_mail_for
@@ -1903,6 +2141,102 @@ impl Settings {
             self.smime.remove(account);
         }
         before != protection
+    }
+
+    /// The addresses every message `account` sends gets as Bcc (`always_bcc`): none unless
+    /// chosen.
+    pub fn always_bcc_of(&self, account: &str) -> &[String] {
+        self.always_bcc.get(account).map_or(&[], Vec::as_slice)
+    }
+
+    /// Chooses the addresses every message `account` sends gets as Bcc: each trimmed, kept
+    /// only when it is an address (`mail::is_address`) and once, case aside, in the order
+    /// given. None leaves the account out. Returns whether it changed.
+    pub fn set_always_bcc_of(&mut self, account: &str, addresses: &[String]) -> bool {
+        let mut kept: Vec<String> = Vec::new();
+        for address in addresses.iter().map(|a| a.trim()) {
+            if crate::mail::is_address(address)
+                && !kept.iter().any(|k| k.eq_ignore_ascii_case(address))
+            {
+                kept.push(address.to_string());
+            }
+        }
+        if kept.as_slice() == self.always_bcc_of(account) {
+            return false;
+        }
+        if kept.is_empty() {
+            self.always_bcc.remove(account);
+        } else {
+            self.always_bcc.insert(account.to_string(), kept);
+        }
+        true
+    }
+
+    /// What new mail from `account` asks for by default with OpenPGP (`openpgp`): nothing
+    /// unless chosen. Its `scheme` is always OpenPGP.
+    pub fn openpgp_of(&self, account: &str) -> crate::protection::Protection {
+        crate::protection::Protection {
+            scheme: crate::protection::Scheme::OpenPgp,
+            ..self.openpgp.get(account).copied().unwrap_or_default()
+        }
+    }
+
+    /// Chooses what new mail from `account` asks for with OpenPGP. Returns whether it
+    /// changed.
+    pub fn set_openpgp_of(
+        &mut self,
+        account: &str,
+        protection: crate::protection::Protection,
+    ) -> bool {
+        let before = self.openpgp_of(account);
+        let protection = crate::protection::Protection {
+            scheme: crate::protection::Scheme::OpenPgp,
+            ..protection
+        };
+        if protection.any() {
+            self.openpgp.insert(account.to_string(), protection);
+        } else {
+            self.openpgp.remove(account);
+        }
+        before != protection
+    }
+
+    /// The standard `account` chose (`scheme`), if it chose one.
+    pub fn scheme_of(&self, account: &str) -> Option<crate::protection::Scheme> {
+        self.scheme.get(account).copied()
+    }
+
+    /// Chooses the standard `account` uses (`None`: no choice, the entry goes). Returns
+    /// whether it changed.
+    pub fn set_scheme_of(
+        &mut self,
+        account: &str,
+        scheme: Option<crate::protection::Scheme>,
+    ) -> bool {
+        let before = self.scheme_of(account);
+        match scheme {
+            Some(scheme) => self.scheme.insert(account.to_string(), scheme),
+            None => self.scheme.remove(account),
+        };
+        before != scheme
+    }
+
+    /// What new mail from `account` asks for by default: in the standard it chose
+    /// (`scheme_of`), even when that asks for nothing; without a choice, OpenPGP's when it
+    /// asks for anything, else S/MIME's.
+    pub fn protection_of(&self, account: &str) -> crate::protection::Protection {
+        match self.scheme_of(account) {
+            Some(crate::protection::Scheme::OpenPgp) => self.openpgp_of(account),
+            Some(crate::protection::Scheme::Smime) => self.smime_of(account),
+            None => {
+                let openpgp = self.openpgp_of(account);
+                if openpgp.any() {
+                    openpgp
+                } else {
+                    self.smime_of(account)
+                }
+            }
+        }
     }
 
     /// Forgets the label colours of an account that was removed.
@@ -2222,6 +2556,7 @@ mod tests {
         let account = |id: &str| AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -2239,8 +2574,137 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_gmail_account_is_sorted_only_once_turned_on() {
+        let account = |json: &str| serde_json::from_str::<AccountRef>(json).unwrap();
+        let gmail = account(r#"{"id":"a","email":"me@example.com"}"#);
+        let mut settings = Settings {
+            accounts: vec![gmail.clone()],
+            ..Settings::default()
+        };
+        assert!(settings.has_split(&gmail) && !settings.sorts_inbox(&gmail));
+        settings.sort_on_gmail.insert("a".into());
+        assert!(settings.sorts_inbox(&gmail));
+        settings
+            .inbox_categories
+            .insert("a".into(), CategoryStyle::Off);
+        assert!(!settings.sorts_inbox(&gmail), "its categories are off");
+        crate::accounts::remove(&mut settings, "a");
+        assert!(settings.sort_on_gmail.is_empty(), "forgotten with it");
+    }
+
+    #[test]
+    fn important_only_follows_each_accounts_categories() {
+        let mut settings = three();
+        settings.important_only.insert("a".into());
+        settings.important_only.insert("b".into());
+        settings
+            .inbox_categories
+            .insert("b".into(), CategoryStyle::Off);
+        let only: Vec<CategoryStyle> = settings
+            .accounts
+            .iter()
+            .map(|a| settings.notifies_only(a))
+            .collect();
+        assert_eq!(
+            only,
+            [
+                CategoryStyle::Categories,
+                CategoryStyle::Off,
+                CategoryStyle::Off
+            ],
+            "categories off, or the switch off: the whole inbox"
+        );
+    }
+
     fn ids<'a>(accounts: impl Iterator<Item = &'a AccountRef>) -> Vec<&'a str> {
         accounts.map(|a| a.id.as_str()).collect()
+    }
+
+    #[test]
+    fn openpgp_defaults_are_kept_apart_from_s_mime_and_win_when_on() {
+        use crate::protection::{Protection, Scheme};
+        let mut settings = three();
+        let sign = Protection {
+            sign: true,
+            ..Protection::default()
+        };
+        assert!(!settings.openpgp_of("a").any());
+        assert_eq!(settings.openpgp_of("a").scheme, Scheme::OpenPgp);
+        assert!(settings.set_smime_of("a", sign));
+        assert_eq!(settings.protection_of("a"), sign);
+        // Chosen without its scheme: stored as OpenPGP's all the same.
+        assert!(settings.set_openpgp_of("a", sign));
+        let openpgp = Protection {
+            scheme: Scheme::OpenPgp,
+            ..sign
+        };
+        assert_eq!(settings.openpgp_of("a"), openpgp);
+        assert_eq!(settings.openpgp["a"], openpgp);
+        assert_eq!(settings.protection_of("a"), openpgp);
+        assert_eq!(settings.smime_of("a"), sign);
+        assert!(!settings.set_openpgp_of("a", openpgp));
+        // Nothing asked: the entry goes.
+        assert!(settings.set_openpgp_of("a", Protection::default()));
+        assert!(settings.openpgp.is_empty());
+        assert_eq!(settings.protection_of("a"), sign);
+        // Settings kept before read with none.
+        let json = serde_json::to_value(three()).unwrap();
+        let mut older = json.as_object().unwrap().clone();
+        older.remove("openpgp");
+        let read: Settings = serde_json::from_value(older.into()).unwrap();
+        assert!(read.openpgp.is_empty());
+    }
+
+    #[test]
+    fn a_chosen_scheme_is_kept_and_wins_over_openpgp_being_on() {
+        use crate::protection::{Protection, Scheme};
+        let mut settings = three();
+        let sign = Protection {
+            sign: true,
+            ..Protection::default()
+        };
+        assert_eq!(settings.scheme_of("a"), None);
+        assert!(!settings.set_scheme_of("a", None));
+        settings.set_smime_of("a", sign);
+        settings.set_openpgp_of("a", sign);
+        // No choice: OpenPGP's when it asks for anything.
+        assert_eq!(settings.protection_of("a").scheme, Scheme::OpenPgp);
+        // S/MIME chosen: its defaults, though OpenPGP's ask for something.
+        assert!(settings.set_scheme_of("a", Some(Scheme::Smime)));
+        assert!(!settings.set_scheme_of("a", Some(Scheme::Smime)));
+        assert_eq!(settings.protection_of("a"), sign);
+        // OpenPGP chosen, asking for nothing: still OpenPGP's.
+        settings.set_openpgp_of("a", Protection::default());
+        assert!(settings.set_scheme_of("a", Some(Scheme::OpenPgp)));
+        assert_eq!(
+            settings.protection_of("a"),
+            Protection {
+                scheme: Scheme::OpenPgp,
+                ..Protection::default()
+            }
+        );
+        // Kept as it was chosen.
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["scheme"]["a"], "openpgp");
+        let read: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(read.scheme_of("a"), Some(Scheme::OpenPgp));
+        // No choice: the entry goes, and the field is not written at all.
+        assert!(settings.set_scheme_of("a", None));
+        assert!(settings.scheme.is_empty());
+        assert_eq!(settings.protection_of("a"), sign);
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("scheme")
+                .is_none()
+        );
+        // Settings kept before read with none.
+        let json = serde_json::to_value(three()).unwrap();
+        let mut older = json.as_object().unwrap().clone();
+        older.remove("scheme");
+        let read: Settings = serde_json::from_value(older.into()).unwrap();
+        assert!(read.scheme.is_empty());
     }
 
     #[test]
@@ -2345,6 +2809,7 @@ mod tests {
         settings.set_account_space("c", &side);
         settings.switch_space(&work);
         settings.mute_space(&work, true);
+        settings.hide_space_from_badge(&work, true);
         // Removing the first: what had no Space of its own stays with the accounts' new first.
         assert!(settings.remove_space(&personal));
         assert_eq!(settings.space_of("a"), work);
@@ -2355,6 +2820,7 @@ mod tests {
         assert!(settings.spaces.is_empty());
         assert!(settings.active_space.is_empty());
         assert!(settings.muted_spaces.is_empty());
+        assert!(settings.unbadged_spaces.is_empty());
         assert!(settings.accounts.iter().all(|a| a.space.is_none()));
         assert_eq!(ids(settings.space_accounts()), ["a", "b", "c"]);
         assert!(!settings.remove_space(&side));
@@ -2369,10 +2835,12 @@ mod tests {
         settings.set_account_space("c", &side);
         settings.switch_space(&side);
         settings.mute_space(&side, true);
+        settings.hide_space_from_badge(&side, true);
         assert!(settings.remove_space(&side));
         assert_eq!(settings.active_space, personal);
         assert_eq!(settings.accounts[2].space.as_deref(), Some(&*personal));
         assert!(settings.muted_spaces.is_empty());
+        assert!(settings.unbadged_spaces.is_empty());
         assert_eq!(ids(settings.accounts_in_space(&work)), Vec::<&str>::new());
     }
 
@@ -2440,11 +2908,47 @@ mod tests {
     }
 
     #[test]
+    fn a_space_off_the_badge_still_notifies_and_a_muted_one_is_off_it_too() {
+        let mut settings = three();
+        assert!(
+            settings.badges_account("a"),
+            "no Spaces: every account counts"
+        );
+        let work = settings.add_space("Personal", "Work", None, None);
+        settings.set_account_space("b", &work);
+        assert!(settings.badges_account("a") && settings.badges_account("b"));
+        settings.hide_space_from_badge(&work, true);
+        assert!(settings.badges_account("a"));
+        assert!(!settings.badges_account("b"));
+        assert!(
+            settings.notifies_account("b"),
+            "its new mail still notifies"
+        );
+        let back = from_file(&to_file(&settings).unwrap()).unwrap();
+        assert!(!back.badges_account("b"));
+        settings.hide_space_from_badge(&work, false);
+        assert!(settings.badges_account("b"));
+        settings.mute_space(&work, true);
+        assert!(
+            !settings.badges_account("b"),
+            "a muted Space is off the badge"
+        );
+        settings.hide_space_from_badge("gone", true);
+        assert!(settings.unbadged_spaces.is_empty());
+    }
+
+    #[test]
     fn spaces_survive_saving_and_a_file_without_them_is_as_before() {
         let settings = three();
         let file = to_file(&settings).unwrap();
         let text = String::from_utf8_lossy(&file);
-        for key in ["spaces", "active_space", "muted_spaces", "\"space\""] {
+        for key in [
+            "spaces",
+            "active_space",
+            "muted_spaces",
+            "unbadged_spaces",
+            "\"space\"",
+        ] {
             assert!(!text.contains(key), "{key}");
         }
         // A file from before Spaces loads with none.
@@ -2457,11 +2961,13 @@ mod tests {
         settings.set_account_space("c", &work);
         settings.switch_space(&work);
         settings.mute_space(&work, true);
+        settings.hide_space_from_badge(&work, true);
         let mut back = from_file(&to_file(&settings).unwrap()).unwrap();
         back.migrate();
         assert_eq!(back.spaces, settings.spaces);
         assert_eq!(back.active_space, work);
         assert_eq!(back.muted_spaces, settings.muted_spaces);
+        assert_eq!(back.unbadged_spaces, settings.unbadged_spaces);
         assert_eq!(back.accounts, settings.accounts);
     }
 
@@ -2472,19 +2978,22 @@ mod tests {
         settings.accounts[1].space = Some("gone".into());
         settings.active_space = "gone".into();
         settings.muted_spaces = [work.clone(), "gone".into()].into();
+        settings.unbadged_spaces = [work.clone(), "gone".into()].into();
         let twin = settings.spaces[1].clone();
         settings.spaces.push(twin);
         settings.migrate();
         assert_eq!(settings.spaces.len(), 2);
         assert_eq!(settings.accounts[1].space, None);
         assert!(settings.active_space.is_empty());
-        assert_eq!(settings.muted_spaces, [work].into());
+        assert_eq!(settings.muted_spaces, [work.clone()].into());
+        assert_eq!(settings.unbadged_spaces, [work].into());
 
         // One Space alone is none (a file edited by hand, or an older version's removal).
         settings.spaces.truncate(1);
         settings.migrate();
         assert!(settings.spaces.is_empty());
         assert!(settings.muted_spaces.is_empty());
+        assert!(settings.unbadged_spaces.is_empty());
         assert!(settings.accounts.iter().all(|a| a.space.is_none()));
     }
 
@@ -2522,6 +3031,26 @@ mod tests {
         // Kept before label colours: none.
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.label_colors.is_empty());
+    }
+
+    #[test]
+    fn an_avatar_colour_is_kept_by_address_in_any_case_and_only_from_the_palette() {
+        let mut settings = Settings::default();
+        assert!(settings.set_avatar_color(" Brother@Example.com ", Some("#4A86E8")));
+        assert!(!settings.set_avatar_color("brother@example.com", Some("#4a86e8")));
+        assert_eq!(
+            settings.avatar_color("BROTHER@example.com"),
+            Some("#4a86e8")
+        );
+        assert_eq!(settings.avatar_color("someone@example.com"), None);
+        // Not one of the palette's: nothing kept, and what was kept goes.
+        assert!(!settings.set_avatar_color("other@example.com", Some("#123456")));
+        assert!(settings.set_avatar_color("brother@example.com", Some("blue")));
+        assert!(settings.avatar_colors.is_empty());
+        assert!(!settings.set_avatar_color("", Some("#4a86e8")));
+        // Kept before avatar colours: none.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.avatar_colors.is_empty());
     }
 
     #[test]
@@ -2645,6 +3174,18 @@ mod tests {
     }
 
     #[test]
+    fn a_window_from_a_newer_version_keeps_the_rest_of_the_settings() {
+        use crate::mailstore::Window;
+        let file = br#"{"keep_mail": "TenYears",
+            "keep_mail_for": {"a": "OneWeek", "b": "TenYears"}, "undo_send": 7}"#;
+        let settings = from_file(file).unwrap();
+        assert_eq!(settings.undo_send, 7);
+        assert_eq!(settings.keep_mail, Window::OneYear);
+        assert_eq!(settings.keep_mail_of("a"), Window::OneWeek);
+        assert_eq!(settings.keep_mail_of("b"), Window::OneYear);
+    }
+
+    #[test]
     fn mail_is_kept_a_year_unless_chosen() {
         let kept_before: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(kept_before.keep_mail, crate::mailstore::Window::OneYear);
@@ -2688,6 +3229,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn always_bcc_keeps_each_address_once_and_drops_the_rest() {
+        let mut settings = Settings::default();
+        assert!(settings.always_bcc_of("a").is_empty());
+        let typed = [
+            " crm@example.com ".to_string(),
+            "not an address".to_string(),
+            "CRM@example.com".to_string(),
+            "me@example.org".to_string(),
+        ];
+        assert!(settings.set_always_bcc_of("a", &typed));
+        assert_eq!(
+            settings.always_bcc_of("a"),
+            ["crm@example.com", "me@example.org"]
+        );
+        // The same again changes nothing; another account has its own.
+        assert!(!settings.set_always_bcc_of("a", &typed));
+        assert!(settings.always_bcc_of("b").is_empty());
+        // Kept across a save, and gone from the file once emptied.
+        let saved = serde_json::to_string(&settings).unwrap();
+        let read: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            read.always_bcc_of("a"),
+            ["crm@example.com", "me@example.org"]
+        );
+        assert!(settings.set_always_bcc_of("a", &[]));
+        assert!(settings.always_bcc.is_empty());
+        assert!(
+            !serde_json::to_string(&settings)
+                .unwrap()
+                .contains("always_bcc")
+        );
+    }
 
     #[test]
     fn an_account_is_listed_by_its_nickname_else_its_address() {
@@ -2915,6 +3490,10 @@ mod tests {
         assert!(settings.reader_images);
         // Space moves on to the next unread conversation only when asked to.
         assert!(!settings.space_next_unread);
+        // Attachments show under a message's text until asked to show above it.
+        assert!(!settings.attachments_above);
+        // The composer opens in the main window until asked to open in its own.
+        assert!(!settings.compose_in_window);
         // The sidebar starts docked until it has been put in auto-hide.
         assert!(!settings.sidebar_auto_hide);
         let hidden: Settings = serde_json::from_str(r#"{"sidebar_auto_hide":true}"#).unwrap();
@@ -2946,6 +3525,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: String::new(),
@@ -2960,6 +3540,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: "bbbbbbbbbbbb".into(),
@@ -3153,6 +3734,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: "g".into(),
@@ -3671,6 +4253,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -3832,5 +4415,30 @@ mod tests {
         let migrated = signature.html.clone();
         settings.migrate();
         assert_eq!(settings.signatures[0].html, migrated);
+    }
+
+    #[test]
+    fn a_folder_does_one_job_and_the_inbox_is_the_servers() {
+        use crate::mail::Role;
+        let mut chosen = Mailboxes::default();
+        assert!(chosen.is_empty());
+        chosen.set(Role::Archive, Some("fab"));
+        chosen.set(Role::Trash, Some("fab"));
+        assert_eq!(
+            (chosen.get(Role::Archive), chosen.get(Role::Trash)),
+            (None, Some("fab"))
+        );
+        chosen.set(Role::Inbox, Some("fcd"));
+        assert_eq!(chosen.get(Role::Inbox), None);
+        chosen.set(Role::Trash, Some(" "));
+        assert!(chosen.is_empty());
+        // Nothing chosen leaves nothing in the file.
+        let account: AccountRef =
+            serde_json::from_value(serde_json::json!({"id": "a", "email": "a@b.c"})).unwrap();
+        assert!(
+            !serde_json::to_string(&account)
+                .unwrap()
+                .contains("mailboxes")
+        );
     }
 }

@@ -34,8 +34,10 @@ One SQLite database per account, encrypted with SQLCipher:
 
 - Signing out (`store::wipe`) removes the folder, so the database goes with it, and the
   Keychain entry that protects both goes too.
-- A new Keychain key (`key_for` removes the folder when it makes one) can never meet a
-  database written with the old one.
+- A new Keychain key (made when there is none, or what is there is no key) never meets
+  files written with the old one: `key_for` sets the folder aside first, as
+  `<folder>.set-aside`, for the old key should it come back (messages waiting to send are
+  among it), and the account starts afresh. Signing out removes the set-aside folder too.
 - `paths::set` (iOS) moves it with the rest. Tests use `Store::temp()`: a temporary
   folder, a fixed key, never the Keychain or `~/Library`.
 
@@ -64,14 +66,19 @@ file of the folder while a database may be open. Clearing kept mail
   tokens and sync points. `PRAGMA temp_store = MEMORY` keeps temporary tables off disk.
 - Files are created with mode 0600 in a 0700 folder.
 - A database that does not open with its key (tampered with, or a key that changed) is
-  removed and started fresh: it is a copy of the server, never the only one.
+  removed and started fresh: it is a copy of the server, never the only one. Any other
+  error opening it (busy, locked, a full disk, no access) leaves the files in place for
+  the next try, and a file another connection holds is waited for (5 s) before the first
+  read.
 
 ## Threads and connections
 
 - **One writer thread per database** (`nimbra-mail-db`), as `store.rs` has one writer: it
   owns the only write connection, runs each write in one transaction, in the order handed
   over. `write` waits for its answer (background threads); `write_soon` returns at once
-  (any thread, the main thread included).
+  (any thread, the main thread included). Label changes (`relabel_soon`) waiting one behind
+  the other share a transaction, up to 50: a selection archived is written at once, not a
+  commit for each. If one fails, all of them are rolled back and each is made on its own.
 - **Reads** use a small pool of read connections (WAL lets them run beside the writer).
   A read waits for the writes handed over before it, so a page read after a sync sees it.
   Reads are blocking: never on the main thread.
@@ -105,7 +112,9 @@ CREATE TABLE threads (
   labels         TEXT NOT NULL,            -- JSON: every label of any message
   message_labels TEXT NOT NULL,            -- JSON: each message's labels (View::takes)
   senders        TEXT NOT NULL,            -- JSON: bare sender addresses (blocking)
-  fetched_ms     INTEGER NOT NULL
+  fetched_ms     INTEGER NOT NULL,
+  decrypted      TEXT                      -- JSON: the Subject and preview its encrypted
+                                           --   messages gave once read, for the list
 );
 CREATE INDEX threads_time ON threads (timestamp_ms DESC);
 
@@ -339,8 +348,10 @@ answered "too many requests". `quota.rs` keeps the limit on this side:
 
 ## Retention and disk use
 
-**The window** (`Window`, the setting "Keep mail on this Mac for"): `ThreeMonths`,
-`SixMonths`, `OneYear` (the default), `TwoYears`, `FiveYears`, `Everything`.
+**The window** (`Window`, the setting "Keep mail on this Mac for"): `OneWeek`,
+`OneMonth` (30 days), `ThreeMonths`, `SixMonths`, `OneYear` (the default), `TwoYears`,
+`FiveYears`, `Everything`. A name it does not know (a newer version's) reads as the
+default, so a settings file, backup or store written by a newer version still opens.
 `MailStore::window()` and `set_window(window)` read and change it. It is kept in the
 database. `Window::ALL` lists the choices in order for the Settings row. Each account
 has its own (`Settings::keep_mail_of`): the one chosen for it, else `Settings::keep_mail`.
@@ -389,7 +400,7 @@ let db: Arc<MailStore> = MailStore::for_store(&store)?;
 // Paging, store first. `cursor` is None for the first page, then the last page.cursor.
 // Network only past what is kept (and for the first listing of a mailbox).
 let page: Page = mailstore::page(&*client, &db, view, label_id, cursor, 50)?;
-//   page.rows: Vec<Row> (with their messages when kept), page.cursor: Option<String>,
+//   page.rows: Vec<Row> (without their messages, kept or not), page.cursor: Option<String>,
 //   page.more: bool, page.fetched: bool (the server was asked)
 let kept: StoredPage = db.page(view, label_id, cursor, 50)?;   // the store only
 //   kept.rows, kept.cursor, kept.at_edge (paging on asks the server), kept.end
@@ -402,7 +413,9 @@ let synced: Synced = mailstore::sync(&*client, &db, &count_ids)?;
 // Threads. Disk.
 db.keep_thread(thread_id, messages)?;      // after Provider::thread; false if not kept
 db.keep_content(&row)?;                    // a loaded Row as the app holds it
-let row: Option<Row> = db.thread(thread_id)?;
+let row: Option<Row> = db.thread(thread_id)?;                // with its messages when kept
+let row: Option<Row> = db.thread_listed(&listed)?;           // the same, of a page's row: in
+                                                             // Trash, its messages there only
 let thread: Option<String> = db.find_message("<id@host>")?;   // a link's email (docs/links.md)
 db.relabel(thread_id, &["STARRED"], &["INBOX"])?;   // a change the app just made
 db.relabel_soon(thread_id, add, remove);   // the same without waiting, in order (main thread)

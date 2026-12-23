@@ -35,23 +35,24 @@ pub const MOST_CHANGES: usize = 40;
 /// A thread's messages, shared between the copies of its row (the list, the cache of each
 /// mailbox, what is being saved) instead of copied for each. Changed in place only where no
 /// other copy has it; stored as the value itself.
+/// Also for text (`Shared<str>`, a row's HTML), read as a `&str`.
 #[derive(Default, Debug, PartialEq)]
-pub struct Shared<T>(Arc<T>);
+pub struct Shared<T: ?Sized>(Arc<T>);
 
-impl<T> Shared<T> {
+impl<T: ?Sized> Shared<T> {
     /// Where the value is, to tell copies that share it apart from ones that do not.
     pub fn as_ptr(&self) -> *const T {
         Arc::as_ptr(&self.0)
     }
 }
 
-impl<T> Clone for Shared<T> {
+impl<T: ?Sized> Clone for Shared<T> {
     fn clone(&self) -> Self {
         Shared(self.0.clone())
     }
 }
 
-impl<T> Deref for Shared<T> {
+impl<T: ?Sized> Deref for Shared<T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.0
@@ -70,6 +71,24 @@ impl<T> From<T> for Shared<T> {
     }
 }
 
+impl From<String> for Shared<str> {
+    fn from(value: String) -> Self {
+        Shared(Arc::from(value))
+    }
+}
+
+impl From<&str> for Shared<str> {
+    fn from(value: &str) -> Self {
+        Shared(Arc::from(value))
+    }
+}
+
+impl PartialEq<str> for Shared<str> {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
 impl<'a, T> IntoIterator for &'a Shared<T>
 where
     &'a T: IntoIterator,
@@ -81,7 +100,7 @@ where
     }
 }
 
-impl<T: Serialize> Serialize for Shared<T> {
+impl<T: Serialize + ?Sized> Serialize for Shared<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
     }
@@ -90,6 +109,33 @@ impl<T: Serialize> Serialize for Shared<T> {
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         T::deserialize(deserializer).map(Shared::from)
+    }
+}
+
+impl<'de> Deserialize<'de> for Shared<str> {
+    /// Read from the text as it is stored, copied once into the shared value: going through
+    /// a `String` first would copy a long HTML twice.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = Shared<str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(text.into())
+            }
+            fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
+                Ok(text.into())
+            }
+            // As a `String` takes it, for formats that keep text as bytes.
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                std::str::from_utf8(bytes)
+                    .map(Into::into)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(bytes), &self))
+            }
+        }
+        deserializer.deserialize_str(Text)
     }
 }
 
@@ -124,6 +170,10 @@ pub struct Header {
     /// it was read, until its thread is read again.
     #[serde(default)]
     pub own_copy: bool,
+    /// Written but not sent (`mail::Message::draft`). False for a message kept before it was
+    /// read; its thread is read again when opened.
+    #[serde(default)]
+    pub draft: bool,
     /// The addresses it was delivered to (`mail::Message::delivered_to`), for the alias a
     /// reply is sent from (`composing::sent_to`). Empty for a message kept before it was
     /// read.
@@ -136,6 +186,10 @@ pub struct Header {
     /// mail without any.
     #[serde(default, skip_serializing_if = "crate::smime::Security::is_none")]
     pub security: crate::smime::Security,
+    /// The Subject its encryption hid (`mail::Message::protected_subject`). Not written
+    /// for mail without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_subject: Option<String>,
 }
 
 impl Header {
@@ -154,10 +208,18 @@ impl Header {
             references: message.references.clone(),
             authenticity: message.authenticity,
             own_copy: message.own_copy,
+            draft: message.draft,
             delivered_to: message.delivered_to.clone(),
             bin: message.bin,
             security: message.security.clone(),
+            protected_subject: message.protected_subject.clone(),
         }
+    }
+
+    /// Whether its text was encrypted with OpenPGP and is read here.
+    pub(crate) fn decrypted_from_openpgp(&self) -> bool {
+        self.security.scheme == crate::protection::Scheme::OpenPgp
+            && self.security.encryption == crate::protection::Encryption::Decrypted
     }
 
     /// Who replies go to: Reply-To if set, else the sender.
@@ -188,9 +250,9 @@ pub struct Earlier {
     pub expanded: bool,
     #[serde(default)]
     pub header: Header,
-    /// Its original HTML, if it has one, for the original view.
+    /// Its original HTML, if it has one, for the original view. Shared, as `Row::html` is.
     #[serde(default)]
-    pub html: Option<String>,
+    pub html: Option<Shared<str>>,
 }
 
 impl Earlier {
@@ -201,7 +263,7 @@ impl Earlier {
             sender: message.sender,
             snippet: message.snippet,
             blocks: message.blocks,
-            html: message.html,
+            html: message.html.map(Shared::from),
             expanded: message.unread,
         }
     }
@@ -253,7 +315,9 @@ pub struct Row {
     pub earlier: Shared<Vec<Earlier>>,
     /// The latest message's text.
     pub body: Shared<Vec<Block>>,
-    /// Whether `body` and `earlier` have been fetched. Kept as `fetched`: rows kept as
+    /// Whether `body` and `earlier` have been fetched. False for a row a page of the store
+    /// lists, even when its messages are kept (`MailStore::thread_listed` reads them). Kept
+    /// as `fetched`: rows kept as
     /// `loaded`, before earlier messages kept their HTML, are fetched again when opened.
     #[serde(rename = "fetched")]
     pub loaded: bool,
@@ -261,8 +325,9 @@ pub struct Row {
     pub reply: Option<(String, mail::ReplyTo)>,
     /// The other recipients of the latest message, for reply-all.
     pub reply_all: Vec<String>,
-    /// The latest message's original HTML.
-    pub html: Option<String>,
+    /// The latest message's original HTML, shared by the row's copies (the list, each
+    /// mailbox's cache, what is being saved) instead of copied for each.
+    pub html: Option<Shared<str>>,
     /// When the latest message arrived.
     pub timestamp_ms: i64,
     /// Headers of the latest message (sender, recipients, date, attachments).
@@ -286,6 +351,9 @@ pub struct Row {
     /// The latest shown message's sender and snippet, to arrange it again (`place`).
     pub latest_sender: String,
     pub latest_snippet: String,
+    /// The latest message's own text when it was decrypted from OpenPGP, for a row the store
+    /// lists without its messages (`MailStore::page`). `preview` shows it.
+    pub decrypted_preview: Option<String>,
 }
 
 impl Row {
@@ -512,6 +580,39 @@ impl Row {
         }
         self.earlier = shown.into_iter().rev().collect::<Vec<_>>().into();
         self.aside = aside.into_iter().rev().collect::<Vec<_>>().into();
+        self.protect_subject();
+    }
+
+    /// The Subject its messages' encryption hid (protected headers), newest first, in place
+    /// of the one the list gave (`Message::protected_subject`). `snippet` is left as the
+    /// list gave it: it is how a changed thread is told (`merge`); `preview` shows the
+    /// decrypted text.
+    pub(crate) fn protect_subject(&mut self) {
+        let protected = std::iter::once(&self.header)
+            .chain(self.earlier.iter().map(|m| &m.header))
+            .find_map(|header| header.protected_subject.as_ref());
+        if let Some(subject) = protected {
+            self.subject = subject.clone();
+        }
+    }
+
+    /// The text a list shows under its subject: the latest message's own, once read, when it
+    /// was decrypted from OpenPGP (the list's snippet is of the encrypted message); else the
+    /// list's snippet.
+    pub fn preview(&self) -> &str {
+        if self.loaded {
+            if self.header.decrypted_from_openpgp() && !self.latest_snippet.is_empty() {
+                return &self.latest_snippet;
+            }
+            return &self.snippet;
+        }
+        self.decrypted_preview.as_deref().unwrap_or(&self.snippet)
+    }
+
+    /// How many of its messages are written but not sent, as their labels say
+    /// (`mail::is_unsent`).
+    fn unsent(&self) -> usize {
+        unsent(&self.message_labels)
     }
 
     /// Drops its messages (kept for older threads, or with a snooze): they are downloaded
@@ -546,6 +647,14 @@ impl AsMut<Row> for Row {
     }
 }
 
+/// How many messages these labels (`Row::message_labels`) say are written but not sent.
+pub(crate) fn unsent(message_labels: &[Vec<String>]) -> usize {
+    message_labels
+        .iter()
+        .filter(|labels| mail::is_unsent(labels))
+        .count()
+}
+
 /// Combines a freshly fetched listing with what is already in memory, so thread contents
 /// that were already downloaded are not fetched again.
 ///
@@ -565,12 +674,13 @@ pub fn merge<T: Listed>(cached: &[T], fresh: Vec<T>) -> Vec<T> {
             let mail = fresh.as_mut();
             let key = mail.id.as_deref().map(|id| (id, mail.account.as_deref()));
             // A draft saved again (or sent) keeps its count and often its snippet: its
-            // date moved.
+            // date moved, or, sent as it was, only its labels changed.
             let draft = |row: &Row| row.labels.iter().any(|l| l == "DRAFT");
             if let Some(old) = key.and_then(|key| loaded.get(&key))
                 && old.snippet == mail.snippet
                 && old.thread == mail.thread
                 && (old.timestamp_ms == mail.timestamp_ms || !(draft(old) || draft(mail)))
+                && old.unsent() == mail.unsent()
             {
                 mail.body = old.body.clone();
                 mail.earlier = old.earlier.clone();
@@ -592,6 +702,7 @@ pub fn merge<T: Listed>(cached: &[T], fresh: Vec<T>) -> Vec<T> {
                     );
                 }
                 mail.loaded = true;
+                mail.protect_subject();
             }
             fresh
         })
@@ -971,6 +1082,7 @@ pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         "CATEGORY_UPDATES",
         "CATEGORY_PROMOTIONS",
         "CATEGORY_SOCIAL",
+        "CATEGORY_FORUMS",
     ]
     .into_iter()
     .chain(labels)
@@ -1428,7 +1540,13 @@ pub fn kept_thread(store: &crate::store::Store, thread_id: &str) -> Option<Row> 
 pub fn inbox_like(view: View) -> bool {
     matches!(
         view.base(),
-        View::Inbox | View::Primary | View::Updates | View::Promotions | View::Social
+        View::Inbox
+            | View::Primary
+            | View::Updates
+            | View::Promotions
+            | View::Social
+            | View::Other
+            | View::Priority
     )
 }
 
@@ -1463,9 +1581,10 @@ pub fn same_labels(a: &[Label], b: &[Label]) -> bool {
         })
 }
 
-/// Labels as they are listed: by name, in any case.
+/// Labels as they are listed: folders, then tags (`Label::is_tag`), each by name, in any
+/// case.
 pub fn sort_labels(labels: &mut [Label]) {
-    labels.sort_by_key(|l| label_order(&l.name));
+    labels.sort_by_key(|l| (l.is_tag(), label_order(&l.name)));
 }
 
 /// Where a label's name sorts: alphabetically, in any case, each level of a nested name
@@ -1503,13 +1622,19 @@ pub struct NamedLabel {
 
 /// Every account's labels, one per name in any case (a label is each account's own, so
 /// labels by the same name are one), sorted by name. A shared mailbox's folders are not
-/// the account's own: they are left out.
+/// the account's own: they are left out. An account with a folder and a tag by one name
+/// (IMAP) has its tag in the row: a tag is a label as Gmail's are, the folder a place mail
+/// is moved to.
 pub fn labels_by_name<'a>(
     accounts: impl IntoIterator<Item = (&'a str, &'a [Label])>,
 ) -> Vec<NamedLabel> {
     let mut named: Vec<NamedLabel> = Vec::new();
     for (account, labels) in accounts {
-        for label in labels.iter().filter(|label| label.shared.is_none()) {
+        let own = || labels.iter().filter(|label| label.shared.is_none());
+        let tags_first = own()
+            .filter(|label| label.is_tag())
+            .chain(own().filter(|label| !label.is_tag()));
+        for label in tags_first {
             let id = (account.to_string(), label.id.clone());
             match named
                 .iter_mut()
@@ -1528,26 +1653,25 @@ pub fn labels_by_name<'a>(
     named
 }
 
-/// The Split Inbox, in its default order: the inbox and Gmail's four categories. An account
-/// with its own servers (IMAP) has none: its server has no categories.
-pub fn split_mailboxes(own_servers: bool) -> Vec<View> {
-    if own_servers {
-        return Vec::new();
+/// The inbox and its categories, in their default order, in an account's `style`
+/// (`Settings::categories`): none when it has none.
+pub fn split_mailboxes(style: crate::settings::CategoryStyle) -> Vec<View> {
+    match style {
+        crate::settings::CategoryStyle::Off => Vec::new(),
+        crate::settings::CategoryStyle::Categories => {
+            vec![View::Inbox, View::Primary, View::Updates, View::Promotions]
+        }
+        crate::settings::CategoryStyle::ImportantOther => {
+            vec![View::Inbox, View::Priority, View::Other]
+        }
     }
-    vec![
-        View::Inbox,
-        View::Primary,
-        View::Updates,
-        View::Promotions,
-        View::Social,
-    ]
 }
 
-/// The other mailboxes, in their default order. An account with its own servers lists its
-/// inbox here (it has no split), and has no Important.
-pub fn mailboxes(own_servers: bool) -> Vec<View> {
+/// The other mailboxes, in their default order. An account without a Split Inbox lists its
+/// inbox here; one with its own servers has no Important.
+pub fn mailboxes(own_servers: bool, split: bool) -> Vec<View> {
     let mut views = Vec::new();
-    if own_servers {
+    if !split {
         views.push(View::Inbox);
     }
     views.push(View::Starred);
@@ -1588,19 +1712,28 @@ pub fn all_inboxes_count(listed: usize) -> usize {
 }
 
 /// Whether an account takes part in every account's `view`: Gmail's own mailboxes leave
-/// out the accounts with their own servers (IMAP).
-pub fn takes_part(view: View, own_servers: bool) -> bool {
-    !(own_servers && view.gmail_only())
+/// out the accounts with their own servers (IMAP), but for the Split Inbox's in an account
+/// that has one (`split`).
+pub fn takes_part(view: View, own_servers: bool, split: bool) -> bool {
+    match view.base() {
+        View::Primary
+        | View::Updates
+        | View::Promotions
+        | View::Social
+        | View::Other
+        | View::Priority => split,
+        _ => !(own_servers && view.gmail_only()),
+    }
 }
 
 /// The label a mailbox's sidebar count is read from, and whether it counts every thread
-/// (Drafts) rather than the unread ones. `None` for those without a count.
+/// (Drafts) rather than the unread ones. `None` for those without a count, and for the
+/// inbox categories that are several labels' (Notifications, Important, Other).
 pub fn count_of(view: View, label_id: Option<&str>) -> Option<(String, bool)> {
     let unread = |id: &str| Some((id.to_string(), false));
     match view.base() {
         View::Inbox => unread("INBOX"),
         View::Primary => unread("CATEGORY_PERSONAL"),
-        View::Updates => unread("CATEGORY_UPDATES"),
         View::Promotions => unread("CATEGORY_PROMOTIONS"),
         View::Social => unread("CATEGORY_SOCIAL"),
         View::Label(_) => label_id.and_then(unread),
@@ -1855,6 +1988,7 @@ mod tests {
             proton: None,
             shared: None,
             fixed: false,
+            kind: crate::mail::LabelKind::Folder,
         };
         let labels = [
             label("1", "Finance"),
@@ -1934,6 +2068,16 @@ mod tests {
             "sent since"
         );
         assert!(merge(&cached, vec![row(1_000, &["DRAFT"])])[0].loaded);
+        // Sent as it was, at the same date: only its labels tell.
+        let labelled = |labels: &[&str]| {
+            let mut row = row(1_000, labels);
+            row.message_labels = vec![row.labels.clone()];
+            row
+        };
+        let mut kept = labelled(&["DRAFT"]);
+        kept.loaded = true;
+        assert!(merge(&[kept.clone()], vec![labelled(&["DRAFT"])])[0].loaded);
+        assert!(!merge(&[kept], vec![labelled(&["SENT"])])[0].loaded);
         // Not a draft: the date alone changes nothing.
         let mut other = row(1_000, &["INBOX"]);
         other.loaded = true;
@@ -1966,6 +2110,30 @@ mod tests {
     }
 
     #[test]
+    fn a_rows_html_is_shared_by_its_copies_and_kept_as_text() {
+        let mut row = thread("a", "hello");
+        row.html = Some("<p>A long newsletter</p>".into());
+        row.loaded = true;
+        let copy = row.clone();
+        let (a, b) = (row.html.as_ref().unwrap(), copy.html.as_ref().unwrap());
+        assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()), "one copy of the HTML");
+        let kept = kept([&row]);
+        assert!(std::ptr::eq(
+            kept[0].html.as_ref().unwrap().as_ptr(),
+            a.as_ptr()
+        ));
+        // Through the latest message and back (`messages`, `arrange`): still the same.
+        let mut moved = row.clone();
+        moved.rearrange();
+        assert_eq!(moved.html.as_deref(), Some("<p>A long newsletter</p>"));
+        // Stored as the text itself, as before, and read back.
+        let stored = serde_json::to_value(&row).unwrap();
+        assert_eq!(stored["html"], "<p>A long newsletter</p>");
+        let back: Row = serde_json::from_value(stored).unwrap();
+        assert_eq!(back.html.as_deref(), row.html.as_deref());
+    }
+
+    #[test]
     fn rows_stored_before_messages_were_shared_still_load() {
         let mut row = thread("a", "hello");
         row.body = rich::from_text(vec!["Body".into()]).into();
@@ -1973,6 +2141,48 @@ mod tests {
         assert!(stored["body"].is_array(), "stored as the list itself");
         let back: Row = serde_json::from_value(stored).unwrap();
         assert_eq!(back.body[0].text, "Body");
+    }
+
+    #[test]
+    fn html_kept_as_text_loads_both_ways() {
+        // As a version before the HTML was shared kept it: text with escapes (read through
+        // serde_json's own buffer), text without (read in place), none, and missing.
+        let stored = r#"{"html": "<p class=\"x\">Caf\u00e9\n</p>", "earlier": [
+            {"sender": "Ben", "snippet": "", "blocks": [], "html": "<b>plain</b>"},
+            {"sender": "Ana", "snippet": "", "blocks": [], "html": null},
+            {"sender": "Cy", "snippet": "", "blocks": []}]}"#;
+        for row in [
+            serde_json::from_str::<Row>(stored).unwrap(),
+            serde_json::from_slice::<Row>(stored.as_bytes()).unwrap(),
+        ] {
+            assert_eq!(row.html.as_deref(), Some("<p class=\"x\">Café\n</p>"));
+            assert_eq!(row.earlier[0].html.as_deref(), Some("<b>plain</b>"));
+            assert_eq!(row.earlier[1].html, None);
+            assert_eq!(row.earlier[2].html, None);
+        }
+        assert!(serde_json::from_str::<Row>(r#"{"html": 5}"#).is_err());
+
+        // What this version keeps, read as a version before it read it.
+        #[derive(Deserialize)]
+        struct Before {
+            html: Option<String>,
+            earlier: Vec<BeforeEarlier>,
+        }
+        #[derive(Deserialize)]
+        struct BeforeEarlier {
+            html: Option<String>,
+        }
+        let mut row = thread("a", "hello");
+        row.html = Some("<p>\"latest\"</p>".into());
+        let older = Earlier {
+            html: Some("<p>older</p>".into()),
+            ..Default::default()
+        };
+        row.earlier = vec![older, Earlier::default()].into();
+        let before: Before = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(before.html.as_deref(), Some("<p>\"latest\"</p>"));
+        assert_eq!(before.earlier[0].html.as_deref(), Some("<p>older</p>"));
+        assert_eq!(before.earlier[1].html, None);
     }
 
     #[test]
@@ -2022,12 +2232,14 @@ mod tests {
         )
         .unwrap();
         assert!(!old.own_copy);
+        assert!(!old.draft);
         let own = Header {
             own_copy: true,
+            draft: true,
             ..Header::default()
         };
         let again: Header = serde_json::from_str(&serde_json::to_string(&own).unwrap()).unwrap();
-        assert!(again.own_copy);
+        assert!(again.own_copy && again.draft);
     }
 
     #[test]
@@ -2052,10 +2264,12 @@ mod tests {
             html: html.map(str::to_string),
             authenticity: Default::default(),
             own_copy: false,
+            draft: false,
             unread: sender == "Ben",
             bin: None,
             delivered_to: Vec::new(),
             security: Default::default(),
+            protected_subject: None,
         };
         let mut row = Row::default();
         row.fill(vec![
@@ -2101,10 +2315,12 @@ mod tests {
             html: None,
             authenticity: Default::default(),
             own_copy: false,
+            draft: false,
             unread: false,
             bin,
             delivered_to: Vec::new(),
             security: Default::default(),
+            protected_subject: None,
         }
     }
 
@@ -2269,6 +2485,7 @@ mod tests {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -2320,6 +2537,7 @@ mod tests {
             View::Updates,
             View::Promotions,
             View::Social,
+            View::Other,
             View::Starred,
             View::Snoozed,
             View::Reminders,
@@ -2344,11 +2562,60 @@ mod tests {
     }
 
     #[test]
+    fn the_inbox_has_three_categories_or_important_and_other() {
+        use crate::settings::CategoryStyle;
+        let labels = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert!(split_mailboxes(CategoryStyle::Off).is_empty());
+        assert_eq!(
+            split_mailboxes(CategoryStyle::Categories),
+            [View::Inbox, View::Primary, View::Updates, View::Promotions]
+        );
+        assert_eq!(
+            split_mailboxes(CategoryStyle::ImportantOther),
+            [View::Inbox, View::Priority, View::Other]
+        );
+        // Notifications: Gmail's Updates, Forums and Social.
+        for category in ["CATEGORY_UPDATES", "CATEGORY_FORUMS", "CATEGORY_SOCIAL"] {
+            assert_eq!(
+                View::Updates.holds(&labels(&["INBOX", category]), None),
+                Some(true)
+            );
+        }
+        for category in ["CATEGORY_PERSONAL", "CATEGORY_UPDATES"] {
+            assert_eq!(
+                View::Priority.holds(&labels(&["INBOX", category]), None),
+                Some(true)
+            );
+            assert_eq!(
+                View::Other.holds(&labels(&["INBOX", category]), None),
+                Some(false)
+            );
+        }
+        for category in ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"] {
+            assert_eq!(
+                View::Other.holds(&labels(&["INBOX", category]), None),
+                Some(true)
+            );
+        }
+        // Not sorted yet, or archived: in neither part.
+        assert_eq!(View::Other.holds(&labels(&["INBOX"]), None), Some(false));
+        assert_eq!(
+            View::Other.holds(&labels(&["CATEGORY_UPDATES"]), None),
+            Some(false)
+        );
+        assert!(takes_part(View::every(View::Other), true, true));
+        assert!(!takes_part(View::every(View::Other), true, false));
+    }
+
+    #[test]
     fn gmails_own_mailboxes_leave_out_accounts_with_their_own_servers() {
         for view in [View::Primary, View::Social, View::Important] {
-            assert!(takes_part(View::every(view), false));
-            assert!(!takes_part(View::every(view), true));
+            assert!(takes_part(View::every(view), false, true));
+            assert!(!takes_part(View::every(view), true, false));
         }
+        // A Split Inbox sorted on this device takes part in its mailboxes, not Important.
+        assert!(takes_part(View::every(View::Social), true, true));
+        assert!(!takes_part(View::every(View::Important), true, true));
         for view in [
             View::Inbox,
             View::Trash,
@@ -2356,7 +2623,7 @@ mod tests {
             View::Drafts,
             View::Snoozed,
         ] {
-            assert!(takes_part(View::every(view), true));
+            assert!(takes_part(View::every(view), true, false));
         }
     }
 
@@ -2398,6 +2665,7 @@ mod tests {
             proton: None,
             shared: None,
             fixed: false,
+            kind: crate::mail::LabelKind::Folder,
         };
         let one = [label("L1", "Receipts"), label("L2", "Travel")];
         let two = [label("L9", "receipts"), label("L1", "Work")];
@@ -2430,6 +2698,29 @@ mod tests {
         let names: Vec<&str> = named.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["Receipts", "Travel"]);
         assert_eq!(named[0].ids, [("a".into(), "L1".into())]);
+    }
+
+    /// An IMAP account with a folder "Work" and a tag "work": the tag joins Gmail's
+    /// "Work", whichever is listed first, and the folder is not merged.
+    #[test]
+    fn a_tag_joins_labels_of_its_name_over_a_folder_of_it() {
+        let gmail = [Label::new("Label_1", "Work")];
+        let imap = [
+            Label::new("f576f726b", "Work"),
+            Label::tag("k776f726b", "work"),
+        ];
+        let named = labels_by_name([("g", &gmail[..]), ("i", &imap[..])]);
+        assert_eq!(named.len(), 1);
+        assert_eq!(
+            named[0].ids,
+            [
+                ("g".into(), "Label_1".into()),
+                ("i".into(), "k776f726b".into())
+            ]
+        );
+        // Alone, its tag is the row too.
+        let named = labels_by_name([("i", &imap[..])]);
+        assert_eq!(named[0].ids, [("i".into(), "k776f726b".into())]);
     }
 
     #[test]
@@ -2693,6 +2984,7 @@ mod tests {
             proton: None,
             shared: None,
             fixed: false,
+            kind: crate::mail::LabelKind::Folder,
         }
     }
 

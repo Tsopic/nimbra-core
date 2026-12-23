@@ -48,7 +48,7 @@ The Swift API, by area (each `Engine` method says in its doc whether it goes to 
 | Reading | `readThread`, `cachedThread`, `downloadAttachment`, `fetchRemoteImage`, `parseMailto`, `unsubscribeAction`, `brandLogo` (deprecated: `senderPicture`) |
 | Sender pictures | `ownPicture`, `cachedSenderPictures`, `senderPicture`, `avatarSources`, `setAvatarSources`, `clearAvatarCache` |
 | Apple Contacts | `setSystemContacts`, `clearSystemContacts`, `systemContactsCount`, `searchPeople` |
-| Actions | `apply` (queued when offline), `undoAction`, `moveToInbox`, `moveToLabel`, `relabel`, label CRUD, `deleteThread`, `blockSender`, `unblockSender`, `blockedSenders` |
+| Actions | `apply` (queued when offline), `undoAction`, `moveToInbox`, `moveToLabel`, `relabel`, label CRUD, tags (`keepsTags`, `createTag`; a tag is a `Label` with `tag` set, added and removed with `relabel` and never moving a thread), `deleteThread`, `blockSender`, `unblockSender`, `blockedSenders` |
 | Snooze | `snooze`, `snoozed`, `unsnooze`, `wakeDue`, `snoozeTimes`, `parseTime`, `dayTime` |
 | Writing | `startAnswer`, `messageHtml`, `splitDraftHtml`, `draftParts`, `messageHtmlQuoting`, `textToHtml`, `saveDraft` (a `SavedDraft`: the draft's id and the thread it is in now), `saveToDrafts`, `draftForThread`, `draft` (by its id), `deleteDraft`, `queueSend` then `OutgoingSend.deliver`/`undo`, `unsent`, `catchUp`, `scheduleSend`, `scheduledSends`, `cancelScheduled`, `sendDue`, `sendLaterTimes`, `suggestContacts`, `learnContacts` |
 | Signatures | `signatures`, `addSignature`, `updateSignature`, `deleteSignature`, `setDefaultSignature` |

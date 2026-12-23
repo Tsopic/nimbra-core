@@ -106,6 +106,9 @@ pub(crate) struct Model {
     pub(crate) missing: bool,
     /// Its `Thread/get` fails (`serverFail`): changes are told, rows cannot be read.
     pub(crate) failing_reads: bool,
+    /// Threads `Thread/get` answers under another id (old id, the one it answers with), as
+    /// a server does after merging a thread into another.
+    pub(crate) renamed_threads: HashMap<String, String>,
 }
 
 /// A shared account: its name and its mail, a model of its own (whose ids may be the
@@ -539,7 +542,9 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
                 "",
             );
         }
-        return answer(&mut stream, 401, "text/plain", b"", "");
+        // As real servers do: what to sign in with (RFC 9110 11.6.1).
+        let ask = "WWW-Authenticate: Basic realm=\"jmap\"\r\nWWW-Authenticate: Bearer\r\n";
+        return answer(&mut stream, 401, "text/plain", b"", ask);
     }
     let path = request
         .path
@@ -798,6 +803,24 @@ fn ids_of(args: &Value, name: &str) -> Option<Vec<String>> {
     })
 }
 
+/// The refusal of a mailbox named `name` under `parent` when another one there (not `except`)
+/// has that name, as RFC 8621 2.5 has a server refuse it, in Stalwart's words.
+fn sibling_taken(
+    model: &Model,
+    name: &str,
+    parent: Option<&str>,
+    except: Option<&str>,
+) -> Option<Value> {
+    model
+        .mailboxes
+        .iter()
+        .any(|b| b.parent.as_deref() == parent && b.name == name && Some(b.id.as_str()) != except)
+        .then(|| {
+            json!({ "type": "invalidProperties", "properties": ["name"],
+                "description": format!("A mailbox with name {name} already exists.") })
+        })
+}
+
 fn resolve(id: &str, created: &HashMap<String, String>) -> String {
     match id.strip_prefix('#') {
         Some(creation) => created.get(creation).cloned().unwrap_or_default(),
@@ -908,6 +931,16 @@ fn email_json(mail: &Mail, properties: &[String]) -> Value {
                         .map(|h| h.authentication.clone())
                         .unwrap_or_default()
                 )
+            }
+            // A header's raw value (RFC 8621 4.1.3), null when the message has none.
+            name if name.starts_with("header:") && !name[7..].contains(':') => {
+                let raw = String::from_utf8_lossy(&mail.raw);
+                let head = raw.split("\r\n\r\n").next().unwrap_or_default();
+                let field = format!("{}:", name[7..].to_ascii_lowercase());
+                json!(head.split("\r\n").find_map(|line| {
+                    let (start, rest) = line.split_at_checked(field.len())?;
+                    (start.to_ascii_lowercase() == field).then(|| rest.to_string())
+                }))
             }
             _ => continue,
         };
@@ -1080,17 +1113,35 @@ fn method(
             let mut out = json!({ "accountId": account, "created": {}, "updated": {}, "destroyed": [],
                 "notCreated": {}, "notUpdated": {}, "notDestroyed": {} });
             for (creation, spec) in args["create"].as_object().cloned().unwrap_or_default() {
+                let name = spec["name"].as_str().unwrap_or_default().to_string();
+                let parent = spec["parentId"].as_str().map(|p| resolve(p, created));
+                if let Some(refused) = sibling_taken(model, &name, parent.as_deref(), None) {
+                    out["notCreated"][&creation] = refused;
+                    continue;
+                }
                 let id = model.new_id("L");
                 created.insert(creation.clone(), id.clone());
                 model.mailboxes.push(Box_ {
                     id: id.clone(),
-                    name: spec["name"].as_str().unwrap_or_default().to_string(),
-                    parent: spec["parentId"].as_str().map(|p| resolve(p, created)),
+                    name,
+                    parent,
                     role: spec["role"].as_str().map(str::to_string),
                 });
                 out["created"][&creation] = json!({ "id": id });
             }
             for (id, spec) in args["update"].as_object().cloned().unwrap_or_default() {
+                if let Some(now) = model.mailboxes.iter().find(|b| b.id == id) {
+                    let name = spec["name"].as_str().unwrap_or(&now.name).to_string();
+                    let parent = match spec.get("parentId") {
+                        Some(p) => p.as_str().map(|p| resolve(p, created)),
+                        None => now.parent.clone(),
+                    };
+                    if let Some(refused) = sibling_taken(model, &name, parent.as_deref(), Some(&id))
+                    {
+                        out["notUpdated"][&id] = refused;
+                        continue;
+                    }
+                }
                 let found = model.mailboxes.iter_mut().find(|b| b.id == id);
                 match found {
                     Some(mailbox) => {
@@ -1353,11 +1404,16 @@ fn method(
             let mut list = Vec::new();
             let mut not_found = Vec::new();
             for id in ids_of(args, "ids").unwrap_or_default() {
-                let emails = model.thread_ids(&id);
+                let answered = model
+                    .renamed_threads
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(id.clone());
+                let emails = model.thread_ids(&answered);
                 if emails.is_empty() {
                     not_found.push(id);
                 } else {
-                    list.push(json!({ "id": id, "emailIds": emails }));
+                    list.push(json!({ "id": answered, "emailIds": emails }));
                 }
             }
             one(

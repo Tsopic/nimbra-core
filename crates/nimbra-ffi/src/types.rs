@@ -12,6 +12,9 @@ use nimbra_core::{
 /// `google_client_secret` is for a desktop client only: an iOS client has none.
 /// `push` (off by default) makes sign-ins also ask for what push needs: the Google
 /// account's address (`userinfo.email`) and reading mail in Microsoft Graph (`Mail.Read`).
+/// `inbox_categories` (off by default) says the app shows each account's inbox categories
+/// (`Engine::inbox_categories`, `Mailbox::Priority` and `Mailbox::Other`): until it does, a
+/// Gmail account has Gmail's own and no other account has any.
 #[derive(uniffi::Record)]
 pub struct EngineConfig {
     pub google_client_id: Option<String>,
@@ -19,6 +22,8 @@ pub struct EngineConfig {
     pub microsoft_client_id: Option<String>,
     #[uniffi(default = false)]
     pub push: bool,
+    #[uniffi(default = false)]
+    pub inbox_categories: bool,
 }
 
 // ------------------------------------------------------------------ accounts
@@ -84,6 +89,22 @@ pub struct Account {
     /// Spaces. Set with `Engine::set_account_space`.
     #[uniffi(default = "")]
     pub space: String,
+    /// Turned off (`Engine::turn_account_off`): kept with its sign-in, mail and settings,
+    /// but not checked, listed, counted, notified about or sent from. Never the default.
+    #[uniffi(default = false)]
+    pub off: bool,
+    /// Its new mail stays silent (`Engine::mute_account`), even in All inboxes, and its
+    /// unread is left off the badge, as on the Mac.
+    #[uniffi(default = false)]
+    pub muted: bool,
+    /// The addresses every message it sends gets as Bcc (Always Bcc,
+    /// `Engine::set_always_bcc`): a new message from it starts with them in Bcc.
+    #[uniffi(default = [])]
+    pub always_bcc: Vec<String>,
+    /// The Microsoft 365 shared mailboxes it opens (`Engine::add_shared_mailbox`), by
+    /// address, in the order added. Empty for any other kind of account.
+    #[uniffi(default = [])]
+    pub shared_mailboxes: Vec<String>,
 }
 
 /// A named group of accounts the app shows one at a time (`Engine::spaces`).
@@ -101,6 +122,10 @@ pub struct Space {
     /// Its accounts' new mail sends no notification and is left off the badge
     /// (`Engine::mute_space`).
     pub muted: bool,
+    /// Its accounts' unread is left off the badge, though their new mail still notifies
+    /// (`Engine::hide_space_from_badge`). A muted Space is off the badge anyway.
+    #[uniffi(default = false)]
+    pub hidden_from_badge: bool,
 }
 
 /// Another address an account sends from. Mail from it carries it (and its name) in From;
@@ -221,11 +246,19 @@ pub enum Discovery {
 /// Where an address's JMAP session is (`discover_jmap`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct JmapDiscovery {
-    /// The session URL to hand to `add_jmap_account`, HTTPS.
+    /// The session URL to hand to `add_jmap_account`, HTTPS: where the redirects of the
+    /// place that answered ended.
     pub session_url: String,
     /// It is Fastmail: its API tokens are made in Fastmail's settings (Privacy & Security,
     /// API tokens), with Email and Email submission access.
     pub fastmail: bool,
+    /// The session's host (with its port, when not 443) when it is of another organisation
+    /// than the address (`jmap_foreign_host`): only a DNS answer or a redirect named it,
+    /// and either can be someone posing as the provider. The app shows this name and gets
+    /// the user's agreement before it sends a password or token there. `None` for Fastmail
+    /// and a server of the address's own organisation.
+    #[uniffi(default = None)]
+    pub foreign_host: Option<String>,
 }
 
 impl From<nimbra_core::jmap::Discovered> for JmapDiscovery {
@@ -233,13 +266,17 @@ impl From<nimbra_core::jmap::Discovered> for JmapDiscovery {
         JmapDiscovery {
             session_url: found.session_url,
             fastmail: found.fastmail,
+            foreign_host: found.foreign,
         }
     }
 }
 
 // ------------------------------------------------------------------ mailboxes
 
-/// Gmail's inbox categories, the Split Inbox.
+/// Gmail's inbox categories, the Split Inbox; an account that is not Gmail's has the same
+/// once it is sorted into them (`CategoryStyle::Categories`), but for Social. `Primary` is
+/// People, `Updates` Notifications (Gmail's Updates, Forums and Social together) and
+/// `Promotions` Newsletters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SplitCategory {
     Primary,
@@ -254,6 +291,11 @@ pub enum Mailbox {
     Split {
         category: SplitCategory,
     },
+    /// The inbox's important mail: people, and one-off system mail. With `Other`, an inbox
+    /// divided in two (`CategoryStyle::ImportantOther`).
+    Priority,
+    /// The rest of an inbox divided in two: lists and newsletters.
+    Other,
     Starred,
     Important,
     /// Put away until later (kept on the device, and Gmail's own snoozed threads).
@@ -294,6 +336,11 @@ pub struct Label {
     /// deleted there (NetEase's Ads, Subscriptions and Virus folders): offer neither.
     #[uniffi(default = false)]
     pub fixed: bool,
+    /// A tag the server keeps on each message (an IMAP keyword) rather than a folder: any
+    /// number per message, and adding or removing it never moves the message. Only on an
+    /// account that `keeps_tags`; made with `create_tag`.
+    #[uniffi(default = false)]
+    pub tag: bool,
 }
 
 /// A shared mailbox a label is a folder of (`mail::Shared`).
@@ -411,12 +458,29 @@ pub struct ThreadRow {
     /// `None` when not known, as `has_attachments` is.
     #[uniffi(default = None)]
     pub has_invite: Option<bool>,
+    /// The latest message it shows was written but never sent (a draft in the
+    /// conversation, by Nimbra or another app): "Draft" on the row, as the Mac shows it
+    /// outside Drafts.
+    #[uniffi(default = false)]
+    pub draft: bool,
+    /// Who the row can name (`ThreadRow::sender` stays the one name): its messages'
+    /// senders, newest first, and the recipients of the latest message the account sent
+    /// (else of the latest), for Sent and Drafts. Empty for a row kept before it was.
+    #[uniffi(default = [])]
+    pub senders: Vec<Person>,
+    #[uniffi(default = [])]
+    pub recipients: Vec<Person>,
+    /// A message listed on its own (`Engine::messages_page`, conversations off): the
+    /// provider's id of the message; its `id` is then the row's (`message_row_id`), which
+    /// `apply` and the like take to change only that message. `None` for a conversation.
+    #[uniffi(default = None)]
+    pub message_key: Option<String>,
 }
 
 /// What `attachment_facts` found of one row: files other than an invitation
 /// (`ThreadRow::has_attachments`) and an invitation (`ThreadRow::has_invite`), each `nil`
 /// when not known.
-#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, uniffi::Record)]
 pub struct AttachmentFacts {
     pub files: Option<bool>,
     pub invite: Option<bool>,
@@ -435,7 +499,7 @@ pub struct ThreadPage {
 /// Where a mailbox goes in the list of mailboxes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MailboxSection {
-    /// The Split Inbox (Gmail only).
+    /// The Split Inbox: an account whose inbox has categories (Gmail's by default).
     Split,
     Mailboxes,
     /// The account's labels (IMAP: its folders).
@@ -538,7 +602,8 @@ pub struct TextSpan {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
-    /// Already limited to http, https and mailto.
+    /// Already limited to http, https, mailto and links to an email (`parse_message_link`
+    /// reads them): open those with `Engine::find_linked_message`, never in a browser.
     pub link: Option<String>,
 }
 
@@ -601,6 +666,20 @@ pub struct MailMessage {
     /// row says (the row is unread and it is not the account's own copy).
     #[uniffi(default = false)]
     pub unread: bool,
+    /// Its signature and encryption (OpenPGP or S/MIME), as checked when it was read with
+    /// the account's keys; `None` for mail with neither, and for a message kept before it
+    /// was read.
+    #[uniffi(default = None)]
+    pub security: Option<crate::security::MessageSecurity>,
+    /// The Subject its encryption hid (protected headers), to show in place of the outer
+    /// one (often "..."); thread rows show it already.
+    #[uniffi(default = None)]
+    pub protected_subject: Option<String>,
+    /// Written but not sent, whoever wrote it (Nimbra, an assistant, another mail app):
+    /// show it as a draft to edit, not as mail that went out. False for a message kept
+    /// before it said, until its thread is read again.
+    #[uniffi(default = false)]
+    pub draft: bool,
 }
 
 /// Whether a draft being edited is still there (`Engine::draft_state`).
@@ -720,6 +799,12 @@ pub struct OutgoingMessage {
     /// `from` (`Alias.reply_to`).
     #[uniffi(default = None)]
     pub reply_to: Option<Person>,
+    /// Sign and/or encrypt it, with OpenPGP or S/MIME (`Engine::account_security` says
+    /// which the account can, and its default). `None`: neither. Sending refuses what
+    /// cannot be done (`NimbraError::Protection`); a draft asking to be encrypted is saved
+    /// encrypted to the sender alone.
+    #[uniffi(default = None)]
+    pub protection: Option<crate::security::MessageProtection>,
 }
 
 /// How a wait for changes ended (`ChangeWatch::wait`).
@@ -800,6 +885,10 @@ pub struct DraftMessage {
     /// Who it is from, as saved (the account or one of its aliases); `None` when the
     /// draft names no one.
     pub from: Option<Person>,
+    /// The signing and encryption it was saved asking for, to send it with; `None` for
+    /// neither.
+    #[uniffi(default = None)]
+    pub protection: Option<crate::security::MessageProtection>,
 }
 
 /// Where a draft is once saved (`save_draft`). Gmail gives a draft a new message at every
@@ -876,6 +965,53 @@ pub enum SendOutcome {
     NotWaiting,
 }
 
+/// What became of a sent message's copy in Sent (`nimbra_core::mail::SentCopy`). The
+/// message was sent whichever it is: none of these calls for sending it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SentCopy {
+    /// The provider files it in Sent itself.
+    ProviderManaged,
+    /// Found in Sent, or put there.
+    Confirmed,
+    /// Not in Sent yet: kept on the device (14 days at most) for `Engine::file_sent_copies`
+    /// to file, without sending it again (IMAP).
+    SavedLocally,
+    /// Not in Sent, and nothing kept to file it later.
+    Unconfirmed,
+}
+
+impl From<mail::SentCopy> for SentCopy {
+    fn from(copy: mail::SentCopy) -> Self {
+        match copy {
+            mail::SentCopy::ProviderManaged => SentCopy::ProviderManaged,
+            mail::SentCopy::Confirmed => SentCopy::Confirmed,
+            mail::SentCopy::SavedLocally => SentCopy::SavedLocally,
+            mail::SentCopy::Unconfirmed => SentCopy::Unconfirmed,
+        }
+    }
+}
+
+/// What became of a send-later message that was due (`Engine::send_due_with_report`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ScheduledOutcome {
+    /// Sent, and what became of its copy in Sent.
+    Sent { sent_copy: SentCopy },
+    /// The server's answer never came (or the app stopped while it was sent): it may have
+    /// gone. It left the list and its draft stays in Drafts; it is never sent again by
+    /// itself. Tell the user to check Sent.
+    Unknown,
+    /// Its draft is gone: sent already, or deleted. It left the list.
+    Gone,
+}
+
+/// A send-later message that left the list (`Engine::send_due_with_report`).
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ScheduledReport {
+    pub draft_id: String,
+    pub subject: String,
+    pub outcome: ScheduledOutcome,
+}
+
 /// Why a message went to Drafts instead of out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LeftBehind {
@@ -903,6 +1039,10 @@ pub struct UnsentReport {
     /// Never left: send these (`deliver`).
     pub to_send: Vec<std::sync::Arc<crate::sending::OutgoingSend>>,
     pub moved_to_drafts: Vec<MovedToDrafts>,
+    /// Some of what was left could not be looked at (the store was busy or could not be
+    /// read): ask again later. Says nothing of whether any one message went.
+    #[uniffi(default = false)]
+    pub incomplete: bool,
 }
 
 /// What a catch-up got done (`Engine::catch_up`).
@@ -913,6 +1053,10 @@ pub struct CatchUpResult {
     pub moved_to_drafts: Vec<MovedToDrafts>,
     /// Nothing waits any more: back online.
     pub done: bool,
+    /// Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
+    /// `SavedLocally`. `None`: each was filed, or none was sent.
+    #[uniffi(default = None)]
+    pub sent_copy: Option<SentCopy>,
 }
 
 /// What waits for an account, and when to look again (`Engine::pending_work`).
@@ -1020,6 +1164,15 @@ pub struct Preferences {
     /// out and fetches none, for plain reading.
     #[uniffi(default = true)]
     pub reader_images: bool,
+    /// Lists group messages into conversations, one row a thread. Off, each message is a
+    /// row of its own: list with `Engine::messages_page` instead (Gmail's "Conversation
+    /// view: off"). On unless turned off.
+    #[uniffi(default = true)]
+    pub conversations: bool,
+    /// A message's attachments show between its sender and its text, rather than under its
+    /// text. Off unless turned on.
+    #[uniffi(default = false)]
+    pub attachments_above: bool,
 }
 
 /// The size of mail text in the reader, from smallest to largest. The Mac draws them at
@@ -1326,6 +1479,8 @@ impl Mailbox {
             mail::View::Social => Mailbox::Split {
                 category: SplitCategory::Social,
             },
+            mail::View::Priority => Mailbox::Priority,
+            mail::View::Other => Mailbox::Other,
             mail::View::Starred => Mailbox::Starred,
             mail::View::Important => Mailbox::Important,
             mail::View::Snoozed => Mailbox::Snoozed,
@@ -1336,7 +1491,7 @@ impl Mailbox {
             mail::View::AllMail => Mailbox::AllMail,
             mail::View::Spam => Mailbox::Spam,
             mail::View::Trash => Mailbox::Trash,
-            // Sent later from the Mac only: iOS has no Scheduled.
+            // Sent later from the Mac only: the mobile apps have no Scheduled.
             mail::View::Every(_)
             | mail::View::Search
             | mail::View::Label(_)
@@ -1357,6 +1512,8 @@ impl Mailbox {
                 },
                 None,
             ),
+            Mailbox::Priority => (mail::View::Priority, None),
+            Mailbox::Other => (mail::View::Other, None),
             Mailbox::Starred => (mail::View::Starred, None),
             Mailbox::Snoozed => (mail::View::Snoozed, None),
             Mailbox::Reminders => (mail::View::Reminders, None),
@@ -1389,7 +1546,9 @@ impl From<&listing::Row> for ThreadRow {
                 .filter(|address| mail::is_address(address))
                 .map(String::from),
             subject: row.subject.clone(),
-            snippet: row.snippet.clone(),
+            // The decrypted text once an OpenPGP message is read, not the list's snippet
+            // of the encrypted one.
+            snippet: row.preview().to_string(),
             timestamp_ms: row.timestamp_ms,
             message_count: row
                 .thread
@@ -1405,8 +1564,21 @@ impl From<&listing::Row> for ThreadRow {
             authenticity: row.authenticity.into(),
             has_attachments: row.has_attachments,
             has_invite: row.has_invite,
+            draft: latest_is_draft(row),
+            senders: row.cast.senders.iter().map(Person::from).collect(),
+            recipients: row.cast.recipients.iter().map(Person::from).collect(),
+            message_key: row.message.clone(),
         }
     }
+}
+
+/// Whether the latest message a row shows (the last one in the place it is listed, Trash
+/// and Spam apart) is a draft, as the Mac's list tells it (`mail::is_unsent`).
+fn latest_is_draft(row: &listing::Row) -> bool {
+    row.message_labels
+        .iter()
+        .rfind(|labels| mail::Bin::of_labels(labels) == row.listed_in)
+        .is_some_and(|labels| mail::is_unsent(labels))
 }
 
 impl MailMessage {
@@ -1437,6 +1609,9 @@ impl MailMessage {
             own_copy: header.own_copy,
             bin: header.bin.map(Into::into),
             unread: false,
+            security: crate::security::message_security(&header.security),
+            protected_subject: header.protected_subject.clone(),
+            draft: header.draft,
         }
     }
 }
@@ -1459,7 +1634,7 @@ impl From<&listing::Row> for MailThread {
                     &e.snippet
                 };
                 let mut message = MailMessage::kept(&e.header, &sender, snippet, &e.blocks);
-                message.html = e.html.clone();
+                message.html = e.html.as_deref().map(str::to_string);
                 // An older message keeps whether it was unread (it opens expanded); the
                 // latest is kept with the row, whose unread is the thread's.
                 message.unread = if e.header == row.header {
@@ -1481,6 +1656,7 @@ impl From<mail::Label> for Label {
     /// The label as its server keeps it; `Engine` puts a colour picked on the device over
     /// it (`Engine::label_out`).
     fn from(label: mail::Label) -> Self {
+        let tag = label.is_tag();
         Label {
             id: label.id,
             name: label.name,
@@ -1488,6 +1664,7 @@ impl From<mail::Label> for Label {
             proton: label.proton.map(ProtonPlace::from),
             shared: label.shared.map(SharedPlace::from),
             fixed: label.fixed,
+            tag,
         }
     }
 }
@@ -1602,11 +1779,19 @@ impl From<&mail::Message> for MailMessage {
             own_copy: message.own_copy,
             bin: message.bin.map(Into::into),
             unread: message.unread,
+            security: crate::security::message_security(&message.security),
+            protected_subject: message.protected_subject.clone(),
+            draft: message.draft,
         }
     }
 }
 
 impl ThreadAction {
+    /// Whether it can change the inbox's unread or total (everything but a star).
+    pub(crate) fn changes_counts(self) -> bool {
+        !matches!(self, ThreadAction::Star | ThreadAction::Unstar)
+    }
+
     pub(crate) fn change(self) -> mail::Change {
         match self {
             ThreadAction::Done => mail::Change::Archive,
@@ -1713,8 +1898,7 @@ impl From<&OutgoingMessage> for mail::Outgoing {
                 name: to.name.clone(),
                 address: to.address.clone(),
             }),
-            // No S/MIME in the iOS app yet.
-            protection: Default::default(),
+            protection: message.protection.map(Into::into).unwrap_or_default(),
         }
     }
 }
@@ -1745,6 +1929,9 @@ impl From<&mail::Outgoing> for OutgoingMessage {
             }),
             from: message.from.as_ref().map(Person::from),
             reply_to: message.reply_to.as_ref().map(Person::from),
+            protection: Some(message.protection)
+                .filter(|protection| protection.any())
+                .map(Into::into),
         }
     }
 }
@@ -1768,6 +1955,9 @@ impl From<mail::Draft> for DraftMessage {
                 references: reply.references,
             }),
             from: draft.from.as_ref().map(Person::from),
+            protection: Some(draft.protection)
+                .filter(|protection| protection.any())
+                .map(Into::into),
         }
     }
 }
@@ -1819,6 +2009,8 @@ impl From<&settings::Settings> for Preferences {
             subject_own_line: settings.subject_own_line,
             text_size: settings.reader_text.into(),
             secure_dns: settings.secure_dns,
+            conversations: settings.conversations,
+            attachments_above: settings.attachments_above,
         }
     }
 }
@@ -1854,6 +2046,8 @@ impl Preferences {
         settings.subject_own_line = self.subject_own_line;
         settings.reader_text = self.text_size.into();
         settings.secure_dns = self.secure_dns;
+        settings.conversations = self.conversations;
+        settings.attachments_above = self.attachments_above;
     }
 }
 

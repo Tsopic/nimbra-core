@@ -750,6 +750,19 @@ pub fn names_to_try(names: &[String], host: &str, kind: &str) -> Vec<String> {
     out
 }
 
+/// Whether a server's `name` is of the same organisation as the server `asked` for or the
+/// address `email`, by their registered domains (`mail::organisation`). No one else can
+/// have a certificate for such a name; for any other, a certificate that checks out says
+/// only that the server is whoever has that name, which anyone on the way can be.
+pub fn same_organisation(name: &str, asked: &str, email: &str) -> bool {
+    let domain = email.rsplit_once('@').map_or("", |(_, domain)| domain);
+    crate::mail::organisation(name).is_some_and(|theirs| {
+        [asked, domain]
+            .iter()
+            .any(|ours| crate::mail::organisation(ours).as_ref() == Some(&theirs))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,6 +1235,27 @@ mod tests {
             names_to_try(&["mail.example.org".into()], "mail.example.org", "imap"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn a_name_is_the_same_organisations_by_its_registered_domain() {
+        let ours = |name| same_organisation(name, "imap.example.org", "jo@shop.example.co.uk");
+        assert!(ours("mail.example.org"));
+        assert!(ours("example.org"));
+        // The address's own, too: its server was found under another name.
+        assert!(ours("mail.example.co.uk"));
+        for theirs in [
+            "mail.attacker.net",
+            "imap.example.org.attacker.net",
+            "notexample.org",
+            // Only the public suffix is shared.
+            "mail.attacker.co.uk",
+            "co.uk",
+            "localhost",
+        ] {
+            assert!(!ours(theirs), "{theirs}");
+        }
+        assert!(!same_organisation("localhost", "localhost", ""));
     }
 
     /// Live: a hosting company's server reached under another name (as a user's own alias

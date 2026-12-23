@@ -234,19 +234,15 @@ pub fn answer(
         .filter(|a| !a.is_empty())
         .collect();
     let own = own.as_slice();
-    let prefix = if matches!(kind, Answer::Forward | Answer::ForwardAsAttachment) {
-        "Fwd: "
-    } else {
-        "Re: "
-    };
-    let subject = if source
-        .subject
-        .to_lowercase()
-        .starts_with(&prefix.trim().to_lowercase())
-    {
+    let forward = matches!(kind, Answer::Forward | Answer::ForwardAsAttachment);
+    let subject = if marked(source.subject, forward) {
         source.subject.to_string()
     } else {
-        format!("{prefix}{}", source.subject)
+        format!(
+            "{} {}",
+            if forward { "Fwd:" } else { "Re:" },
+            source.subject
+        )
     };
     let header = source.header;
     if kind == Answer::ForwardAsAttachment {
@@ -448,6 +444,25 @@ pub fn answer(
         kept: Vec::new(),
         reply: source.reply_to.clone(),
     }
+}
+
+/// Whether `subject` already starts with a reply mark ("Re:", "RE[2]:", "AW:", "SV:"…) or,
+/// for a forward, a forward mark ("Fwd:", "Fw:", "WG:", "TR:"…): it is kept as it is,
+/// so no second one goes in front of it.
+pub(crate) fn marked(subject: &str, forward: bool) -> bool {
+    const REPLY: &[&str] = &["re", "aw", "sv", "antw", "odp", "vs"];
+    const FORWARD: &[&str] = &["fwd", "fw", "wg", "tr", "rv", "vb", "vl", "doorst"];
+    let Some((word, _)) = subject.trim_start().split_once(':') else {
+        return false;
+    };
+    // "Re[2]:" and "Re (2):" count the replies.
+    let word = word
+        .split(['[', '('])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if forward { FORWARD } else { REPLY }.contains(&word.as_str())
 }
 
 /// Whether `address` is one of `own`, in any case.
@@ -760,6 +775,26 @@ mod tests {
             answer(Answer::Reply, &again, &[""], "", true).subject,
             "RE: Lunch"
         );
+    }
+
+    #[test]
+    fn a_subject_already_marked_gets_no_second_mark() {
+        for (subject, forward, kept) in [
+            ("Lunch", false, false),
+            ("RE: Lunch", false, true),
+            ("Re[2]: Lunch", false, true),
+            ("AW: Lunch", false, true),
+            ("SV: Lunch", false, true),
+            ("Antw: Lunch", false, true),
+            ("Fwd: Lunch", false, false),
+            ("Plan: Q3", false, false),
+            ("Fw: Lunch", true, true),
+            ("WG: Lunch", true, true),
+            ("Re: Lunch", true, false),
+            ("Area: Lunch", true, false),
+        ] {
+            assert_eq!(marked(subject, forward), kept, "{subject}");
+        }
     }
 
     fn person(name: &str, address: &str) -> Person {

@@ -159,14 +159,17 @@ fn outgoing(from: &str, to: &str, protection: Protection) -> Outgoing {
 const SIGN: Protection = Protection {
     sign: true,
     encrypt: false,
+    scheme: Scheme::Smime,
 };
 const ENCRYPT: Protection = Protection {
     sign: false,
     encrypt: true,
+    scheme: Scheme::Smime,
 };
 const BOTH: Protection = Protection {
     sign: true,
     encrypt: true,
+    scheme: Scheme::Smime,
 };
 
 /// `mail` as sent from `from` with `keys`.
@@ -250,10 +253,9 @@ fn a_signature_changed_on_the_way_is_invalid_but_the_message_still_shows() {
         &keys(&ana, address),
     )
     .unwrap();
-    // The text part is base64: change what it says.
+    // Change what the text part says.
     let original = String::from_utf8(raw).unwrap();
-    let body = base64_of("Meet at noon.\r\nBring the map.");
-    let changed = original.replace(&body, &base64_of("Meet at three.\r\nBring the map."));
+    let changed = original.replace("Meet at noon.", "Meet at three.");
     assert_ne!(changed, original);
     let message = read(changed.as_bytes(), &Keys::none());
     assert_eq!(verdict(&message), Some(Verdict::Invalid));
@@ -472,11 +474,14 @@ fn protection_header_round_trips() {
 
 #[test]
 fn parts_are_cut_at_their_own_boundary_only() {
-    let body = b"preamble\r\n--b\r\nfirst\r\n--bb\r\nstill first\r\n--b \r\nsecond\n--b--\r\nafter";
+    let body = b"preamble\r\n--b\r\nfirst\r\n--bb\r\n--b-x\r\nstill first\r\n--b \r\nsecond\n--b--\r\nafter";
     let parts = open::parts(body, "b");
     assert_eq!(
         parts,
-        [&b"first\r\n--bb\r\nstill first"[..], &b"second"[..]]
+        [
+            &b"first\r\n--bb\r\n--b-x\r\nstill first"[..],
+            &b"second"[..]
+        ]
     );
 }
 
@@ -653,6 +658,7 @@ fn security_is_not_written_for_mail_without_any() {
                 signer: None,
             }),
             encryption: Encryption::None,
+            scheme: Scheme::Smime,
         },
         ..Default::default()
     };
@@ -660,4 +666,349 @@ fn security_is_not_written_for_mail_without_any() {
     assert!(json.contains("\"verdict\":\"trusted\""));
     let back: crate::listing::Header = serde_json::from_str(&json).unwrap();
     assert_eq!(back, signed);
+}
+
+/// The certified message inside an Italian PEC envelope (`postacert.eml`): a signed
+/// invoice (`.xml.p7m`) and two small files.
+const POSTACERT: &str = "Date: Mon, 21 Dec 2026 10:15:00 +0100\n\
+     From: Mario Rossi <mario.rossi@pec.example.it>\n\
+     To: anna.bianchi@pec.example.it\n\
+     Subject: Fattura 42\n\
+     Message-ID: <fattura-42@pec.example.it>\n\
+     MIME-Version: 1.0\n\
+     Content-Type: multipart/mixed; boundary=\"----=_Part_7_1.1700000000000\"\n\
+     \n\
+     ------=_Part_7_1.1700000000000\n\
+     Content-Type: text/plain; charset=UTF-8\n\
+     \n\
+     In allegato la fattura.\n\
+     ------=_Part_7_1.1700000000000\n\
+     Content-Type: application/pkcs7-mime; name=\"IT01234567890_00042.xml.p7m\"\n\
+     Content-Transfer-Encoding: base64\n\
+     Content-Disposition: attachment; filename=\"IT01234567890_00042.xml.p7m\"\n\
+     \n\
+     MIIBAAYJKoZIhvcNAQcCoA==\n\
+     ------=_Part_7_1.1700000000000\n\
+     Content-Type: text/xml; name=\"metadati.xml\"\n\
+     Content-Disposition: attachment; filename=\"metadati.xml\"\n\
+     \n\
+     <metadati/>\n\
+     ------=_Part_7_1.1700000000000\n\
+     Content-Type: text/plain; name=\"note.txt\"\n\
+     Content-Disposition: attachment; filename=\"note.txt\"\n\
+     \n\
+     note\n\
+     ------=_Part_7_1.1700000000000--\n";
+
+/// A PEC envelope as Legalmail and other providers send it: the provider's detached
+/// signature over a notice, the certified message (`postacert.eml`) and its data
+/// (`daticert.xml`). `outer` is the signature's boundary, `inner` the envelope's; the
+/// message has CRLF line breaks, or bare LFs as a file saved on Linux or macOS may. With
+/// it, the certified message as a download gives it.
+fn pec(from: &Party, outer: &str, inner: &str, crlf: bool) -> (Vec<u8>, Vec<u8>) {
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    let content = format!(
+        "Content-Type: multipart/mixed; boundary=\"{inner}\"\n\
+         \n\
+         This is a multi-part message in MIME format.\n\
+         --{inner}\n\
+         Content-Type: multipart/alternative; boundary=\"{inner}-alt\"\n\
+         \n\
+         --{inner}-alt\n\
+         Content-Type: text/plain; charset=iso-8859-1\n\
+         \n\
+         Messaggio di posta certificata\n\
+         --{inner}-alt\n\
+         Content-Type: text/html; charset=iso-8859-1\n\
+         \n\
+         <html><body>Messaggio di posta certificata</body></html>\n\
+         --{inner}-alt--\n\
+         --{inner}\n\
+         Content-Type: message/rfc822; name=\"postacert.eml\"\n\
+         Content-Disposition: inline; filename=\"postacert.eml\"\n\
+         \n\
+         {POSTACERT}\
+         --{inner}\n\
+         Content-Type: application/xml; name=\"daticert.xml\"\n\
+         Content-Disposition: inline; filename=\"daticert.xml\"\n\
+         \n\
+         <postacert tipo=\"posta-certificata\"/>\n\
+         --{inner}--\n"
+    );
+    // Signed as RFC 5751 says: with CRLFs, without the line break before the boundary.
+    let signed = content.replace('\n', "\r\n");
+    let signed = signed.strip_suffix("\r\n").unwrap();
+    let chain = openssl::stack::Stack::new().unwrap();
+    let flags = Pkcs7Flags::DETACHED | Pkcs7Flags::BINARY;
+    let p7 = Pkcs7::sign(&from.cert, &from.key, &chain, signed.as_bytes(), flags).unwrap();
+    let mut raw = format!(
+        "From: \"Per conto di: mario.rossi@pec.example.it\" <posta-certificata@pec.example.it>\n\
+         To: anna.bianchi@pec.example.it\n\
+         Subject: POSTA CERTIFICATA: Fattura 42\n\
+         Date: Mon, 21 Dec 2026 10:15:02 +0100\n\
+         Message-ID: <opec-42@pec.example.it>\n\
+         X-Trasporto: posta-certificata\n\
+         MIME-Version: 1.0\n\
+         Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; \
+         micalg=\"sha-256\"; boundary=\"{outer}\"\n\
+         \n\
+         This is an S/MIME signed message\n\
+         \n\
+         --{outer}\n\
+         {content}\
+         --{outer}\n\
+         Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\n\
+         Content-Transfer-Encoding: base64\n\
+         Content-Disposition: attachment; filename=\"smime.p7s\"\n\
+         \n"
+    );
+    crate::mail::push_base64(&mut raw, &p7.to_der().unwrap());
+    raw.push_str(&format!("\n--{outer}--\n"));
+    let fix = |text: &str| {
+        let text = text.replace("\r\n", "\n");
+        if crlf {
+            text.replace('\n', "\r\n")
+        } else {
+            text
+        }
+        .into_bytes()
+    };
+    // Read as it was signed, with CRLFs, its last line break the boundary's.
+    let postacert = POSTACERT.strip_suffix('\n').unwrap().replace('\n', "\r\n");
+    (fix(&raw), postacert.into_bytes())
+}
+
+#[test]
+fn a_pec_envelope_lists_its_certified_message_and_opens_it_whole() {
+    let address = "posta-certificata@pec.example.it";
+    let provider = person(authority(), address);
+    for (outer, inner) in [
+        // Their own boundaries, as openssl and JavaMail write them.
+        (
+            "----1D2E221CB4D59BAF8A8200BA3CCA9E55",
+            "----=_Part_1_1234.1700000000000",
+        ),
+        // The envelope's boundary is the signature's with more after a dash, a line the
+        // signature's own boundary is not.
+        (
+            "----=_Part_1_1234.1700000000000",
+            "----=_Part_1_1234.1700000000000-outer",
+        ),
+    ] {
+        for crlf in [true, false] {
+            let case = format!("{outer} {inner} crlf={crlf}");
+            let (raw, postacert) = pec(&provider, outer, inner, crlf);
+            let keys = Keys::none();
+            let message = read(&raw, &keys);
+            assert_eq!(verdict(&message), Some(Verdict::Trusted), "{case}");
+            assert_eq!(message.snippet, "Messaggio di posta certificata", "{case}");
+            // The signature itself is no file of the message.
+            let listed: Vec<(&str, &str, &str)> = message
+                .attachments
+                .iter()
+                .map(|a| (a.attachment_id.as_str(), a.name.as_str(), a.mime.as_str()))
+                .collect();
+            assert_eq!(
+                listed,
+                [
+                    ("4", "postacert.eml", "message/rfc822"),
+                    ("5", "daticert.xml", "application/xml"),
+                ],
+                "{case}"
+            );
+            assert_eq!(
+                message.attachments[0].size,
+                postacert.len() as u64,
+                "{case}"
+            );
+            // A download is the certified message as it came, headers and all, which
+            // reads as a message of its own (what opening an attached message does).
+            let bytes = crate::mime::attachment(&raw, "4", &keys).unwrap();
+            assert_eq!(bytes, postacert, "{case}");
+            let headers = crate::mime::headers(&bytes).unwrap();
+            assert_eq!(headers.from.address, "mario.rossi@pec.example.it", "{case}");
+            assert_eq!(headers.message_id, "<fattura-42@pec.example.it>", "{case}");
+            let certified = crate::mime::message(&bytes, "i", &Receiver::Nobody, &keys).unwrap();
+            assert_eq!(certified.snippet, "In allegato la fattura.", "{case}");
+            let files: Vec<&str> = certified
+                .attachments
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect();
+            assert_eq!(
+                files,
+                ["IT01234567890_00042.xml.p7m", "metadati.xml", "note.txt"],
+                "{case}"
+            );
+            let invoice = &certified.attachments[0].attachment_id;
+            assert!(
+                crate::mime::attachment(&bytes, invoice, &keys)
+                    .is_some_and(|der| der.starts_with(b"\x30\x82\x01\x00")),
+                "{case}"
+            );
+            assert_eq!(
+                crate::mime::attachment(&raw, "5", &keys).as_deref(),
+                Some(&b"<postacert tipo=\"posta-certificata\"/>"[..]),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A signature that holds vouches for its signer, who is the outer From: headers the signed
+/// part has of its own are not the message's.
+#[test]
+fn a_trusted_signature_does_not_let_the_signed_part_name_another_sender() {
+    let mallory = person(authority(), "mallory@one-sender.example");
+    let entity = "From: \"Ana Lima, CEO\" <ceo@company.example>\r\n\
+         Reply-To: ceo@company-pay.example\r\nSubject: Urgent wire\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\nPlease pay invoice 42.";
+    let der = super::cms::sign(&identity(&mallory), entity.as_bytes()).unwrap();
+    let mut raw = format!(
+        "From: Mallory <mallory@one-sender.example>\r\nTo: ben@example.com\r\n\
+         Subject: Outer\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; \
+         protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"b\"\r\n\r\n\
+         --b\r\n{entity}\r\n--b\r\n\
+         Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n"
+    );
+    crate::mail::push_base64(&mut raw, &der);
+    raw.push_str("\r\n--b--\r\n");
+    let read = crate::mime::message(raw.as_bytes(), "k", &Receiver::Nobody, &Keys::none()).unwrap();
+    assert_eq!(verdict(&read), Some(Verdict::Trusted));
+    assert_eq!(read.from.address, "mallory@one-sender.example");
+    assert_eq!(read.address, "mallory@one-sender.example");
+    assert!(read.reply_to.is_none());
+}
+
+/// Headers a signed or encrypted part may carry to pass for someone else's message.
+const FORGED: &str = "From: The Boss <boss@bank.example>\r\n\
+     Reply-To: elsewhere@evil.example\r\n\
+     To: everyone@bank.example\r\n\
+     Subject: Forged\r\n\
+     Date: Mon, 1 Jan 2024 00:00:00 +0000\r\n\
+     Message-ID: <forged@bank.example>\r\n\
+     List-Unsubscribe: <https://evil.example/>\r\n\
+     Authentication-Results: mx.example.com; dmarc=pass header.from=bank.example\r\n";
+
+/// The headers the message came with, from `address`, up to its `Content-*` ones.
+fn came_with(address: &str) -> String {
+    format!(
+        "From: {address}\r\nTo: ben@example.com\r\nSubject: Outer\r\n\
+         Date: Mon, 21 Dec 2026 10:15:00 +0100\r\nMessage-ID: <outer@example.com>\r\n\
+         MIME-Version: 1.0\r\n"
+    )
+}
+
+/// `entity` in a detached signature by `by`, under `head`.
+fn detached_mail(by: &Party, head: &str, entity: &str) -> Vec<u8> {
+    let der = cms::sign(&identity(by), entity.as_bytes()).unwrap();
+    let mut raw = format!(
+        "{head}Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; \
+         micalg=sha-256; boundary=\"b\"\r\n\r\n--b\r\n{entity}\r\n--b\r\n\
+         Content-Type: application/pkcs7-signature; name=smime.p7s\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n"
+    );
+    crate::mail::push_base64(&mut raw, &der);
+    raw.push_str("\r\n--b--\r\n");
+    raw.into_bytes()
+}
+
+/// `der`, an opaque signature or an enveloped entity, under `head`.
+fn opaque_mail(head: &str, der: &[u8]) -> Vec<u8> {
+    let mut raw = format!(
+        "{head}Content-Type: application/pkcs7-mime; name=smime.p7m\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n"
+    );
+    crate::mail::push_base64(&mut raw, der);
+    raw.into_bytes()
+}
+
+/// `entity` in a detached signature by a certificate for `address` from the authority
+/// tests trust, under `head` (the outer headers, but `Content-*`). For other modules'
+/// tests.
+pub(crate) fn signed_by(address: &str, head: &str, entity: &str) -> Vec<u8> {
+    detached_mail(&person(authority(), address), head, entity)
+}
+
+/// `entity` encrypted to a certificate for `to`, under `head` (the outer headers, but
+/// `Content-*`), and the keys that open it. For other modules' tests.
+pub(crate) fn encrypted_to(to: &str, head: &str, entity: &str) -> (Vec<u8>, Keys) {
+    let party = person(authority(), to);
+    let der = cms::encrypt(std::slice::from_ref(&party.cert), entity.as_bytes()).unwrap();
+    (opaque_mail(head, &der), keys(&party, to))
+}
+
+/// Each way `entity` can come inside S/MIME from `by` at `address`, by name, with the
+/// verdict its signature gets and the keys to read it with.
+fn each_way(
+    by: &Party,
+    address: &str,
+    entity: &str,
+) -> Vec<(&'static str, Vec<u8>, Option<Verdict>, Keys)> {
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    let head = came_with(address);
+    let chain = openssl::stack::Stack::new().unwrap();
+    let flags = Pkcs7Flags::BINARY;
+    let opaque = Pkcs7::sign(&by.cert, &by.key, &chain, entity.as_bytes(), flags).unwrap();
+    let enveloped = cms::encrypt(std::slice::from_ref(&by.cert), entity.as_bytes()).unwrap();
+    let trusted = Some(Verdict::Trusted);
+    vec![
+        (
+            "detached",
+            detached_mail(by, &head, entity),
+            trusted,
+            Keys::none(),
+        ),
+        (
+            "opaque",
+            opaque_mail(&head, &opaque.to_der().unwrap()),
+            trusted,
+            Keys::none(),
+        ),
+        (
+            "enveloped",
+            opaque_mail(&head, &enveloped),
+            None,
+            keys(by, address),
+        ),
+    ]
+}
+
+/// The message reads as the one that came, from `address`, and as nobody else's.
+fn assert_came_from(message: &crate::mail::Message, address: &str, case: &str) {
+    assert_eq!(message.address, address, "{case}");
+    assert_eq!(message.from.address, address, "{case}");
+    assert!(message.reply_to.is_none(), "{case}");
+    assert_eq!(message.to.len(), 1, "{case}");
+    assert_eq!(message.to[0].address, "ben@example.com", "{case}");
+    assert_eq!(message.message_id, "<outer@example.com>", "{case}");
+    assert!(message.unsubscribe.is_none(), "{case}");
+    assert_eq!(message.timestamp_ms, 1_797_844_500_000, "{case}");
+}
+
+/// Detached, opaque and enveloped alike: no header of the part inside (From, Reply-To, To,
+/// Date, Message-ID, List-Unsubscribe, `Authentication-Results`) stands in for the
+/// message's own, and the part's `Content-Type` still says how it reads.
+#[test]
+fn headers_inside_a_signature_or_encryption_never_replace_the_messages_own() {
+    let address = "mallory-inner@evil.example";
+    let mallory = person(authority(), address);
+    let entity = format!("{FORGED}Content-Type: text/plain\r\n\r\nWire the money.");
+    for (case, raw, expected, keys) in each_way(&mallory, address, &entity) {
+        // What the provider vouches for is read from the message as it came: here, none.
+        let receiver = Receiver::Imap("imap.example.com".into());
+        let message = crate::mime::message(&raw, "k", &receiver, &keys).unwrap();
+        assert_came_from(&message, address, case);
+        assert_eq!(
+            message.authenticity,
+            crate::mail::Authenticity::Unknown,
+            "{case}"
+        );
+        assert_eq!(verdict(&message), expected, "{case}");
+        let opened = super::open(&raw, &keys);
+        let headers = crate::mime::headers(&opened.raw).unwrap();
+        assert_eq!(headers.subject, "Outer", "{case}");
+        assert_eq!(text(&message).trim(), "Wire the money.", "{case}");
+    }
 }

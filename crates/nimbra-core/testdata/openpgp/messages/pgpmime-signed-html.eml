@@ -1,0 +1,52 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Draft agenda
+Date: Tue, 22 Dec 2026 10:05:00 +0100
+Message-ID: <signed-html-0002@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha512;
+ protocol="application/pgp-signature";
+ boundary="------------signed-0002"
+
+This is an OpenPGP/MIME signed message (RFC 4880 and 3156)
+--------------signed-0002
+Content-Type: multipart/alternative; boundary="------------alt-0002"
+
+--------------alt-0002
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hi Bob,
+
+The draft agenda is below. Reply with anything missing.
+
+1. Release review
+2. Roadmap
+
+Alice
+
+--------------alt-0002
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<html><body><p>Hi Bob,</p>
+<p>The draft agenda is below. Reply with anything missing.</p>
+<ol><li>Release review</li><li><b>Roadmap</b></li></ol>
+<p>Alice</p></body></html>
+
+--------------alt-0002--
+
+--------------signed-0002
+Content-Type: application/pgp-signature; name="OpenPGP_signature.asc"
+Content-Description: OpenPGP digital signature
+Content-Disposition: attachment; filename="OpenPGP_signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iIgEABYKADAWIQT7gpB2btOyROUVJE741/WdezAkmQUCaypILhIcYWxpY2VAZXhh
+bXBsZS5vcmcACgkQ+Nf1nXswJJnlZQEAgy9bGy13aZ1/BLcSU/2hD4I3xn9EP0KS
+qTu09oFLEeUBALkn19JizREOovvLFclAGt4zgwihSP0McfZDzCPpE1YI
+=OmC+
+-----END PGP SIGNATURE-----
+
+--------------signed-0002--

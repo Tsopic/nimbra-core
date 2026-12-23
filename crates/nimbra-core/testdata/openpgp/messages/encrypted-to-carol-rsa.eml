@@ -1,0 +1,43 @@
+From: Alice Example <alice@example.org>
+To: Carol Example <carol@example.org>
+Subject: Contract draft
+Date: Tue, 22 Dec 2026 11:30:00 +0100
+Message-ID: <to-carol-0016@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted;
+ protocol="application/pgp-encrypted";
+ boundary="------------enc-0016"
+
+This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)
+--------------enc-0016
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--------------enc-0016
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hQGMAwD4cfH3NQBGAQv/UpbLKwy7fS7x9vQunqBsrjf2Ibt88yFC9F7rUWVcwiN9
+yLufncu3j0WuhUNsDO7GlSQ9EkBHQrrAsXjNmTuf9BwHJrcE6MuFchTc9rg8q5mv
+UsEh9Fh4otXS4vXAhTaFY7SPrCFbSjemi/JJtWJcSFMdCaYYnDzNL0gXpl7jOJEJ
+F/9/38/aawXGnHkUFUpwlUzR7V86trVxgzgrdy9w8rCutOYvMF4HtBcDu627HzUi
+n32CcQjRlKkLR3lfqN3+Xdr2TVxfBSvFGCxYNVzPVnU+FP/AbZT3BdB2kvbQMMS2
+OLVj8stq1MVlz/aGsCwAW4dPVlBdiBV0HAFjoZ/gy8cnj9WO/oWhDhyUPmMnZ/Vw
+5r8D0OY64pfkLHsFKxoc3avARrVQsxghJWmP2DHNS6vqyFSlvSA56J+A6dgpHl72
+s/gKleE6BEDvOCduvMsVS+F6NRFbOkP7z+HSWoL6XfshhbdxYqTa0oOg2LAEprcA
+E2walVGr+Tux8qhiYdbkhF4DpuoqUaoH4a8SAQdAPc+NB+JEkuxRq3UbazLH8q+O
+y2StN2EOzvMCYU+oXmowA0yJQAaaYtQ5XN478RJttmneMScI73Z7iZM2X4jSB3tD
+4+uW36nhFBfAs1HYXU1l0sAPAYEAImX+jGb4XCFqJdfecGykXEFFOH5EALZMNZcH
+yPjaqPLIdmJdGGB++pPhgL4ANdy2G4xNJ01L6RB4IBITlfX9oMsOI339Yz6gfp9W
+CeZpDn7JP9URPiFDnMT0a56TaMccn1ywSDln+1ag+HmqEMEiq4WAXD7YWX8GoDPH
+z+2dNhoDKJ0obrV8i7ODeGDeeav42/tWk5UlHXJ4afwrv/XRZCthRAbqx563aY2d
+xMhOfvA+GTlKDHrnzezgQw95xGLkyNmD279IK9HgehA/
+=lrIf
+-----END PGP MESSAGE-----
+
+--------------enc-0016--

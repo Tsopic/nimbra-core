@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use crate::mail::{self, Summary};
-use crate::settings::{BadgeCount, MarkRead};
+use crate::settings::{BadgeCount, CategoryStyle, MarkRead};
 use crate::store::Store;
 
 /// New mail named in notifications of its own; the rest are summed up in one.
@@ -211,14 +211,64 @@ impl Deduplicator {
             .filter(|id| !dropped.contains(id.as_str()))
             .cloned()
             .collect();
+        // `fresh` has mail that is not told about too (`new_important_mail`).
+        let more = news.more + surviving.len().saturating_sub(NAMED);
         surviving.truncate(NAMED);
-        let more = fresh.len().saturating_sub(surviving.len());
         NewMail {
             fresh,
             named: surviving,
             more,
         }
     }
+}
+
+/// `new_mail` for an account that notifies only for important mail
+/// (`Settings::notifies_only`): only the threads `important` lets through are named and
+/// counted. `fresh` keeps them all (lists still show the rest). Rows that cannot be read
+/// notify, as with `new_mail`.
+pub fn new_important_mail(
+    client: &mail::Client,
+    store: Option<&Store>,
+    fresh: Vec<String>,
+    style: CategoryStyle,
+) -> NewMail {
+    if style == CategoryStyle::Off {
+        return new_mail(client, store, fresh);
+    }
+    let fresh = match store {
+        Some(store) => crate::blocking::screen(client, store, fresh),
+        None => fresh,
+    };
+    let Ok(rows) = client.summaries(&fresh, false) else {
+        return new_mail(client, None, fresh);
+    };
+    let mut told = rows
+        .into_iter()
+        .flatten()
+        .filter(|row| important(style, &row.labels));
+    let named: Vec<Summary> = told.by_ref().take(NAMED).collect();
+    let more = told.count();
+    NewMail { fresh, named, more }
+}
+
+/// Whether a thread with these labels is worth a notification under `style`: People and
+/// Notifications with Categories, Important with Important and Other. A thread not sorted
+/// (no category label) always is, and so is one outside the inbox (Notify about: All
+/// folders): only the inbox is sorted.
+pub fn important(style: CategoryStyle, labels: &[String]) -> bool {
+    let wanted: &[&str] = match style {
+        CategoryStyle::Off => return true,
+        CategoryStyle::Categories => &[
+            "CATEGORY_PERSONAL",
+            "CATEGORY_UPDATES",
+            "CATEGORY_FORUMS",
+            "CATEGORY_SOCIAL",
+        ],
+        CategoryStyle::ImportantOther => &["CATEGORY_PERSONAL", "CATEGORY_UPDATES"],
+    };
+    !labels.iter().any(|l| l == "INBOX")
+        || !labels.iter().any(|l| l.starts_with("CATEGORY_"))
+        || labels.iter().any(|l| wanted.contains(&l.as_str()))
 }
 
 /// When an opened thread counts as read: at once, after `MARK_READ_DELAY`, or only when
@@ -278,6 +328,58 @@ pub fn badge(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_important_categories_notify_and_unsorted_mail_always_does() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        for (id, category) in [
+            ("people", Some("CATEGORY_PERSONAL")),
+            ("notice", Some("CATEGORY_UPDATES")),
+            ("list", Some("CATEGORY_FORUMS")),
+            ("news", Some("CATEGORY_PROMOTIONS")),
+            ("unsorted", None),
+        ] {
+            let labels: Vec<&str> = ["INBOX", "UNREAD"].into_iter().chain(category).collect();
+            fake.add(crate::testing::Fake::thread(id, &labels, 1));
+        }
+        // Gmail keeps a category on mail filed out of the inbox.
+        fake.add(crate::testing::Fake::thread(
+            "filed",
+            &["Label_1", "CATEGORY_PROMOTIONS", "UNREAD"],
+            1,
+        ));
+        let client: Arc<mail::Client> = fake.clone();
+        assert!(important(
+            CategoryStyle::ImportantOther,
+            &client.summary("filed", false).unwrap().labels
+        ));
+        let all = || -> Vec<String> {
+            ["people", "notice", "list", "news", "unsorted"]
+                .map(String::from)
+                .to_vec()
+        };
+        let told = |style| {
+            let news = new_important_mail(&*client, None, all(), style);
+            assert_eq!(news.fresh, all(), "lists still get every arrival");
+            (
+                news.named.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                news.more,
+            )
+        };
+        assert_eq!(
+            told(CategoryStyle::ImportantOther),
+            (vec!["people".into(), "notice".into(), "unsorted".into()], 0)
+        );
+        assert_eq!(
+            told(CategoryStyle::Categories),
+            (vec!["people".into(), "notice".into(), "list".into()], 1),
+            "Newsletters do not notify"
+        );
+        assert_eq!(
+            told(CategoryStyle::Off),
+            (vec!["people".into(), "notice".into(), "list".into()], 2)
+        );
+    }
+
     use super::*;
     use std::sync::Arc;
 
@@ -454,6 +556,20 @@ mod tests {
         assert!(!disabled.is_duplicate_at("<a@example.com>", t0));
     }
 
+    /// `new_important_mail` keeps in `fresh` the mail it does not tell about: that is not
+    /// counted once duplicates are left out.
+    #[test]
+    fn filter_new_mail_counts_only_what_was_to_be_told() {
+        let news = NewMail {
+            fresh: vec!["important".into(), "promotion".into()],
+            named: vec![summary_with_id("important", Some("<m1@example.com>"))],
+            more: 0,
+        };
+        let told = Deduplicator::new().filter_new_mail(&news, |_| false, true);
+        assert_eq!(told.fresh, news.fresh);
+        assert_eq!((told.named.len(), told.more), (1, 0));
+    }
+
     #[test]
     fn filter_new_mail_deduplicates_named_overflow_and_respects_record_flag() {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
@@ -470,7 +586,7 @@ mod tests {
                 summary_with_id("t4", Some("<m4@example.com>")),
                 summary_with_id("t5", None),
             ],
-            more: 2,
+            more: 0,
         };
 
         // Muted account (record = false): does not pollute deduplicator.

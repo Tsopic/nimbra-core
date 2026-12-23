@@ -25,6 +25,7 @@
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -402,6 +403,9 @@ pub struct Tokens {
     mail: Mutex<Option<(String, SystemTime)>>,
     /// The same for sending mail through Graph (`SEND_SCOPE`).
     send: Mutex<Option<(String, SystemTime)>>,
+    /// The sign-in does not allow sending through Graph (`send_token` was refused it), so
+    /// it is not asked again before each send: only a new sign-in (new `Tokens`) can.
+    no_send: AtomicBool,
     /// No renewal goes on past this (`with_deadline`): the notification extension's time.
     deadline: Option<Instant>,
 }
@@ -416,6 +420,7 @@ impl Tokens {
             graph: Mutex::new(None),
             mail: Mutex::new(None),
             send: Mutex::new(None),
+            no_send: AtomicBool::new(false),
             deadline: None,
         }
     }
@@ -551,8 +556,21 @@ impl Tokens {
     /// `NeedsConsent` when the sign-in does not allow it (only one asked with `with_send`
     /// does, or a later one of the same account): the mail goes over SMTP then. Blocking
     /// (network when it is renewed).
+    ///
+    /// A refusal is remembered for this sign-in, so the sends after it go straight over
+    /// SMTP, without a token request first.
     pub fn send_token(&self) -> Result<String> {
-        self.graph_token_for(&self.send, SEND_SCOPE)
+        if self.no_send.load(Ordering::Relaxed) {
+            return Err(NeedsConsent.into());
+        }
+        let token = self.graph_token_for(&self.send, SEND_SCOPE);
+        if token
+            .as_ref()
+            .is_err_and(|error| error.is::<NeedsConsent>())
+        {
+            self.no_send.store(true, Ordering::Relaxed);
+        }
+        token
     }
 
     /// A Graph token for `scope`, kept in `slot`. A refusal is never a sign-out (the mail's
@@ -622,6 +640,7 @@ impl Tokens {
             graph: Mutex::new(self.graph.lock().unwrap().clone()),
             mail: Mutex::new(self.mail.lock().unwrap().clone()),
             send: Mutex::new(self.send.lock().unwrap().clone()),
+            no_send: AtomicBool::new(self.no_send.load(Ordering::Relaxed)),
             deadline: self.deadline,
         })
     }
@@ -1273,6 +1292,52 @@ mod tests {
         let error = tokens.access_token().unwrap_err();
         assert!(matches!(error.downcast_ref::<SignedOut>(), Some(out) if out.account == "f2"));
         assert_eq!(stored_refresh_token("f2").unwrap(), None);
+    }
+
+    #[test]
+    fn a_sign_in_without_send_consent_is_asked_only_once() {
+        let server = token_server("never");
+        store_refresh_token("f4", "old").unwrap();
+        let tokens = Tokens::new(config(), "old".into(), "f4".into());
+        for _ in 0..3 {
+            assert!(tokens.send_token().unwrap_err().is::<NeedsConsent>());
+        }
+        assert_eq!(server.requests(), 1);
+        // Graph's other tokens are not refused for it.
+        assert!(tokens.mail_token().unwrap_err().is::<NeedsConsent>());
+        assert_eq!(server.requests(), 2);
+        // Signing in again (asking to send) makes a new sign-in, which is asked.
+        let again = Tokens::new(config().with_send(), "old".into(), "f4".into());
+        assert!(again.send_token().unwrap_err().is::<NeedsConsent>());
+        assert_eq!(server.requests(), 3);
+    }
+
+    #[test]
+    fn a_failed_send_token_request_is_not_taken_for_a_refusal() {
+        use crate::fetching::serve::{Reply, Server};
+        crate::testing::keychain_in_memory();
+        let server = Server::start(&["login.microsoftonline.com"]);
+        let down = std::sync::Arc::new(AtomicBool::new(true));
+        let still_down = down.clone();
+        server.handle(move |_| {
+            Some(if still_down.load(Ordering::Relaxed) {
+                Reply::json(
+                    503,
+                    &serde_json::json!({"error": "temporarily_unavailable"}),
+                )
+            } else {
+                Reply::json(
+                    200,
+                    &serde_json::json!({"access_token": "send", "expires_in": 3600}),
+                )
+            })
+        });
+        store_refresh_token("f5", "old").unwrap();
+        let tokens = Tokens::new(config().with_send(), "old".into(), "f5".into());
+        let error = tokens.send_token().unwrap_err();
+        assert!(!error.is::<NeedsConsent>(), "{error:#}");
+        down.store(false, Ordering::Relaxed);
+        assert_eq!(tokens.send_token().unwrap(), "send");
     }
 
     #[test]

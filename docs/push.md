@@ -19,6 +19,9 @@ of it. Only the iOS app uses push: the Mac app's sign-ins ask for what they alwa
   arrive (`background` or `alert`). The server allows 30 registrations a day per device, devices
   and accounts together: register only when the token, environment or mode changed, or about once
   a day.
+  An Android device registers with `registerPushDeviceFcm` instead: `POST /v1/devices` with
+  `{"platform": "fcm", "fcmToken": "<its FCM registration token>"}` (32 to 4096 of
+  `A-Z a-z 0-9 _ : -`), and no `env` or `gmailMode`: FCM pushes are data-only. The same 30 a day.
 - **An account** (`enablePush(accountId:target:existing:)`, `renewPush`, `disablePush`). Pass the
   registration kept for the account as `existing` when enabling it again: it is ended first (at
   the server, and a Graph subscription at Graph, best effort), so no old one stays alive.

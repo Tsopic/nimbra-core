@@ -142,6 +142,39 @@ impl Client {
         self.read_emails(&emails)
     }
 
+    /// `read_thread` for several threads (`Provider::threads`): their messages' structure
+    /// in one request (`threads_messages`), then each thread's read as `read_thread` reads
+    /// it. When that request is refused (too large, a server that reads fewer at once),
+    /// one thread at a time.
+    pub(super) fn read_threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        let mut properties = META.to_vec();
+        properties.push("bodyStructure");
+        let emails = match self.threads_messages(ids, &properties) {
+            Ok(emails) => emails,
+            // Offline, signed out, the server too busy: every thread waits.
+            Err(error)
+                if crate::mail::retry_later(&error) || error.is::<crate::mail::SignedOut>() =>
+            {
+                let mut errors = crate::mail::Errors::new(error);
+                return ids.iter().map(|_| Err(errors.next())).collect();
+            }
+            Err(_) => return ids.iter().map(|id| self.read_thread(id)).collect(),
+        };
+        ids.iter()
+            .map(|id| {
+                let mine: Vec<Email> = emails
+                    .iter()
+                    .filter(|email| email.thread_id == *id)
+                    .cloned()
+                    .collect();
+                if mine.is_empty() {
+                    return Err(gone("conversation"));
+                }
+                self.read_emails(&mine)
+            })
+            .collect()
+    }
+
     /// One message of a message row (`Provider::message`, `id` its row's): read as
     /// `read_thread` reads each. Blocking (network: one request, and its blob unless kept).
     pub(super) fn read_message(&self, id: &str) -> Result<Message> {
@@ -177,7 +210,7 @@ impl Client {
         let mut messages = Vec::new();
         // One message for each Message-ID (`by_message`): the account's own when any copy
         // of it is.
-        let copies = super::by_message(emails, mailboxes.role_id("trash"));
+        let copies = super::by_message(emails, &mailboxes);
         // The metadata request loaded the session. If the server just invalidated
         // it, keep this read sequential until the new budget is known.
         let limit = self
@@ -213,6 +246,7 @@ impl Client {
                         message.timestamp_ms = email.received_ms;
                     }
                     message.own_copy = copies.iter().any(|copy| mailboxes.own_copy(copy));
+                    message.draft = crate::mail::is_unsent(&mailboxes.labels_of_copies(copies));
                     // Unread: it arrived (a copy not the user's own, as mail to oneself has) and
                     // no such copy is seen.
                     let mut arrived = copies.iter().filter(|copy| !mailboxes.own_copy(copy));

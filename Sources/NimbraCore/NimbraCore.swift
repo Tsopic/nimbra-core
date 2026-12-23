@@ -1109,6 +1109,114 @@ public func FfiConverterTypeDnsResolver_lift(_ handle: UInt64) throws -> DnsReso
 public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
+     * Gives a newly added account its first signature, as the Mac does: `line` (the app's
+     * translation of "Sent with Nimbra"), with the word "Nimbra" a link to nimbra.me. Only
+     * when the account has no signature yet (a shared one counts): call it once, right
+     * after the account is added, never again, so one the user edits or deletes is never
+     * put back. Disk.
+     */
+    func addSentWithSignature(accountId: String, line: String) throws 
+    
+    /**
+     * Adds a Microsoft 365 shared mailbox to a Microsoft account, once Microsoft lets the
+     * account's user into it: an IMAP sign-in with the account's own sign-in and the
+     * mailbox's address (`accounts::check_shared_mailbox`). Refused (`invalid`, with words
+     * to show) before Microsoft is asked when it is not an address, is the account's own
+     * address or an alias, is there already, the account is not Microsoft's or has as many
+     * as it opens; then `failed` when the user has no Full Access to it or IMAP is off for
+     * it (Exchange does not tell them apart), `signed_out` or `offline`. The account
+     * connects again with it: its folders come with `labels` (`Label::shared`). Network.
+     */
+    func addSharedMailbox(accountId: String, address: String) throws 
+    
+    /**
+     * The colour picked for the avatar of `address` (any case) where no picture shows
+     * (`#rrggbb`, one of `color_palette()`), if one was; the user's own addresses too.
+     * Memory only.
+     */
+    func avatarColor(address: String)  -> String?
+    
+    /**
+     * Keeps a Space's accounts' unread off the badge, or counts it again
+     * (`Space::hidden_from_badge`); their new mail still notifies. Disk.
+     */
+    func hideSpaceFromBadge(spaceId: String, hidden: Bool) throws 
+    
+    /**
+     * Mutes an account's new mail, or not (`Account::muted`), as Settings › Notifications
+     * does on the Mac: it still syncs and shows its unread in the app, but sends no
+     * notification (`SyncResult::notify` is false), even in All inboxes, and is left off
+     * the badge. The Mac and a settings backup share it. Disk.
+     */
+    func muteAccount(accountId: String, muted: Bool) throws 
+    
+    /**
+     * Whether new mail of the account notifies, as `check_for_changes` decides it:
+     * notifications on, the account neither muted nor turned off, and its Space not muted.
+     * For a push that arrives while the app runs (the Notification Service Extension reads
+     * no settings: the app shares this with it, as it shares the blocked senders). Memory
+     * only.
+     */
+    func notifiesAccount(accountId: String)  -> Bool
+    
+    /**
+     * Takes a shared mailbox (by address, any case) off an account; the account connects
+     * again without it. Whether it had it. Disk.
+     */
+    func removeSharedMailbox(accountId: String, address: String) throws  -> Bool
+    
+    /**
+     * The folders the account uses for Archive, Trash, Spam, Sent and Drafts, in the order
+     * Settings lists them: each the one chosen, and the server's own. Gmail has only
+     * Archive (a label Done adds as it takes mail out of the inbox). Opens the account; no
+     * network of its own (the server's folders as last listed: `labels` lists them).
+     */
+    func roleFolders(accountId: String) throws  -> [RoleFolder]
+    
+    /**
+     * Sets the addresses every message the account sends gets as Bcc (Always Bcc): each
+     * trimmed, kept only when it is an address and once (case aside), in the order given;
+     * none turns it off. The app puts them in Bcc as a message from the account starts
+     * (`Account::always_bcc`), where they can still be taken out, as on the Mac. The
+     * addresses kept. Disk.
+     */
+    func setAlwaysBcc(accountId: String, addresses: [String]) throws  -> [String]
+    
+    /**
+     * Picks the colour of the avatar of `address` where no picture shows: one of
+     * `color_palette()`'s (any case), or `None` (or any other colour) for the one its
+     * address gives. Shared with the Mac and a settings backup. Disk.
+     */
+    func setAvatarColor(address: String, color: String?) throws 
+    
+    /**
+     * Chooses the folder (`label_id`, one of the account's `labels`) the account uses for
+     * `role`, or the server's own with `None`. A folder chosen for another role is taken
+     * off it: one folder does one job. Gmail takes only Archive (`unsupported` for the
+     * rest). The account connects again to use it, as on the Mac: the next call opens it.
+     * Disk.
+     */
+    func setRoleFolder(accountId: String, role: FolderRole, labelId: String?) throws 
+    
+    /**
+     * Turns an account off: it stays with its sign-in, kept mail and settings
+     * (`Account::off`), but is no longer checked, listed, counted, notified about or sent
+     * from until it is turned on again: every call that opens it is refused (`invalid`,
+     * "This account is turned off..."), the every-account mailboxes and the badge leave it
+     * out, and it is no longer the default account. Its connection is closed; changes and
+     * messages waiting for the connection stay in its store until it is on again. Refused
+     * (`invalid`) while a message from it is still on its way (held for its undo time or
+     * out): try again once it went. The last account on stays on: then `false`, else
+     * whether it was turned off. Disk.
+     */
+    func turnAccountOff(accountId: String) throws  -> Bool
+    
+    /**
+     * Turns an account that was off on again, in its place. Whether it was off. Disk.
+     */
+    func turnAccountOn(accountId: String) throws  -> Bool
+    
+    /**
      * The backup of what is set up here, as the file's bytes (JSON) for the app to write
      * where the user picks (`settings_backup_file_name`): the preferences this app has,
      * and for each account how it is reached (Gmail, its servers, its JMAP server: never
@@ -1138,6 +1246,66 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func reviewSettingsBackup(bytes: Data) throws  -> BackupReview
     
     /**
+     * Always shows a sender's mail in `category` ("Always show in…"), or with `None` back
+     * in the one it says it is (Automatic). Refresh the mailboxes shown after: their
+     * conversations are sorted again. Kept on this device with the people the account
+     * learnt. On Gmail their inbox conversations (up to a page) are moved there too; one
+     * Gmail does not take keeps the choice for their next mail, and Automatic leaves them
+     * where they are. Refused (`invalid`) while Nimbra does not sort the account's inbox
+     * (`InboxCategories::choices` is empty: nothing may be moved on a Gmail that was not
+     * turned on), for what is not an address, and for the user's own. Network for Gmail,
+     * else disk.
+     */
+    func chooseSenderCategory(accountId: String, address: String, category: InboxCategory?) throws 
+    
+    /**
+     * How the account's inbox is divided and which of it notifies. Without
+     * `EngineConfig::inbox_categories`, as every account is then: Gmail's categories, off
+     * for the rest. Memory only.
+     */
+    func inboxCategories(accountId: String) throws  -> InboxCategories
+    
+    /**
+     * The category the user put a sender in (`choose_sender_category`); `None`: Automatic,
+     * what their mail says. Opens the account; no network of its own.
+     */
+    func senderCategory(accountId: String, address: String) throws  -> InboxCategory?
+    
+    /**
+     * Divides the account's inbox in `style`: `mailboxes` lists its categories from then
+     * on (ask again), and All inboxes' take the account in. An account that is not Gmail's
+     * is sorted on this device from what its mail's headers say, nothing learnt or sent
+     * anywhere; the first check after reads the headers of the inbox it has listed
+     * (network, in `refresh_mailbox` or `check_for_changes`). A Gmail account shows
+     * Gmail's own categories, changing nothing there (`set_sort_on_gmail`). In the
+     * settings backup, as on the Mac. `Unsupported` without
+     * `EngineConfig::inbox_categories`. Disk.
+     */
+    func setCategoryStyle(accountId: String, style: CategoryStyle) throws 
+    
+    /**
+     * Notifies only about the account's important inbox mail, or about all of it:
+     * People and Notifications with `Categories`, Important with `ImportantOther`;
+     * everything while its style is `Off`. `check_for_changes` then names and counts only
+     * those (`SyncResult::named`, `more_new`); `new_unread_inbox` still has them all, for
+     * the lists. Mail outside the inbox and mail in no category always notifies. In the
+     * settings backup, as on the Mac. `Unsupported` without
+     * `EngineConfig::inbox_categories`. Disk.
+     */
+    func setImportantOnly(accountId: String, on: Bool) throws 
+    
+    /**
+     * Also sorts a Gmail account's inbox on Gmail itself, or no longer: automated mail
+     * Gmail filed under Primary moves to the category it says it is, on every device the
+     * user reads Gmail on, as it is listed from then on. Off until turned on: say what it
+     * does first. Turned off, what was moved stays. Kept on this device alone, never in a
+     * backup, and forgotten with the account. Does nothing while the account's style is
+     * `Off`. `Unsupported` for any other kind of account, and without
+     * `EngineConfig::inbox_categories`. Disk.
+     */
+    func setSortOnGmail(accountId: String, on: Bool) throws 
+    
+    /**
      * What a reply, reply-all or forward of a thread's latest message starts with: its
      * subject, who it goes to (never the account itself nor one of its aliases, each once;
      * reply-all keeps Cc and, on the account's own message, Bcc where they were), the
@@ -1145,8 +1313,14 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * carries (a forward as an attachment: the message itself, as an `.eml`, and nothing
      * quoted), the account's default signature, and the address it is from (the alias the
      * message was sent to, else the account's own). `date_text` is that message's date as the app writes
-     * it (it goes into "On …, … wrote:"). From the device when the thread is kept with its
-     * messages, else fetched (network) and kept.
+     * it (it goes into "On …, … wrote:").
+     *
+     * `thread_id` may also be a message's row id (`messages_page`, `search_messages`): then
+     * it answers exactly that message, whatever came after it in its conversation, and
+     * `DraftStart::reply` names the conversation, so the answer joins it.
+     *
+     * From the device when the thread is kept with its messages; else, and always for a
+     * message's row, network.
      */
     func startAnswer(accountId: String, threadId: String, kind: AnswerKind, dateText: String) throws  -> DraftStart
     
@@ -1184,7 +1358,12 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Adds a JMAP account (Fastmail's, say) with an API token, at `session_url` (as
-     * `discover_jmap` found it, or typed in: HTTPS only). Checks first that the token opens
+     * `discover_jmap` found it, or typed in: HTTPS only). The token goes to that server: when
+     * it is of another organisation than the address (`JmapDiscovery::foreign_host`, or
+     * `jmap_foreign_host` for a typed URL), the app shows its name and gets the user's
+     * agreement first. A `.well-known/jmap` URL that redirects to another organisation is
+     * `invalid` with nothing sent, and after signing in only redirects within the same
+     * origin are followed. Checks first that the token opens
      * the session, may read and send mail, and sends as `email`; a refused token is
      * `invalid` with what to do, and nothing is kept. The token is kept in the Keychain,
      * never in the settings. An existing Fastmail account added over IMAP stays as it is.
@@ -1195,9 +1374,11 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Adds a JMAP account that signs in with its password (Stalwart's, and most servers'
      * other than Fastmail; an app password works too), at `session_url` as
-     * `discover_jmap` found it. `login` is the user name; when `None` the address signs in,
-     * and a password refused that looks like an API token is tried as one (Stalwart's API
-     * keys), so one field takes either. Checks
+     * `discover_jmap` found it. The password goes to that server: as for `add_jmap_account`,
+     * one of another organisation (`JmapDiscovery::foreign_host`, `jmap_foreign_host`) is
+     * shown to the user and agreed to first. `login` is the user name; when `None` the
+     * address signs in, and a password refused that looks like an API token is tried as
+     * one (Stalwart's API keys), so one field takes either. Checks
      * it as `add_jmap_account` does; a refused password is `invalid` with what to do, and
      * nothing is kept. The password is kept in the Keychain, never in the settings.
      * Network (the session and two requests), then Keychain and disk.
@@ -1242,8 +1423,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * The app icon's number: unread threads in every account's inbox, as last counted
      * (each account once), and while Preferences count all folders
      * (`badge_all_folders`) each account's unread in its own folders and labels as
-     * `count_unread_elsewhere` last counted it; 0 when the badge is off. Every Space's
-     * accounts count but a muted Space's. Disk.
+     * `count_unread_elsewhere` last counted it; 0 when the badge is off. As on the Mac,
+     * accounts turned off or muted (`mute_account`) do not count, nor those of a Space
+     * muted or kept off the badge (`hide_space_from_badge`). Disk.
      */
     func badgeCount() throws  -> UInt32
     
@@ -1265,8 +1447,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Blocks a sender, as the Mac does: on the account's list from now on, their threads
      * in the inbox put away in the Blocked label (made when there is none), and
-     * `thread_id` (theirs, open in `from`) moved there as Move to does. Their mail never
-     * notifies. Network.
+     * `thread_id` (theirs, open in `from`) moved there as Move to does (for a message's row
+     * id, that message). Their mail never notifies. Network.
      */
     func blockSender(accountId: String, address: String, threadId: String?, from: Mailbox) throws 
     
@@ -1314,7 +1496,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * the inbox's while they notify about all folders (`new_unread_elsewhere`). On the
      * first look (no cursor) the account is swept: the Blocked label's newest senders are
      * learnt, and blocked mail left in the inbox meanwhile (also mail that arrived already
-     * read) is put away. Network.
+     * read) is put away. `SyncResult::notify` is false for an account muted on its own
+     * (`mute_account`) or in a muted Space, and for one turned off. For an account that
+     * notifies only about important mail (`set_important_only`), only that is named and
+     * counted. Network.
      */
     func checkForChanges(accountId: String, cursor: String?) throws  -> SyncResult
     
@@ -1379,6 +1564,12 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * `CATEGORY_PROMOTIONS`, `CATEGORY_SOCIAL`) counts its threads archived out of the
      * inbox too, so a category's unread number can be more than its list in the inbox
      * shows. "INBOX" counts only the inbox.
+     *
+     * An account sorted on this device counts the same labels, over its inbox. A category
+     * that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
+     * `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
+     * `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
+     * `CATEGORY_SOCIAL`.
      */
     func counts(accountId: String, labelIds: [String]) throws  -> [LabelCount]
     
@@ -1388,6 +1579,14 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Network (disk when it exists).
      */
     func createLabel(accountId: String, name: String) throws  -> Label
+    
+    /**
+     * A new tag (`Label::tag`), unless the account already has one that is the same tag
+     * on the server (a name that differs only in the case of its letters, as the engine
+     * tells them apart): then that one. Only on an account that `keeps_tags`; an error
+     * elsewhere. Nothing reaches the server until a thread gets it (`relabel`). Disk.
+     */
+    func createTag(accountId: String, name: String) throws  -> Label
     
     /**
      * Network.
@@ -1413,10 +1612,15 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Finds where an address's JMAP session is: Fastmail's for its own domains and for a
      * domain whose mail Fastmail runs (its MX records), else the first place a server
      * answers (asked without any token or password): where the domain's `_jmap._tcp` SRV
-     * record points (where the app's DNS resolver answers SRV), the domain's own
-     * `.well-known/jmap`, then `mail.{domain}`'s. `None` when there is none to be found:
-     * then IMAP is the way in (`discover_servers`). Network (MX and SRV lookups and up to
-     * three HTTPS requests; none for Fastmail's own domains).
+     * record points within the address's own organisation (where the app's DNS resolver
+     * answers SRV), the domain's own `.well-known/jmap`, `mail.{domain}`'s, and last an SRV
+     * target of another organisation. A provider whose servers are known
+     * (`known_servers`: iCloud, Yahoo) is `None` without a lookup. A session of another
+     * organisation has `foreign_host`: show it and get the user's agreement before
+     * `add_jmap_account` or `add_jmap_password_account` sends anything there. `None` when
+     * there is none to be found: then IMAP is the way in (`discover_servers`). Network (MX
+     * and SRV lookups, then an HTTPS request to each place in turn; none for Fastmail's
+     * own domains and the known providers).
      */
     func discoverJmap(email: String) throws  -> JmapDiscovery?
     
@@ -1439,7 +1643,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func draft(accountId: String, draftId: String) throws  -> DraftMessage
     
     /**
-     * The draft in a thread (Drafts lists threads). Network.
+     * The draft in a thread (Drafts lists threads), or in a message row's thread. Network.
      */
     func draftForThread(accountId: String, threadId: String) throws  -> DraftMessage
     
@@ -1500,6 +1704,16 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func importGmailSignature(accountId: String, address: String) throws  -> String
     
     /**
+     * Whether the account keeps tags beside its folders (an IMAP server that keeps its own
+     * keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+     * `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
+     * like without moving anything, and made with `create_tag`. Offer them as labels and
+     * its folders in Move to. Opens the account; no network of its own (`false` until its
+     * inbox was first opened).
+     */
+    func keepsTags(accountId: String) throws  -> Bool
+    
+    /**
      * The account's picture as it is shown, from what is kept alone, to show at once: the
      * one the user chose (`set_account_picture`), else the provider's photo as last fetched
      * (`account_photo`), else the photo on the user's own card in Apple Contacts when it
@@ -1542,7 +1756,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * again from their mail still in the label. Otherwise the thread would stay hidden from
      * the inbox and the next sweep would put it back. Offline, a plain move waits as
      * `apply` does; one out of the Blocked label fails as offline and leaves the block list
-     * as it was. Network.
+     * as it was. A message's row id moves that message alone, but out of the Blocked label
+     * its whole conversation, as `unblock_sender`. Network.
      */
     func moveToInbox(accountId: String, threadId: String, from: Mailbox) throws  -> ActionOutcome
     
@@ -1714,7 +1929,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Puts a thread away until `until_ms`, kept with its account as the macOS app keeps it:
      * out of the inbox now, back unread when the time comes (`wake_due`).
-     * `only_if_no_reply` makes it a reminder. Network (disk when it is already out).
+     * `only_if_no_reply` makes it a reminder. A message's row id (`messages_page`) puts its
+     * whole conversation away, as on the Mac: Snoozed lists conversations, and all of its
+     * rows leave the inbox. Network (disk when it is already out).
      */
     func snooze(accountId: String, threadId: String, untilMs: Int64, onlyIfNoReply: Bool) throws 
     
@@ -1749,12 +1966,14 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * thread is gone from the account. For what a notification is about, to tell whether
      * it was read or left the inbox elsewhere when the inbox kept does not list it (it
      * keeps only its newest threads). Gmail asks in batches of 50; other accounts, one
-     * thread at a time. Network.
+     * thread at a time. A message's row id (`messages_page`) gives that message's row.
+     * Network.
      */
     func threadSummaries(accountId: String, threadIds: [String]) throws  -> [ThreadRow?]
     
     /**
-     * One thread's row, fresh. Network.
+     * One thread's row, fresh; for a message's row id (`messages_page`), that message's
+     * row. Network.
      */
     func threadSummary(accountId: String, threadId: String) throws  -> ThreadRow
     
@@ -1762,13 +1981,15 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Unblocks a sender: off the list, never learnt again from their mail still in the
      * Blocked label, and `thread_id` (theirs) out of the Blocked label and back in the
      * inbox. Their other threads stay in the label. The list is saved once the thread has
-     * moved: offline, it fails and the sender stays blocked. Network (disk without a
-     * thread).
+     * moved: offline, it fails and the sender stays blocked. For a message's row id its
+     * whole conversation moves: one message of it left in the label would keep all of it
+     * hidden. Network (disk without a thread).
      */
     func unblockSender(accountId: String, address: String, threadId: String?) throws 
     
     /**
-     * Cancels a snooze (Undo): out of the list, and the thread back in the inbox. Network.
+     * Cancels a snooze (Undo): out of the list, and the thread back in the inbox. Takes a
+     * message's row id as `snooze` does. Network.
      */
     func unsnooze(accountId: String, threadId: String) throws 
     
@@ -1824,7 +2045,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * they are shown, about 50 rows at a time, and set what comes back on the rows.
      * Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
      * one when any has files, and one look at the parts of each thread on both, 10 quota
-     * units each); other accounts answer `nil` at once, as their rows already say.
+     * units each); other accounts answer `nil` at once, as their rows already say. For
+     * rows of `messages_page` pass their ids, all of them messages': each answer is about
+     * its message alone (Gmail: the same from its messages, 5 units each). For what a
+     * search found, `search_attachment_facts`.
      */
     func attachmentFacts(accountId: String, mailbox: Mailbox, threadIds: [String], newestMs: Int64) throws  -> [AttachmentFacts]
     
@@ -1850,9 +2074,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Every account's `mailbox` as kept, newest first, each row with its account: the
-     * accounts of the Space shown (`space_accounts`). Gmail's
-     * own mailboxes (the Split Inbox categories, Important) leave out the accounts with
-     * their own servers. Not for a label: labels are each account's own. Disk.
+     * accounts of the Space shown (`space_accounts`). The inbox categories leave out the
+     * accounts that have none, and Important the accounts with their own servers. Not for a
+     * label: labels are each account's own. Disk.
      */
     func cachedEveryMailbox(mailbox: Mailbox) throws  -> [ThreadRow]
     
@@ -1872,9 +2096,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Every account's `mailbox` (the Space shown's, `space_accounts`), as `all_inboxes`
      * lists the inbox: each account's newest
      * `per_account` threads of it, merged newest first, with each account's count of it
-     * (`unread`: unread threads, or every draft for Drafts). Gmail's own mailboxes leave
-     * out the accounts with their own servers. Not for a label: labels are each account's
-     * own. Network.
+     * (`unread`: unread threads, or every draft for Drafts; 0 for the categories that are
+     * several labels', Notifications, `Priority` and `Other`: add up `counts`). The
+     * accounts left out are those `cached_every_mailbox` leaves out. Not for a label:
+     * labels are each account's own. Network.
      */
     func everyMailbox(mailbox: Mailbox, perAccount: UInt32) throws  -> AllInboxesPage
     
@@ -1887,8 +2112,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func loadMore(accountId: String, mailbox: Mailbox, page: String) throws  -> ThreadPage
     
     /**
-     * The mailboxes an account lists, in order: the Split Inbox (Gmail's inbox and its
-     * four categories; none for an account with its own servers), the other mailboxes,
+     * The mailboxes an account lists, in order: the Split Inbox (the inbox and its
+     * categories, in the account's style: `inbox_categories`; by default Gmail's, and none
+     * for an account with its own servers), the other mailboxes (with the inbox first when
+     * it has no categories),
      * then its labels or folders as last fetched (`refresh_mailbox` and `labels` fetch
      * them), without a shared mailbox's (`Label::shared`). Disk.
      */
@@ -1917,6 +2144,181 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Network.
      */
     func refreshMailbox(accountId: String, mailbox: Mailbox) throws  -> ThreadPage
+    
+    /**
+     * `attachment_facts` for a run of rows `search` or `search_messages` found for `query`
+     * (the same words), all conversations' or all messages'. Network for Gmail, as it is.
+     */
+    func searchAttachmentFacts(accountId: String, query: String, threadIds: [String], newestMs: Int64) throws  -> [AttachmentFacts]
+    
+    /**
+     * Finds the email a Nimbra link names (`message_id`, as `parse_message_link` gives it),
+     * asking each account that is on, the default first, until one has it: its account and
+     * conversation, to open with `read_thread`. `None` when no account has it (or it is no
+     * Message-ID). An account that cannot be asked (offline, signed out) is passed over.
+     * Only finds, never changes anything. Network (Gmail: one search; IMAP: a search in
+     * All Mail or folder by folder; JMAP: one query).
+     */
+    func findLinkedMessage(messageId: String) throws  -> LinkedMessage?
+    
+    /**
+     * A page of a mailbox's messages, one row each, newest first, for a list with
+     * conversations off (`Preferences::conversations` false), and where the next page
+     * starts (`page` is the last `next_page`; `None` for the first). Each row's `id` is its
+     * message's row id (`ThreadRow::message_key` is the message's own): `apply` and
+     * `relabel` given it change only that message, and `read_message` opens it. Not kept
+     * on the device. Snoozed, Reminders and Scheduled list conversations
+     * (`refresh_mailbox`): `invalid`. `limit` is 1 to 100. An inbox never lists blocked
+     * mail, so a page may hold fewer rows, even none, with a `next_page` still after them.
+     * Network (Gmail: a message list and each message's metadata in batches; IMAP from its
+     * index; JMAP one query).
+     */
+    func messagesPage(accountId: String, mailbox: Mailbox, page: String?, limit: UInt32) throws  -> ThreadPage
+    
+    /**
+     * The message a row of `messages_page` lists (`row_id`, the row's `id`), as a
+     * conversation of it alone. Not kept on the device. Network.
+     */
+    func readMessage(accountId: String, rowId: String) throws  -> MailThread
+    
+    /**
+     * `search`, one row for each message found rather than for its conversation, for a
+     * list with conversations off: rows as `messages_page` gives them, newest first. The
+     * same search words; nothing typed finds nothing, without the network. `limit` is 1 to
+     * 100. Network, as `messages_page` (IMAP: a search in each folder it looks in).
+     */
+    func searchMessages(accountId: String, query: String, page: String?, limit: UInt32) throws  -> ThreadPage
+    
+    /**
+     * Add key, under a message with a key attached (`is_openpgp_key_file`): downloads the
+     * attachment and adds its keys to the book, trusted on first use (`attached`). What
+     * was added. Network (the attachment) and disk.
+     */
+    func addAttachedOpenpgpKey(accountId: String, messageId: String, attachmentId: String) throws  -> [OpenPgpKey]
+    
+    /**
+     * Find key: looks `address` up in its own domain's Web Key Directory and keeps what it
+     * finds in the book (`wkd`, trusted on first use). Only when the account has a key of
+     * its own and the book has no usable key for `address`; `None` when it did not look
+     * or found nothing (offer `search_openpgp_keyserver` then). Keychain, network
+     * (`openpgpkey.<domain>` and `<domain>`, HTTPS only) and disk.
+     */
+    func discoverOpenpgpKey(accountId: String, address: String) throws  -> OpenPgpKey?
+    
+    /**
+     * The account's secret key, armored, for a backup the user saves, locked with
+     * `passphrase` when one is given (strongly advised: without one, the file is the key).
+     * The only call that hands out a secret: never log or cache what it returns. `None`
+     * without a key. Keychain.
+     */
+    func exportOpenpgpBackup(accountId: String, passphrase: String?) throws  -> String?
+    
+    /**
+     * The account's public key, armored, to hand out or save as a file; `None` without a
+     * key. Keychain.
+     */
+    func exportOpenpgpPublicKey(accountId: String) throws  -> String?
+    
+    /**
+     * Makes a new key (Ed25519, with an encryption subkey) for the account's name and
+     * address, in place of any it had, and puts its public half in the key book as
+     * verified. Keychain and disk.
+     */
+    func generateOpenpgpKey(accountId: String) throws  -> OpenPgpKey
+    
+    /**
+     * Imports a secret key (a `.asc` or `.gpg` file, armored or binary, a few at most) as
+     * the account's, in place of any it had, once it is checked: a secret key, for the
+     * account's address or one of its aliases, that can sign or be encrypted to. Its
+     * passphrase unlocks it once and is never kept: `KeyImport` with `needsPassphrase`
+     * asks for it (then call again with it), `wrongPassphrase` says it did not unlock it.
+     * Its public half goes in the key book as verified. Keychain and disk.
+     */
+    func importOpenpgpKey(accountId: String, bytes: Data, passphrase: String?) throws  -> OpenPgpKey
+    
+    /**
+     * Imports other people's public keys (a file or paste, armored or binary, one or
+     * many) into the book, under all their addresses, as verified: the user chose them. A
+     * different key for an address that had a verified one comes in `changed`. What was
+     * added; `KeyImport` with `unreadable` when there is no key in it. Disk.
+     */
+    func importOpenpgpPublicKeys(bytes: Data) throws  -> [OpenPgpKey]
+    
+    /**
+     * Which of `addresses` (the recipients, as typed or bare) mail cannot be encrypted to
+     * with OpenPGP yet: the book has no usable key for them. Disk.
+     */
+    func missingOpenpgpKeys(addresses: [String])  -> [String]
+    
+    /**
+     * Every key in the book, by address, oldest first. Disk (the first time a run, and
+     * after a change; the book is never made by reading it).
+     */
+    func openpgpBook()  -> [KnownOpenPgpKey]
+    
+    /**
+     * The key mail to `address` is encrypted to, if the book has one; else a `changed`
+     * one waiting for the user's word, to show. Disk.
+     */
+    func openpgpBookKey(address: String)  -> KnownOpenPgpKey?
+    
+    /**
+     * The account's OpenPGP key, if it has one on this device. Keychain (the first time
+     * a run; a Keychain that refused is not asked again until `refresh_openpgp_key`).
+     */
+    func openpgpKey(accountId: String) throws  -> OpenPgpKey?
+    
+    /**
+     * For a key the book marks `changed`: the key it had before for the same address, the
+     * one the user verified or wrote to, to show both for comparing. Disk.
+     */
+    func openpgpKeyBefore(fingerprint: String)  -> KnownOpenPgpKey?
+    
+    /**
+     * The book's entry for the key with this fingerprint (a message's signer,
+     * `SecurityCertificate::fingerprint`), if it is there. Disk.
+     */
+    func openpgpKnownKey(fingerprint: String)  -> KnownOpenPgpKey?
+    
+    /**
+     * Attach my public key: the account's public key as a file for
+     * `OutgoingMessage::files` (`OpenPGP_0x….asc`, `application/pgp-keys`), so the
+     * recipient can add it and write back encrypted. Signed or encrypted OpenPGP mail
+     * carries it in its Autocrypt header already. `None` without a key. Keychain.
+     */
+    func openpgpPublicKeyFile(accountId: String) throws  -> OutgoingFile?
+    
+    /**
+     * Asks the Keychain for the account's key again on next use (after it refused, say,
+     * before the device was first unlocked). Memory only.
+     */
+    func refreshOpenpgpKey(accountId: String) 
+    
+    /**
+     * Takes the key with this fingerprint out of the book. Disk.
+     */
+    func removeOpenpgpBookKey(fingerprint: String) throws 
+    
+    /**
+     * Forgets the account's key on this device, with its OpenPGP defaults and its choice
+     * between OpenPGP and S/MIME. Its public half stays in the key book. Keychain and disk.
+     */
+    func removeOpenpgpKey(accountId: String) throws 
+    
+    /**
+     * Looks `address` up on keys.openpgp.org (which lists only addresses their owners
+     * confirmed) and keeps what it finds (`keyserver`, trusted on first use). Only when
+     * the user asks: the server learns whom they are about to write to. `None` when it
+     * has none. Network and disk.
+     */
+    func searchOpenpgpKeyserver(address: String) throws  -> OpenPgpKey?
+    
+    /**
+     * The user compared this key's fingerprint with its owner's: it is verified for its
+     * addresses, and its signatures show as trusted. On a `changed` key this accepts it:
+     * mail to its addresses is encrypted to it from now on. Disk.
+     */
+    func verifyOpenpgpKey(fingerprint: String) throws 
     
     /**
      * Stops pushing the account to this device: call it before `remove_account` and when
@@ -1964,6 +2366,15 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func registerPushDevice(server: PushServer, apnsToken: String, environment: PushEnvironment, gmailMode: GmailPushMode) throws 
     
     /**
+     * Tells the push server to push to this Android device through Firebase Cloud
+     * Messaging (`fcm_token`, its FCM registration token): data-only pushes, so no
+     * environment or Gmail mode. Refused (`failed`) for a token that is not one. The same
+     * 30 registrations a day as `register_push_device`: call it only when the token
+     * changed, or about once a day, never at every launch. Network (the push server only).
+     */
+    func registerPushDeviceFcm(server: PushServer, fcmToken: String) throws 
+    
+    /**
      * Renews an account's push before it ends (`registration.expires_at_ms`, or when a
      * renew push comes in), and after Preferences' `notify_all_folders` changed: the Gmail
      * watch is made again for what the push server asks, the Graph subscriptions made to
@@ -1972,6 +2383,44 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * the push server).
      */
     func renewPush(accountId: String, target: PushTarget, registration: PushRegistration) throws  -> PushRegistration
+    
+    /**
+     * Whether the account has an OpenPGP key and an S/MIME certificate here, the standard
+     * its new mail uses and what that asks for by default: for the composer's Sign and
+     * Encrypt, and the account's Security settings. Keychain (the first time a run).
+     */
+    func accountSecurity(accountId: String) throws  -> AccountSecurity
+    
+    /**
+     * Picks the standard new mail from the account uses when it has both an OpenPGP key
+     * and an S/MIME certificate: its defaults (Sign, Encrypt) move with it, so it asks
+     * for the same in the other one. `invalid` unless the account has both (only then
+     * is there a choice to show). Keychain and disk.
+     */
+    func chooseSecurityScheme(accountId: String, scheme: SecurityScheme) throws 
+    
+    /**
+     * Parses one raw RFC 5322 message (a `.eml`) as `parse_message` does, with the
+     * account's keys: an encrypted one is decrypted with its OpenPGP key or S/MIME
+     * certificate, and its `security` says so. `None` when it is not a message. Keychain.
+     */
+    func parseMessageForAccount(accountId: String, raw: Data) throws  -> MailMessage?
+    
+    /**
+     * Why `message` cannot go as its `protection` asks, checked as Send checks it: no key
+     * or certificate for the account or the address it is from, an expired one, or
+     * recipients without one (`missingKeys`, for the composer's error with Find key under
+     * it). `None` when it asks for nothing or can go. `queue_send` and `schedule_send`
+     * refuse such a message with `NimbraError::Protection`. Disk and Keychain.
+     */
+    func protectionProblem(accountId: String, message: OutgoingMessage) throws  -> ProtectionProblem?
+    
+    /**
+     * Sets what new mail from the account asks for by default (Sign, Encrypt), in the
+     * standard it uses (`AccountSecurity::scheme`). `invalid` for an account with neither
+     * a key nor a certificate. Keychain and disk.
+     */
+    func setDefaultProtection(accountId: String, sign: Bool, encrypt: Bool) throws 
     
     /**
      * Takes a message off the send-later list. Its draft stays in Drafts. Disk.
@@ -1987,6 +2436,15 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func catchUp(accountId: String) throws  -> CatchUpResult
     
     /**
+     * Files in Sent the copies this account kept of messages it sent (`SentCopy::
+     * SavedLocally`), never sending one again: for when the user reloads Sent, or the
+     * connection is back. What became of them: `Confirmed`, all filed; `SavedLocally`,
+     * some still kept for a later try; `Unconfirmed`, one cannot be filed (unreadable, or
+     * never confirmed as sent). `None`: none was kept (every provider but IMAP). Network.
+     */
+    func fileSentCopies(accountId: String) throws  -> SentCopy?
+    
+    /**
      * What waits for this account, and when to look again: the soonest snooze or send
      * later, or the next retry while something waits for the connection. Schedule a timer
      * or a background task for `next_deadline_ms`, then call `wake_due`, `send_due` and
@@ -1995,9 +2453,10 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func pendingWork(accountId: String) throws  -> PendingWork
     
     /**
-     * Send: checks the message as the Mac does, keeps it on the device and hands it back,
-     * held. `deliver` it at `deliver_at_ms` (now plus the undo time in Preferences), or
-     * `undo` it before. `draft_id` is its saved draft, which sending uses up. Disk and
+     * Send: checks the message as the Mac does (its signing and encryption too:
+     * `NimbraError::Protection`), keeps it on the device and hands it back, held.
+     * `deliver` it at `deliver_at_ms` (now plus the undo time in Preferences), or `undo`
+     * it before. `draft_id` is its saved draft, which sending uses up. Disk and
      * Keychain.
      */
     func queueSend(accountId: String, message: OutgoingMessage, draftId: String?) throws  -> OutgoingSend
@@ -2015,15 +2474,27 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Sends the send-later messages kept with this account that are due, each from its
-     * draft's own account. The drafts sent (or found gone). Network.
+     * draft's own account. The drafts sent (or found gone). One whose server's answer
+     * never came is not sent again: it leaves the list, its draft stays in Drafts, and it
+     * is not listed here (`send_due_with_report` says so). Network.
      */
     func sendDue(accountId: String) throws  -> [String]
+    
+    /**
+     * `send_due`, saying what became of each message that left the list: sent (and its
+     * copy in Sent), gone, or `Unknown`, when the server's answer never came, which is
+     * never sent again by itself (tell the user to check Sent; its draft stays in Drafts).
+     * One that is not sent yet (offline, say) stays on the list and is not listed.
+     * Network.
+     */
+    func sendDueWithReport(accountId: String) throws  -> [ScheduledReport]
     
     /**
      * What an earlier run left unsent for this account, as the Mac picks it up: what never
      * left comes back to be sent (`deliver`); what may have gone, was refused, was still
      * being written or was not scheduled goes to Drafts (listed, to say so); what was
-     * discarded is deleted. Network.
+     * discarded is deleted. `incomplete` when some could not be looked at: ask again later.
+     * Network.
      */
     func unsent(accountId: String) throws  -> UnsentReport
     
@@ -2032,6 +2503,34 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Memory only.
      */
     func waitForConnection(send: OutgoingSend) 
+    
+    /**
+     * Imports a PKCS#12 file as the account's certificate, in place of any it had, once it
+     * is checked: `password` opens it, it holds the certificate's private key, and the
+     * certificate is for mail, for the account's address or one of its aliases, and not
+     * expired (`KeyImport` says which it is not). The file and its password are never
+     * kept. Keychain and disk.
+     */
+    func importSmimeCertificate(accountId: String, p12: Data, password: String) throws  -> SecurityCertificate
+    
+    /**
+     * Which of `addresses` (the recipients, as typed or bare) mail cannot be encrypted to
+     * with S/MIME yet: no trusted signature from them brought a certificate that is still
+     * valid. Disk.
+     */
+    func missingSmimeCertificates(addresses: [String])  -> [String]
+    
+    /**
+     * Forgets the account's certificate and key on this device, with its S/MIME defaults
+     * and its choice between S/MIME and OpenPGP. Keychain and disk.
+     */
+    func removeSmimeCertificate(accountId: String) throws 
+    
+    /**
+     * The account's S/MIME certificate, if it has one on this device. Keychain (the first
+     * time a run).
+     */
+    func smimeCertificate(accountId: String) throws  -> SecurityCertificate?
     
     /**
      * The id of the Space shown; empty when there are no Spaces. Memory only.
@@ -2221,6 +2720,221 @@ public convenience init(config: EngineConfig, dataDir: String, cacheDir: String,
 
     
     /**
+     * Gives a newly added account its first signature, as the Mac does: `line` (the app's
+     * translation of "Sent with Nimbra"), with the word "Nimbra" a link to nimbra.me. Only
+     * when the account has no signature yet (a shared one counts): call it once, right
+     * after the account is added, never again, so one the user edits or deletes is never
+     * put back. Disk.
+     */
+open func addSentWithSignature(accountId: String, line: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_add_sent_with_signature(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(line),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Adds a Microsoft 365 shared mailbox to a Microsoft account, once Microsoft lets the
+     * account's user into it: an IMAP sign-in with the account's own sign-in and the
+     * mailbox's address (`accounts::check_shared_mailbox`). Refused (`invalid`, with words
+     * to show) before Microsoft is asked when it is not an address, is the account's own
+     * address or an alias, is there already, the account is not Microsoft's or has as many
+     * as it opens; then `failed` when the user has no Full Access to it or IMAP is off for
+     * it (Exchange does not tell them apart), `signed_out` or `offline`. The account
+     * connects again with it: its folders come with `labels` (`Label::shared`). Network.
+     */
+open func addSharedMailbox(accountId: String, address: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_add_shared_mailbox(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The colour picked for the avatar of `address` (any case) where no picture shows
+     * (`#rrggbb`, one of `color_palette()`), if one was; the user's own addresses too.
+     * Memory only.
+     */
+open func avatarColor(address: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_avatar_color(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Keeps a Space's accounts' unread off the badge, or counts it again
+     * (`Space::hidden_from_badge`); their new mail still notifies. Disk.
+     */
+open func hideSpaceFromBadge(spaceId: String, hidden: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_hide_space_from_badge(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(spaceId),
+        FfiConverterBool.lower(hidden),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Mutes an account's new mail, or not (`Account::muted`), as Settings › Notifications
+     * does on the Mac: it still syncs and shows its unread in the app, but sends no
+     * notification (`SyncResult::notify` is false), even in All inboxes, and is left off
+     * the badge. The Mac and a settings backup share it. Disk.
+     */
+open func muteAccount(accountId: String, muted: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_mute_account(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterBool.lower(muted),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Whether new mail of the account notifies, as `check_for_changes` decides it:
+     * notifications on, the account neither muted nor turned off, and its Space not muted.
+     * For a push that arrives while the app runs (the Notification Service Extension reads
+     * no settings: the app shares this with it, as it shares the blocked senders). Memory
+     * only.
+     */
+open func notifiesAccount(accountId: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_notifies_account(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Takes a shared mailbox (by address, any case) off an account; the account connects
+     * again without it. Whether it had it. Disk.
+     */
+open func removeSharedMailbox(accountId: String, address: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_remove_shared_mailbox(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The folders the account uses for Archive, Trash, Spam, Sent and Drafts, in the order
+     * Settings lists them: each the one chosen, and the server's own. Gmail has only
+     * Archive (a label Done adds as it takes mail out of the inbox). Opens the account; no
+     * network of its own (the server's folders as last listed: `labels` lists them).
+     */
+open func roleFolders(accountId: String)throws  -> [RoleFolder]  {
+    return try  FfiConverterSequenceTypeRoleFolder.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_role_folders(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Sets the addresses every message the account sends gets as Bcc (Always Bcc): each
+     * trimmed, kept only when it is an address and once (case aside), in the order given;
+     * none turns it off. The app puts them in Bcc as a message from the account starts
+     * (`Account::always_bcc`), where they can still be taken out, as on the Mac. The
+     * addresses kept. Disk.
+     */
+open func setAlwaysBcc(accountId: String, addresses: [String])throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_always_bcc(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterSequenceString.lower(addresses),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Picks the colour of the avatar of `address` where no picture shows: one of
+     * `color_palette()`'s (any case), or `None` (or any other colour) for the one its
+     * address gives. Shared with the Mac and a settings backup. Disk.
+     */
+open func setAvatarColor(address: String, color: String?)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_avatar_color(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(address),
+        FfiConverterOptionString.lower(color),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Chooses the folder (`label_id`, one of the account's `labels`) the account uses for
+     * `role`, or the server's own with `None`. A folder chosen for another role is taken
+     * off it: one folder does one job. Gmail takes only Archive (`unsupported` for the
+     * rest). The account connects again to use it, as on the Mac: the next call opens it.
+     * Disk.
+     */
+open func setRoleFolder(accountId: String, role: FolderRole, labelId: String?)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_role_folder(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeFolderRole_lower(role),
+        FfiConverterOptionString.lower(labelId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Turns an account off: it stays with its sign-in, kept mail and settings
+     * (`Account::off`), but is no longer checked, listed, counted, notified about or sent
+     * from until it is turned on again: every call that opens it is refused (`invalid`,
+     * "This account is turned off..."), the every-account mailboxes and the badge leave it
+     * out, and it is no longer the default account. Its connection is closed; changes and
+     * messages waiting for the connection stay in its store until it is on again. Refused
+     * (`invalid`) while a message from it is still on its way (held for its undo time or
+     * out): try again once it went. The last account on stays on: then `false`, else
+     * whether it was turned off. Disk.
+     */
+open func turnAccountOff(accountId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_turn_account_off(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Turns an account that was off on again, in its place. Whether it was off. Disk.
+     */
+open func turnAccountOn(accountId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_turn_account_on(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * The backup of what is set up here, as the file's bytes (JSON) for the app to write
      * where the user picks (`settings_backup_file_name`): the preferences this app has,
      * and for each account how it is reached (Gmail, its servers, its JMAP server: never
@@ -2273,6 +2987,116 @@ open func reviewSettingsBackup(bytes: Data)throws  -> BackupReview  {
 }
     
     /**
+     * Always shows a sender's mail in `category` ("Always show in…"), or with `None` back
+     * in the one it says it is (Automatic). Refresh the mailboxes shown after: their
+     * conversations are sorted again. Kept on this device with the people the account
+     * learnt. On Gmail their inbox conversations (up to a page) are moved there too; one
+     * Gmail does not take keeps the choice for their next mail, and Automatic leaves them
+     * where they are. Refused (`invalid`) while Nimbra does not sort the account's inbox
+     * (`InboxCategories::choices` is empty: nothing may be moved on a Gmail that was not
+     * turned on), for what is not an address, and for the user's own. Network for Gmail,
+     * else disk.
+     */
+open func chooseSenderCategory(accountId: String, address: String, category: InboxCategory?)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_choose_sender_category(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),
+        FfiConverterOptionTypeInboxCategory.lower(category),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * How the account's inbox is divided and which of it notifies. Without
+     * `EngineConfig::inbox_categories`, as every account is then: Gmail's categories, off
+     * for the rest. Memory only.
+     */
+open func inboxCategories(accountId: String)throws  -> InboxCategories  {
+    return try  FfiConverterTypeInboxCategories_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_inbox_categories(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The category the user put a sender in (`choose_sender_category`); `None`: Automatic,
+     * what their mail says. Opens the account; no network of its own.
+     */
+open func senderCategory(accountId: String, address: String)throws  -> InboxCategory?  {
+    return try  FfiConverterOptionTypeInboxCategory.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_sender_category(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Divides the account's inbox in `style`: `mailboxes` lists its categories from then
+     * on (ask again), and All inboxes' take the account in. An account that is not Gmail's
+     * is sorted on this device from what its mail's headers say, nothing learnt or sent
+     * anywhere; the first check after reads the headers of the inbox it has listed
+     * (network, in `refresh_mailbox` or `check_for_changes`). A Gmail account shows
+     * Gmail's own categories, changing nothing there (`set_sort_on_gmail`). In the
+     * settings backup, as on the Mac. `Unsupported` without
+     * `EngineConfig::inbox_categories`. Disk.
+     */
+open func setCategoryStyle(accountId: String, style: CategoryStyle)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_category_style(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeCategoryStyle_lower(style),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Notifies only about the account's important inbox mail, or about all of it:
+     * People and Notifications with `Categories`, Important with `ImportantOther`;
+     * everything while its style is `Off`. `check_for_changes` then names and counts only
+     * those (`SyncResult::named`, `more_new`); `new_unread_inbox` still has them all, for
+     * the lists. Mail outside the inbox and mail in no category always notifies. In the
+     * settings backup, as on the Mac. `Unsupported` without
+     * `EngineConfig::inbox_categories`. Disk.
+     */
+open func setImportantOnly(accountId: String, on: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_important_only(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterBool.lower(on),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Also sorts a Gmail account's inbox on Gmail itself, or no longer: automated mail
+     * Gmail filed under Primary moves to the category it says it is, on every device the
+     * user reads Gmail on, as it is listed from then on. Off until turned on: say what it
+     * does first. Turned off, what was moved stays. Kept on this device alone, never in a
+     * backup, and forgotten with the account. Does nothing while the account's style is
+     * `Off`. `Unsupported` for any other kind of account, and without
+     * `EngineConfig::inbox_categories`. Disk.
+     */
+open func setSortOnGmail(accountId: String, on: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_sort_on_gmail(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterBool.lower(on),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * What a reply, reply-all or forward of a thread's latest message starts with: its
      * subject, who it goes to (never the account itself nor one of its aliases, each once;
      * reply-all keeps Cc and, on the account's own message, Bcc where they were), the
@@ -2280,8 +3104,14 @@ open func reviewSettingsBackup(bytes: Data)throws  -> BackupReview  {
      * carries (a forward as an attachment: the message itself, as an `.eml`, and nothing
      * quoted), the account's default signature, and the address it is from (the alias the
      * message was sent to, else the account's own). `date_text` is that message's date as the app writes
-     * it (it goes into "On …, … wrote:"). From the device when the thread is kept with its
-     * messages, else fetched (network) and kept.
+     * it (it goes into "On …, … wrote:").
+     *
+     * `thread_id` may also be a message's row id (`messages_page`, `search_messages`): then
+     * it answers exactly that message, whatever came after it in its conversation, and
+     * `DraftStart::reply` names the conversation, so the answer joins it.
+     *
+     * From the device when the thread is kept with its messages; else, and always for a
+     * message's row, network.
      */
 open func startAnswer(accountId: String, threadId: String, kind: AnswerKind, dateText: String)throws  -> DraftStart  {
     return try  FfiConverterTypeDraftStart_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -2364,7 +3194,12 @@ open func addImapAccount(email: String, servers: MailServers, password: String)t
     
     /**
      * Adds a JMAP account (Fastmail's, say) with an API token, at `session_url` (as
-     * `discover_jmap` found it, or typed in: HTTPS only). Checks first that the token opens
+     * `discover_jmap` found it, or typed in: HTTPS only). The token goes to that server: when
+     * it is of another organisation than the address (`JmapDiscovery::foreign_host`, or
+     * `jmap_foreign_host` for a typed URL), the app shows its name and gets the user's
+     * agreement first. A `.well-known/jmap` URL that redirects to another organisation is
+     * `invalid` with nothing sent, and after signing in only redirects within the same
+     * origin are followed. Checks first that the token opens
      * the session, may read and send mail, and sends as `email`; a refused token is
      * `invalid` with what to do, and nothing is kept. The token is kept in the Keychain,
      * never in the settings. An existing Fastmail account added over IMAP stays as it is.
@@ -2385,9 +3220,11 @@ open func addJmapAccount(email: String, sessionUrl: String, token: String)throws
     /**
      * Adds a JMAP account that signs in with its password (Stalwart's, and most servers'
      * other than Fastmail; an app password works too), at `session_url` as
-     * `discover_jmap` found it. `login` is the user name; when `None` the address signs in,
-     * and a password refused that looks like an API token is tried as one (Stalwart's API
-     * keys), so one field takes either. Checks
+     * `discover_jmap` found it. The password goes to that server: as for `add_jmap_account`,
+     * one of another organisation (`JmapDiscovery::foreign_host`, `jmap_foreign_host`) is
+     * shown to the user and agreed to first. `login` is the user name; when `None` the
+     * address signs in, and a password refused that looks like an API token is tried as
+     * one (Stalwart's API keys), so one field takes either. Checks
      * it as `add_jmap_account` does; a refused password is `invalid` with what to do, and
      * nothing is kept. The password is kept in the Keychain, never in the settings.
      * Network (the session and two requests), then Keychain and disk.
@@ -2487,8 +3324,9 @@ open func avatarSources() -> [AvatarSource]  {
      * The app icon's number: unread threads in every account's inbox, as last counted
      * (each account once), and while Preferences count all folders
      * (`badge_all_folders`) each account's unread in its own folders and labels as
-     * `count_unread_elsewhere` last counted it; 0 when the badge is off. Every Space's
-     * accounts count but a muted Space's. Disk.
+     * `count_unread_elsewhere` last counted it; 0 when the badge is off. As on the Mac,
+     * accounts turned off or muted (`mute_account`) do not count, nor those of a Space
+     * muted or kept off the badge (`hide_space_from_badge`). Disk.
      */
 open func badgeCount()throws  -> UInt32  {
     return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -2537,8 +3375,8 @@ open func beginMicrosoftSignIn(redirectUri: String, accountId: String?, hint: St
     /**
      * Blocks a sender, as the Mac does: on the account's list from now on, their threads
      * in the inbox put away in the Blocked label (made when there is none), and
-     * `thread_id` (theirs, open in `from`) moved there as Move to does. Their mail never
-     * notifies. Network.
+     * `thread_id` (theirs, open in `from`) moved there as Move to does (for a message's row
+     * id, that message). Their mail never notifies. Network.
      */
 open func blockSender(accountId: String, address: String, threadId: String?, from: Mailbox)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -2627,7 +3465,10 @@ open func cancelSignIn(requestId: String)  {try! rustCall() {
      * the inbox's while they notify about all folders (`new_unread_elsewhere`). On the
      * first look (no cursor) the account is swept: the Blocked label's newest senders are
      * learnt, and blocked mail left in the inbox meanwhile (also mail that arrived already
-     * read) is put away. Network.
+     * read) is put away. `SyncResult::notify` is false for an account muted on its own
+     * (`mute_account`) or in a muted Space, and for one turned off. For an account that
+     * notifies only about important mail (`set_important_only`), only that is named and
+     * counted. Network.
      */
 open func checkForChanges(accountId: String, cursor: String?)throws  -> SyncResult  {
     return try  FfiConverterTypeSyncResult_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -2743,6 +3584,12 @@ open func countUnreadElsewhere(accountId: String)throws  -> UInt32  {
      * `CATEGORY_PROMOTIONS`, `CATEGORY_SOCIAL`) counts its threads archived out of the
      * inbox too, so a category's unread number can be more than its list in the inbox
      * shows. "INBOX" counts only the inbox.
+     *
+     * An account sorted on this device counts the same labels, over its inbox. A category
+     * that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
+     * `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
+     * `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
+     * `CATEGORY_SOCIAL`.
      */
 open func counts(accountId: String, labelIds: [String])throws  -> [LabelCount]  {
     return try  FfiConverterSequenceTypeLabelCount.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -2764,6 +3611,23 @@ open func createLabel(accountId: String, name: String)throws  -> Label  {
     return try  FfiConverterTypeLabel_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_method_engine_create_label(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * A new tag (`Label::tag`), unless the account already has one that is the same tag
+     * on the server (a name that differs only in the case of its letters, as the engine
+     * tells them apart): then that one. Only on an account that `keeps_tags`; an error
+     * elsewhere. Nothing reaches the server until a thread gets it (`relabel`). Disk.
+     */
+open func createTag(accountId: String, name: String)throws  -> Label  {
+    return try  FfiConverterTypeLabel_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_create_tag(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(accountId),
         FfiConverterString.lower(name),uniffiCallStatus
@@ -2826,10 +3690,15 @@ open func deleteThread(accountId: String, threadId: String)throws   {try rustCal
      * Finds where an address's JMAP session is: Fastmail's for its own domains and for a
      * domain whose mail Fastmail runs (its MX records), else the first place a server
      * answers (asked without any token or password): where the domain's `_jmap._tcp` SRV
-     * record points (where the app's DNS resolver answers SRV), the domain's own
-     * `.well-known/jmap`, then `mail.{domain}`'s. `None` when there is none to be found:
-     * then IMAP is the way in (`discover_servers`). Network (MX and SRV lookups and up to
-     * three HTTPS requests; none for Fastmail's own domains).
+     * record points within the address's own organisation (where the app's DNS resolver
+     * answers SRV), the domain's own `.well-known/jmap`, `mail.{domain}`'s, and last an SRV
+     * target of another organisation. A provider whose servers are known
+     * (`known_servers`: iCloud, Yahoo) is `None` without a lookup. A session of another
+     * organisation has `foreign_host`: show it and get the user's agreement before
+     * `add_jmap_account` or `add_jmap_password_account` sends anything there. `None` when
+     * there is none to be found: then IMAP is the way in (`discover_servers`). Network (MX
+     * and SRV lookups, then an HTTPS request to each place in turn; none for Fastmail's
+     * own domains and the known providers).
      */
 open func discoverJmap(email: String)throws  -> JmapDiscovery?  {
     return try  FfiConverterOptionTypeJmapDiscovery.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -2887,7 +3756,7 @@ open func draft(accountId: String, draftId: String)throws  -> DraftMessage  {
 }
     
     /**
-     * The draft in a thread (Drafts lists threads). Network.
+     * The draft in a thread (Drafts lists threads), or in a message row's thread. Network.
      */
 open func draftForThread(accountId: String, threadId: String)throws  -> DraftMessage  {
     return try  FfiConverterTypeDraftMessage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3019,6 +3888,24 @@ open func importGmailSignature(accountId: String, address: String)throws  -> Str
 }
     
     /**
+     * Whether the account keeps tags beside its folders (an IMAP server that keeps its own
+     * keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+     * `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
+     * like without moving anything, and made with `create_tag`. Offer them as labels and
+     * its folders in Move to. Opens the account; no network of its own (`false` until its
+     * inbox was first opened).
+     */
+open func keepsTags(accountId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_keeps_tags(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * The account's picture as it is shown, from what is kept alone, to show at once: the
      * one the user chose (`set_account_picture`), else the provider's photo as last fetched
      * (`account_photo`), else the photo on the user's own card in Apple Contacts when it
@@ -3100,7 +3987,8 @@ open func moveAccount(accountId: String, to: UInt32)throws   {try rustCallWithEr
      * again from their mail still in the label. Otherwise the thread would stay hidden from
      * the inbox and the next sweep would put it back. Offline, a plain move waits as
      * `apply` does; one out of the Blocked label fails as offline and leaves the block list
-     * as it was. Network.
+     * as it was. A message's row id moves that message alone, but out of the Blocked label
+     * its whole conversation, as `unblock_sender`. Network.
      */
 open func moveToInbox(accountId: String, threadId: String, from: Mailbox)throws  -> ActionOutcome  {
     return try  FfiConverterTypeActionOutcome_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3483,7 +4371,9 @@ open func signatures(accountId: String) -> [SignatureInfo]  {
     /**
      * Puts a thread away until `until_ms`, kept with its account as the macOS app keeps it:
      * out of the inbox now, back unread when the time comes (`wake_due`).
-     * `only_if_no_reply` makes it a reminder. Network (disk when it is already out).
+     * `only_if_no_reply` makes it a reminder. A message's row id (`messages_page`) puts its
+     * whole conversation away, as on the Mac: Snoozed lists conversations, and all of its
+     * rows leave the inbox. Network (disk when it is already out).
      */
 open func snooze(accountId: String, threadId: String, untilMs: Int64, onlyIfNoReply: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -3553,7 +4443,8 @@ open func suggestContacts(accountId: String, query: String, present: [String])th
      * thread is gone from the account. For what a notification is about, to tell whether
      * it was read or left the inbox elsewhere when the inbox kept does not list it (it
      * keeps only its newest threads). Gmail asks in batches of 50; other accounts, one
-     * thread at a time. Network.
+     * thread at a time. A message's row id (`messages_page`) gives that message's row.
+     * Network.
      */
 open func threadSummaries(accountId: String, threadIds: [String])throws  -> [ThreadRow?]  {
     return try  FfiConverterSequenceOptionTypeThreadRow.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3567,7 +4458,8 @@ open func threadSummaries(accountId: String, threadIds: [String])throws  -> [Thr
 }
     
     /**
-     * One thread's row, fresh. Network.
+     * One thread's row, fresh; for a message's row id (`messages_page`), that message's
+     * row. Network.
      */
 open func threadSummary(accountId: String, threadId: String)throws  -> ThreadRow  {
     return try  FfiConverterTypeThreadRow_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3584,8 +4476,9 @@ open func threadSummary(accountId: String, threadId: String)throws  -> ThreadRow
      * Unblocks a sender: off the list, never learnt again from their mail still in the
      * Blocked label, and `thread_id` (theirs) out of the Blocked label and back in the
      * inbox. Their other threads stay in the label. The list is saved once the thread has
-     * moved: offline, it fails and the sender stays blocked. Network (disk without a
-     * thread).
+     * moved: offline, it fails and the sender stays blocked. For a message's row id its
+     * whole conversation moves: one message of it left in the label would keep all of it
+     * hidden. Network (disk without a thread).
      */
 open func unblockSender(accountId: String, address: String, threadId: String?)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -3599,7 +4492,8 @@ open func unblockSender(accountId: String, address: String, threadId: String?)th
 }
     
     /**
-     * Cancels a snooze (Undo): out of the list, and the thread back in the inbox. Network.
+     * Cancels a snooze (Undo): out of the list, and the thread back in the inbox. Takes a
+     * message's row id as `snooze` does. Network.
      */
 open func unsnooze(accountId: String, threadId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -3706,7 +4600,10 @@ open func allInboxes(perAccount: UInt32)throws  -> AllInboxesPage  {
      * they are shown, about 50 rows at a time, and set what comes back on the rows.
      * Network for Gmail (one `has:attachment` list, at most two, then a `filename:ics`
      * one when any has files, and one look at the parts of each thread on both, 10 quota
-     * units each); other accounts answer `nil` at once, as their rows already say.
+     * units each); other accounts answer `nil` at once, as their rows already say. For
+     * rows of `messages_page` pass their ids, all of them messages': each answer is about
+     * its message alone (Gmail: the same from its messages, 5 units each). For what a
+     * search found, `search_attachment_facts`.
      */
 open func attachmentFacts(accountId: String, mailbox: Mailbox, threadIds: [String], newestMs: Int64)throws  -> [AttachmentFacts]  {
     return try  FfiConverterSequenceTypeAttachmentFacts.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3769,9 +4666,9 @@ open func cachedCounts(accountId: String)throws  -> [LabelCount]  {
     
     /**
      * Every account's `mailbox` as kept, newest first, each row with its account: the
-     * accounts of the Space shown (`space_accounts`). Gmail's
-     * own mailboxes (the Split Inbox categories, Important) leave out the accounts with
-     * their own servers. Not for a label: labels are each account's own. Disk.
+     * accounts of the Space shown (`space_accounts`). The inbox categories leave out the
+     * accounts that have none, and Important the accounts with their own servers. Not for a
+     * label: labels are each account's own. Disk.
      */
 open func cachedEveryMailbox(mailbox: Mailbox)throws  -> [ThreadRow]  {
     return try  FfiConverterSequenceTypeThreadRow.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3817,9 +4714,10 @@ open func cachedThreads(accountId: String, mailbox: Mailbox)throws  -> [ThreadRo
      * Every account's `mailbox` (the Space shown's, `space_accounts`), as `all_inboxes`
      * lists the inbox: each account's newest
      * `per_account` threads of it, merged newest first, with each account's count of it
-     * (`unread`: unread threads, or every draft for Drafts). Gmail's own mailboxes leave
-     * out the accounts with their own servers. Not for a label: labels are each account's
-     * own. Network.
+     * (`unread`: unread threads, or every draft for Drafts; 0 for the categories that are
+     * several labels', Notifications, `Priority` and `Other`: add up `counts`). The
+     * accounts left out are those `cached_every_mailbox` leaves out. Not for a label:
+     * labels are each account's own. Network.
      */
 open func everyMailbox(mailbox: Mailbox, perAccount: UInt32)throws  -> AllInboxesPage  {
     return try  FfiConverterTypeAllInboxesPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -3851,8 +4749,10 @@ open func loadMore(accountId: String, mailbox: Mailbox, page: String)throws  -> 
 }
     
     /**
-     * The mailboxes an account lists, in order: the Split Inbox (Gmail's inbox and its
-     * four categories; none for an account with its own servers), the other mailboxes,
+     * The mailboxes an account lists, in order: the Split Inbox (the inbox and its
+     * categories, in the account's style: `inbox_categories`; by default Gmail's, and none
+     * for an account with its own servers), the other mailboxes (with the inbox first when
+     * it has no categories),
      * then its labels or folders as last fetched (`refresh_mailbox` and `labels` fetch
      * them), without a shared mailbox's (`Label::shared`). Disk.
      */
@@ -3906,6 +4806,384 @@ open func refreshMailbox(accountId: String, mailbox: Mailbox)throws  -> ThreadPa
         FfiConverterTypeMailbox_lower(mailbox),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * `attachment_facts` for a run of rows `search` or `search_messages` found for `query`
+     * (the same words), all conversations' or all messages'. Network for Gmail, as it is.
+     */
+open func searchAttachmentFacts(accountId: String, query: String, threadIds: [String], newestMs: Int64)throws  -> [AttachmentFacts]  {
+    return try  FfiConverterSequenceTypeAttachmentFacts.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_search_attachment_facts(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(query),
+        FfiConverterSequenceString.lower(threadIds),
+        FfiConverterInt64.lower(newestMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Finds the email a Nimbra link names (`message_id`, as `parse_message_link` gives it),
+     * asking each account that is on, the default first, until one has it: its account and
+     * conversation, to open with `read_thread`. `None` when no account has it (or it is no
+     * Message-ID). An account that cannot be asked (offline, signed out) is passed over.
+     * Only finds, never changes anything. Network (Gmail: one search; IMAP: a search in
+     * All Mail or folder by folder; JMAP: one query).
+     */
+open func findLinkedMessage(messageId: String)throws  -> LinkedMessage?  {
+    return try  FfiConverterOptionTypeLinkedMessage.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_find_linked_message(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(messageId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * A page of a mailbox's messages, one row each, newest first, for a list with
+     * conversations off (`Preferences::conversations` false), and where the next page
+     * starts (`page` is the last `next_page`; `None` for the first). Each row's `id` is its
+     * message's row id (`ThreadRow::message_key` is the message's own): `apply` and
+     * `relabel` given it change only that message, and `read_message` opens it. Not kept
+     * on the device. Snoozed, Reminders and Scheduled list conversations
+     * (`refresh_mailbox`): `invalid`. `limit` is 1 to 100. An inbox never lists blocked
+     * mail, so a page may hold fewer rows, even none, with a `next_page` still after them.
+     * Network (Gmail: a message list and each message's metadata in batches; IMAP from its
+     * index; JMAP one query).
+     */
+open func messagesPage(accountId: String, mailbox: Mailbox, page: String?, limit: UInt32)throws  -> ThreadPage  {
+    return try  FfiConverterTypeThreadPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_messages_page(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeMailbox_lower(mailbox),
+        FfiConverterOptionString.lower(page),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The message a row of `messages_page` lists (`row_id`, the row's `id`), as a
+     * conversation of it alone. Not kept on the device. Network.
+     */
+open func readMessage(accountId: String, rowId: String)throws  -> MailThread  {
+    return try  FfiConverterTypeMailThread_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_read_message(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(rowId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * `search`, one row for each message found rather than for its conversation, for a
+     * list with conversations off: rows as `messages_page` gives them, newest first. The
+     * same search words; nothing typed finds nothing, without the network. `limit` is 1 to
+     * 100. Network, as `messages_page` (IMAP: a search in each folder it looks in).
+     */
+open func searchMessages(accountId: String, query: String, page: String?, limit: UInt32)throws  -> ThreadPage  {
+    return try  FfiConverterTypeThreadPage_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_search_messages(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(query),
+        FfiConverterOptionString.lower(page),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Add key, under a message with a key attached (`is_openpgp_key_file`): downloads the
+     * attachment and adds its keys to the book, trusted on first use (`attached`). What
+     * was added. Network (the attachment) and disk.
+     */
+open func addAttachedOpenpgpKey(accountId: String, messageId: String, attachmentId: String)throws  -> [OpenPgpKey]  {
+    return try  FfiConverterSequenceTypeOpenPgpKey.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_add_attached_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(messageId),
+        FfiConverterString.lower(attachmentId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Find key: looks `address` up in its own domain's Web Key Directory and keeps what it
+     * finds in the book (`wkd`, trusted on first use). Only when the account has a key of
+     * its own and the book has no usable key for `address`; `None` when it did not look
+     * or found nothing (offer `search_openpgp_keyserver` then). Keychain, network
+     * (`openpgpkey.<domain>` and `<domain>`, HTTPS only) and disk.
+     */
+open func discoverOpenpgpKey(accountId: String, address: String)throws  -> OpenPgpKey?  {
+    return try  FfiConverterOptionTypeOpenPgpKey.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_discover_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The account's secret key, armored, for a backup the user saves, locked with
+     * `passphrase` when one is given (strongly advised: without one, the file is the key).
+     * The only call that hands out a secret: never log or cache what it returns. `None`
+     * without a key. Keychain.
+     */
+open func exportOpenpgpBackup(accountId: String, passphrase: String?)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_export_openpgp_backup(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterOptionString.lower(passphrase),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The account's public key, armored, to hand out or save as a file; `None` without a
+     * key. Keychain.
+     */
+open func exportOpenpgpPublicKey(accountId: String)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_export_openpgp_public_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Makes a new key (Ed25519, with an encryption subkey) for the account's name and
+     * address, in place of any it had, and puts its public half in the key book as
+     * verified. Keychain and disk.
+     */
+open func generateOpenpgpKey(accountId: String)throws  -> OpenPgpKey  {
+    return try  FfiConverterTypeOpenPgpKey_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_generate_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Imports a secret key (a `.asc` or `.gpg` file, armored or binary, a few at most) as
+     * the account's, in place of any it had, once it is checked: a secret key, for the
+     * account's address or one of its aliases, that can sign or be encrypted to. Its
+     * passphrase unlocks it once and is never kept: `KeyImport` with `needsPassphrase`
+     * asks for it (then call again with it), `wrongPassphrase` says it did not unlock it.
+     * Its public half goes in the key book as verified. Keychain and disk.
+     */
+open func importOpenpgpKey(accountId: String, bytes: Data, passphrase: String?)throws  -> OpenPgpKey  {
+    return try  FfiConverterTypeOpenPgpKey_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_import_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterData.lower(bytes),
+        FfiConverterOptionString.lower(passphrase),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Imports other people's public keys (a file or paste, armored or binary, one or
+     * many) into the book, under all their addresses, as verified: the user chose them. A
+     * different key for an address that had a verified one comes in `changed`. What was
+     * added; `KeyImport` with `unreadable` when there is no key in it. Disk.
+     */
+open func importOpenpgpPublicKeys(bytes: Data)throws  -> [OpenPgpKey]  {
+    return try  FfiConverterSequenceTypeOpenPgpKey.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_import_openpgp_public_keys(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(bytes),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Which of `addresses` (the recipients, as typed or bare) mail cannot be encrypted to
+     * with OpenPGP yet: the book has no usable key for them. Disk.
+     */
+open func missingOpenpgpKeys(addresses: [String]) -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_missing_openpgp_keys(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceString.lower(addresses),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Every key in the book, by address, oldest first. Disk (the first time a run, and
+     * after a change; the book is never made by reading it).
+     */
+open func openpgpBook() -> [KnownOpenPgpKey]  {
+    return try!  FfiConverterSequenceTypeKnownOpenPgpKey.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_openpgp_book(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The key mail to `address` is encrypted to, if the book has one; else a `changed`
+     * one waiting for the user's word, to show. Disk.
+     */
+open func openpgpBookKey(address: String) -> KnownOpenPgpKey?  {
+    return try!  FfiConverterOptionTypeKnownOpenPgpKey.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_openpgp_book_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The account's OpenPGP key, if it has one on this device. Keychain (the first time
+     * a run; a Keychain that refused is not asked again until `refresh_openpgp_key`).
+     */
+open func openpgpKey(accountId: String)throws  -> OpenPgpKey?  {
+    return try  FfiConverterOptionTypeOpenPgpKey.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * For a key the book marks `changed`: the key it had before for the same address, the
+     * one the user verified or wrote to, to show both for comparing. Disk.
+     */
+open func openpgpKeyBefore(fingerprint: String) -> KnownOpenPgpKey?  {
+    return try!  FfiConverterOptionTypeKnownOpenPgpKey.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_openpgp_key_before(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(fingerprint),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The book's entry for the key with this fingerprint (a message's signer,
+     * `SecurityCertificate::fingerprint`), if it is there. Disk.
+     */
+open func openpgpKnownKey(fingerprint: String) -> KnownOpenPgpKey?  {
+    return try!  FfiConverterOptionTypeKnownOpenPgpKey.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_openpgp_known_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(fingerprint),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Attach my public key: the account's public key as a file for
+     * `OutgoingMessage::files` (`OpenPGP_0x….asc`, `application/pgp-keys`), so the
+     * recipient can add it and write back encrypted. Signed or encrypted OpenPGP mail
+     * carries it in its Autocrypt header already. `None` without a key. Keychain.
+     */
+open func openpgpPublicKeyFile(accountId: String)throws  -> OutgoingFile?  {
+    return try  FfiConverterOptionTypeOutgoingFile.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_openpgp_public_key_file(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Asks the Keychain for the account's key again on next use (after it refused, say,
+     * before the device was first unlocked). Memory only.
+     */
+open func refreshOpenpgpKey(accountId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_refresh_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Takes the key with this fingerprint out of the book. Disk.
+     */
+open func removeOpenpgpBookKey(fingerprint: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_remove_openpgp_book_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(fingerprint),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Forgets the account's key on this device, with its OpenPGP defaults and its choice
+     * between OpenPGP and S/MIME. Its public half stays in the key book. Keychain and disk.
+     */
+open func removeOpenpgpKey(accountId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_remove_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Looks `address` up on keys.openpgp.org (which lists only addresses their owners
+     * confirmed) and keeps what it finds (`keyserver`, trusted on first use). Only when
+     * the user asks: the server learns whom they are about to write to. `None` when it
+     * has none. Network and disk.
+     */
+open func searchOpenpgpKeyserver(address: String)throws  -> OpenPgpKey?  {
+    return try  FfiConverterOptionTypeOpenPgpKey.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_search_openpgp_keyserver(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(address),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The user compared this key's fingerprint with its owner's: it is verified for its
+     * addresses, and its signatures show as trusted. On a `changed` key this accepts it:
+     * mail to its addresses is encrypted to it from now on. Disk.
+     */
+open func verifyOpenpgpKey(fingerprint: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_verify_openpgp_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(fingerprint),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -3990,6 +5268,23 @@ open func registerPushDevice(server: PushServer, apnsToken: String, environment:
 }
     
     /**
+     * Tells the push server to push to this Android device through Firebase Cloud
+     * Messaging (`fcm_token`, its FCM registration token): data-only pushes, so no
+     * environment or Gmail mode. Refused (`failed`) for a token that is not one. The same
+     * 30 registrations a day as `register_push_device`: call it only when the token
+     * changed, or about once a day, never at every launch. Network (the push server only).
+     */
+open func registerPushDeviceFcm(server: PushServer, fcmToken: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_register_push_device_fcm(
+            self.uniffiCloneHandle(),
+        FfiConverterTypePushServer_lower(server),
+        FfiConverterString.lower(fcmToken),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Renews an account's push before it ends (`registration.expires_at_ms`, or when a
      * renew push comes in), and after Preferences' `notify_all_folders` changed: the Gmail
      * watch is made again for what the push server asks, the Graph subscriptions made to
@@ -4007,6 +5302,87 @@ open func renewPush(accountId: String, target: PushTarget, registration: PushReg
         FfiConverterTypePushRegistration_lower(registration),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Whether the account has an OpenPGP key and an S/MIME certificate here, the standard
+     * its new mail uses and what that asks for by default: for the composer's Sign and
+     * Encrypt, and the account's Security settings. Keychain (the first time a run).
+     */
+open func accountSecurity(accountId: String)throws  -> AccountSecurity  {
+    return try  FfiConverterTypeAccountSecurity_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_account_security(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Picks the standard new mail from the account uses when it has both an OpenPGP key
+     * and an S/MIME certificate: its defaults (Sign, Encrypt) move with it, so it asks
+     * for the same in the other one. `invalid` unless the account has both (only then
+     * is there a choice to show). Keychain and disk.
+     */
+open func chooseSecurityScheme(accountId: String, scheme: SecurityScheme)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_choose_security_scheme(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeSecurityScheme_lower(scheme),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Parses one raw RFC 5322 message (a `.eml`) as `parse_message` does, with the
+     * account's keys: an encrypted one is decrypted with its OpenPGP key or S/MIME
+     * certificate, and its `security` says so. `None` when it is not a message. Keychain.
+     */
+open func parseMessageForAccount(accountId: String, raw: Data)throws  -> MailMessage?  {
+    return try  FfiConverterOptionTypeMailMessage.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_parse_message_for_account(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterData.lower(raw),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Why `message` cannot go as its `protection` asks, checked as Send checks it: no key
+     * or certificate for the account or the address it is from, an expired one, or
+     * recipients without one (`missingKeys`, for the composer's error with Find key under
+     * it). `None` when it asks for nothing or can go. `queue_send` and `schedule_send`
+     * refuse such a message with `NimbraError::Protection`. Disk and Keychain.
+     */
+open func protectionProblem(accountId: String, message: OutgoingMessage)throws  -> ProtectionProblem?  {
+    return try  FfiConverterOptionTypeProtectionProblem.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_protection_problem(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeOutgoingMessage_lower(message),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Sets what new mail from the account asks for by default (Sign, Encrypt), in the
+     * standard it uses (`AccountSecurity::scheme`). `invalid` for an account with neither
+     * a key nor a certificate. Keychain and disk.
+     */
+open func setDefaultProtection(accountId: String, sign: Bool, encrypt: Bool)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_set_default_protection(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterBool.lower(sign),
+        FfiConverterBool.lower(encrypt),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -4039,6 +5415,23 @@ open func catchUp(accountId: String)throws  -> CatchUpResult  {
 }
     
     /**
+     * Files in Sent the copies this account kept of messages it sent (`SentCopy::
+     * SavedLocally`), never sending one again: for when the user reloads Sent, or the
+     * connection is back. What became of them: `Confirmed`, all filed; `SavedLocally`,
+     * some still kept for a later try; `Unconfirmed`, one cannot be filed (unreadable, or
+     * never confirmed as sent). `None`: none was kept (every provider but IMAP). Network.
+     */
+open func fileSentCopies(accountId: String)throws  -> SentCopy?  {
+    return try  FfiConverterOptionTypeSentCopy.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_file_sent_copies(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * What waits for this account, and when to look again: the soonest snooze or send
      * later, or the next retry while something waits for the connection. Schedule a timer
      * or a background task for `next_deadline_ms`, then call `wake_due`, `send_due` and
@@ -4055,9 +5448,10 @@ open func pendingWork(accountId: String)throws  -> PendingWork  {
 }
     
     /**
-     * Send: checks the message as the Mac does, keeps it on the device and hands it back,
-     * held. `deliver` it at `deliver_at_ms` (now plus the undo time in Preferences), or
-     * `undo` it before. `draft_id` is its saved draft, which sending uses up. Disk and
+     * Send: checks the message as the Mac does (its signing and encryption too:
+     * `NimbraError::Protection`), keeps it on the device and hands it back, held.
+     * `deliver` it at `deliver_at_ms` (now plus the undo time in Preferences), or `undo`
+     * it before. `draft_id` is its saved draft, which sending uses up. Disk and
      * Keychain.
      */
 open func queueSend(accountId: String, message: OutgoingMessage, draftId: String?)throws  -> OutgoingSend  {
@@ -4104,7 +5498,9 @@ open func scheduledSends(accountId: String)throws  -> [ScheduledSend]  {
     
     /**
      * Sends the send-later messages kept with this account that are due, each from its
-     * draft's own account. The drafts sent (or found gone). Network.
+     * draft's own account. The drafts sent (or found gone). One whose server's answer
+     * never came is not sent again: it leaves the list, its draft stays in Drafts, and it
+     * is not listed here (`send_due_with_report` says so). Network.
      */
 open func sendDue(accountId: String)throws  -> [String]  {
     return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -4117,10 +5513,28 @@ open func sendDue(accountId: String)throws  -> [String]  {
 }
     
     /**
+     * `send_due`, saying what became of each message that left the list: sent (and its
+     * copy in Sent), gone, or `Unknown`, when the server's answer never came, which is
+     * never sent again by itself (tell the user to check Sent; its draft stays in Drafts).
+     * One that is not sent yet (offline, say) stays on the list and is not listed.
+     * Network.
+     */
+open func sendDueWithReport(accountId: String)throws  -> [ScheduledReport]  {
+    return try  FfiConverterSequenceTypeScheduledReport.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_send_due_with_report(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * What an earlier run left unsent for this account, as the Mac picks it up: what never
      * left comes back to be sent (`deliver`); what may have gone, was refused, was still
      * being written or was not scheduled goes to Drafts (listed, to say so); what was
-     * discarded is deleted. Network.
+     * discarded is deleted. `incomplete` when some could not be looked at: ask again later.
+     * Network.
      */
 open func unsent(accountId: String)throws  -> UnsentReport  {
     return try  FfiConverterTypeUnsentReport_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -4143,6 +5557,67 @@ open func waitForConnection(send: OutgoingSend)  {try! rustCall() {
         FfiConverterTypeOutgoingSend_lower(send),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Imports a PKCS#12 file as the account's certificate, in place of any it had, once it
+     * is checked: `password` opens it, it holds the certificate's private key, and the
+     * certificate is for mail, for the account's address or one of its aliases, and not
+     * expired (`KeyImport` says which it is not). The file and its password are never
+     * kept. Keychain and disk.
+     */
+open func importSmimeCertificate(accountId: String, p12: Data, password: String)throws  -> SecurityCertificate  {
+    return try  FfiConverterTypeSecurityCertificate_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_import_smime_certificate(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterData.lower(p12),
+        FfiConverterString.lower(password),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Which of `addresses` (the recipients, as typed or bare) mail cannot be encrypted to
+     * with S/MIME yet: no trusted signature from them brought a certificate that is still
+     * valid. Disk.
+     */
+open func missingSmimeCertificates(addresses: [String]) -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_missing_smime_certificates(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceString.lower(addresses),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Forgets the account's certificate and key on this device, with its S/MIME defaults
+     * and its choice between S/MIME and OpenPGP. Keychain and disk.
+     */
+open func removeSmimeCertificate(accountId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_remove_smime_certificate(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The account's S/MIME certificate, if it has one on this device. Keychain (the first
+     * time a run).
+     */
+open func smimeCertificate(accountId: String)throws  -> SecurityCertificate?  {
+    return try  FfiConverterOptionTypeSecurityCertificate.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_smime_certificate(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -4485,6 +5960,13 @@ public protocol OutgoingSendProtocol: AnyObject, Sendable {
     func saveToDrafts()  -> String?
     
     /**
+     * Once `deliver` said `Sent`: what became of its copy in Sent (`SavedLocally`: file it
+     * later with `Engine::file_sent_copies`). `None` before then, and for a message
+     * `catch_up` sent (its `CatchUpResult::sent_copy` says). Memory only.
+     */
+    func sentCopy()  -> SentCopy?
+    
+    /**
      * Where it is on its way. Memory only.
      */
     func stage()  -> SendStage
@@ -4640,6 +6122,20 @@ open func saveToDrafts() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_method_outgoingsend_save_to_drafts(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Once `deliver` said `Sent`: what became of its copy in Sent (`SavedLocally`: file it
+     * later with `Engine::file_sent_copies`). `None` before then, and for a message
+     * `catch_up` sent (its `CatchUpResult::sent_copy` says). Memory only.
+     */
+open func sentCopy() -> SentCopy?  {
+    return try!  FfiConverterOptionTypeSentCopy.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_outgoingsend_sent_copy(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -5433,6 +6929,26 @@ public struct Account: Equatable, Hashable {
      * Spaces. Set with `Engine::set_account_space`.
      */
     public var space: String
+    /**
+     * Turned off (`Engine::turn_account_off`): kept with its sign-in, mail and settings,
+     * but not checked, listed, counted, notified about or sent from. Never the default.
+     */
+    public var off: Bool
+    /**
+     * Its new mail stays silent (`Engine::mute_account`), even in All inboxes, and its
+     * unread is left off the badge, as on the Mac.
+     */
+    public var muted: Bool
+    /**
+     * The addresses every message it sends gets as Bcc (Always Bcc,
+     * `Engine::set_always_bcc`): a new message from it starts with them in Bcc.
+     */
+    public var alwaysBcc: [String]
+    /**
+     * The Microsoft 365 shared mailboxes it opens (`Engine::add_shared_mailbox`), by
+     * address, in the order added. Empty for any other kind of account.
+     */
+    public var sharedMailboxes: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -5473,7 +6989,23 @@ public struct Account: Equatable, Hashable {
         /**
          * The id of the Space the account is in (`Engine::spaces`); empty when there are no
          * Spaces. Set with `Engine::set_account_space`.
-         */space: String = "") {
+         */space: String = "", 
+        /**
+         * Turned off (`Engine::turn_account_off`): kept with its sign-in, mail and settings,
+         * but not checked, listed, counted, notified about or sent from. Never the default.
+         */off: Bool = false, 
+        /**
+         * Its new mail stays silent (`Engine::mute_account`), even in All inboxes, and its
+         * unread is left off the badge, as on the Mac.
+         */muted: Bool = false, 
+        /**
+         * The addresses every message it sends gets as Bcc (Always Bcc,
+         * `Engine::set_always_bcc`): a new message from it starts with them in Bcc.
+         */alwaysBcc: [String] = [], 
+        /**
+         * The Microsoft 365 shared mailboxes it opens (`Engine::add_shared_mailbox`), by
+         * address, in the order added. Empty for any other kind of account.
+         */sharedMailboxes: [String] = []) {
         self.id = id
         self.email = email
         self.kind = kind
@@ -5486,6 +7018,10 @@ public struct Account: Equatable, Hashable {
         self.nickname = nickname
         self.color = color
         self.space = space
+        self.off = off
+        self.muted = muted
+        self.alwaysBcc = alwaysBcc
+        self.sharedMailboxes = sharedMailboxes
     }
 
     
@@ -5515,7 +7051,11 @@ public struct FfiConverterTypeAccount: FfiConverterRustBuffer {
                 gmailSignature: FfiConverterBool.read(from: &buf), 
                 nickname: FfiConverterString.read(from: &buf), 
                 color: FfiConverterOptionString.read(from: &buf), 
-                space: FfiConverterString.read(from: &buf)
+                space: FfiConverterString.read(from: &buf), 
+                off: FfiConverterBool.read(from: &buf), 
+                muted: FfiConverterBool.read(from: &buf), 
+                alwaysBcc: FfiConverterSequenceString.read(from: &buf), 
+                sharedMailboxes: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
@@ -5532,6 +7072,10 @@ public struct FfiConverterTypeAccount: FfiConverterRustBuffer {
         FfiConverterString.write(value.nickname, into: &buf)
         FfiConverterOptionString.write(value.color, into: &buf)
         FfiConverterString.write(value.space, into: &buf)
+        FfiConverterBool.write(value.off, into: &buf)
+        FfiConverterBool.write(value.muted, into: &buf)
+        FfiConverterSequenceString.write(value.alwaysBcc, into: &buf)
+        FfiConverterSequenceString.write(value.sharedMailboxes, into: &buf)
     }
 }
 
@@ -5548,6 +7092,101 @@ public func FfiConverterTypeAccount_lift(_ buf: RustBuffer) throws -> Account {
 #endif
 @Sendable public func FfiConverterTypeAccount_lower(_ value: Account) -> RustBuffer {
     return FfiConverterTypeAccount.lower(value)
+}
+
+
+/**
+ * An account's keys and what its new mail asks for (`Engine::account_security`).
+ */
+public struct AccountSecurity: Equatable, Hashable {
+    /**
+     * It has an OpenPGP key on this device.
+     */
+    public var hasOpenpgpKey: Bool
+    /**
+     * It has an S/MIME certificate on this device.
+     */
+    public var hasSmimeCertificate: Bool
+    /**
+     * The standard new mail is signed and encrypted with: the only one it has, or with
+     * both the one chosen (`choose_security_scheme`), else the one whose defaults ask for
+     * something (OpenPGP's first), else S/MIME. `None` with neither: show no Sign or
+     * Encrypt in the composer.
+     */
+    public var scheme: SecurityScheme?
+    /**
+     * What new mail asks for by default, in `scheme` (nothing with neither).
+     */
+    public var protection: MessageProtection
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * It has an OpenPGP key on this device.
+         */hasOpenpgpKey: Bool, 
+        /**
+         * It has an S/MIME certificate on this device.
+         */hasSmimeCertificate: Bool, 
+        /**
+         * The standard new mail is signed and encrypted with: the only one it has, or with
+         * both the one chosen (`choose_security_scheme`), else the one whose defaults ask for
+         * something (OpenPGP's first), else S/MIME. `None` with neither: show no Sign or
+         * Encrypt in the composer.
+         */scheme: SecurityScheme?, 
+        /**
+         * What new mail asks for by default, in `scheme` (nothing with neither).
+         */protection: MessageProtection) {
+        self.hasOpenpgpKey = hasOpenpgpKey
+        self.hasSmimeCertificate = hasSmimeCertificate
+        self.scheme = scheme
+        self.protection = protection
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AccountSecurity: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountSecurity: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountSecurity {
+        return
+            try AccountSecurity(
+                hasOpenpgpKey: FfiConverterBool.read(from: &buf), 
+                hasSmimeCertificate: FfiConverterBool.read(from: &buf), 
+                scheme: FfiConverterOptionTypeSecurityScheme.read(from: &buf), 
+                protection: FfiConverterTypeMessageProtection.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountSecurity, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.hasOpenpgpKey, into: &buf)
+        FfiConverterBool.write(value.hasSmimeCertificate, into: &buf)
+        FfiConverterOptionTypeSecurityScheme.write(value.scheme, into: &buf)
+        FfiConverterTypeMessageProtection.write(value.protection, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountSecurity_lift(_ buf: RustBuffer) throws -> AccountSecurity {
+    return try FfiConverterTypeAccountSecurity.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountSecurity_lower(_ value: AccountSecurity) -> RustBuffer {
+    return FfiConverterTypeAccountSecurity.lower(value)
 }
 
 
@@ -6194,6 +7833,67 @@ public func FfiConverterTypeBackupReview_lift(_ buf: RustBuffer) throws -> Backu
 
 
 /**
+ * A day, in the device's calendar.
+ */
+public struct CalendarDay: Equatable, Hashable {
+    public var year: Int32
+    public var month: UInt32
+    public var day: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(year: Int32, month: UInt32, day: UInt32) {
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CalendarDay: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCalendarDay: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CalendarDay {
+        return
+            try CalendarDay(
+                year: FfiConverterInt32.read(from: &buf), 
+                month: FfiConverterUInt32.read(from: &buf), 
+                day: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CalendarDay, into buf: inout [UInt8]) {
+        FfiConverterInt32.write(value.year, into: &buf)
+        FfiConverterUInt32.write(value.month, into: &buf)
+        FfiConverterUInt32.write(value.day, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCalendarDay_lift(_ buf: RustBuffer) throws -> CalendarDay {
+    return try FfiConverterTypeCalendarDay.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCalendarDay_lower(_ value: CalendarDay) -> RustBuffer {
+    return FfiConverterTypeCalendarDay.lower(value)
+}
+
+
+/**
  * What a catch-up got done (`Engine::catch_up`).
  */
 public struct CatchUpResult: Equatable, Hashable {
@@ -6204,17 +7904,27 @@ public struct CatchUpResult: Equatable, Hashable {
      * Nothing waits any more: back online.
      */
     public var done: Bool
+    /**
+     * Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
+     * `SavedLocally`. `None`: each was filed, or none was sent.
+     */
+    public var sentCopy: SentCopy?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(changes: UInt32, sent: UInt32, movedToDrafts: [MovedToDrafts], 
         /**
          * Nothing waits any more: back online.
-         */done: Bool) {
+         */done: Bool, 
+        /**
+         * Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
+         * `SavedLocally`. `None`: each was filed, or none was sent.
+         */sentCopy: SentCopy? = nil) {
         self.changes = changes
         self.sent = sent
         self.movedToDrafts = movedToDrafts
         self.done = done
+        self.sentCopy = sentCopy
     }
 
     
@@ -6236,7 +7946,8 @@ public struct FfiConverterTypeCatchUpResult: FfiConverterRustBuffer {
                 changes: FfiConverterUInt32.read(from: &buf), 
                 sent: FfiConverterUInt32.read(from: &buf), 
                 movedToDrafts: FfiConverterSequenceTypeMovedToDrafts.read(from: &buf), 
-                done: FfiConverterBool.read(from: &buf)
+                done: FfiConverterBool.read(from: &buf), 
+                sentCopy: FfiConverterOptionTypeSentCopy.read(from: &buf)
         )
     }
 
@@ -6245,6 +7956,7 @@ public struct FfiConverterTypeCatchUpResult: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.sent, into: &buf)
         FfiConverterSequenceTypeMovedToDrafts.write(value.movedToDrafts, into: &buf)
         FfiConverterBool.write(value.done, into: &buf)
+        FfiConverterOptionTypeSentCopy.write(value.sentCopy, into: &buf)
     }
 }
 
@@ -6351,6 +8063,11 @@ public struct DraftMessage: Equatable, Hashable {
      * draft names no one.
      */
     public var from: Person?
+    /**
+     * The signing and encryption it was saved asking for, to send it with; `None` for
+     * neither.
+     */
+    public var protection: MessageProtection?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -6370,7 +8087,11 @@ public struct DraftMessage: Equatable, Hashable {
         /**
          * Who it is from, as saved (the account or one of its aliases); `None` when the
          * draft names no one.
-         */from: Person?) {
+         */from: Person?, 
+        /**
+         * The signing and encryption it was saved asking for, to send it with; `None` for
+         * neither.
+         */protection: MessageProtection? = nil) {
         self.id = id
         self.threadId = threadId
         self.to = to
@@ -6383,6 +8104,7 @@ public struct DraftMessage: Equatable, Hashable {
         self.attachments = attachments
         self.reply = reply
         self.from = from
+        self.protection = protection
     }
 
     
@@ -6412,7 +8134,8 @@ public struct FfiConverterTypeDraftMessage: FfiConverterRustBuffer {
                 html: FfiConverterOptionString.read(from: &buf), 
                 attachments: FfiConverterSequenceTypeAttachmentInfo.read(from: &buf), 
                 reply: FfiConverterOptionTypeReplyRef.read(from: &buf), 
-                from: FfiConverterOptionTypePerson.read(from: &buf)
+                from: FfiConverterOptionTypePerson.read(from: &buf), 
+                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf)
         )
     }
 
@@ -6429,6 +8152,7 @@ public struct FfiConverterTypeDraftMessage: FfiConverterRustBuffer {
         FfiConverterSequenceTypeAttachmentInfo.write(value.attachments, into: &buf)
         FfiConverterOptionTypeReplyRef.write(value.reply, into: &buf)
         FfiConverterOptionTypePerson.write(value.from, into: &buf)
+        FfiConverterOptionTypeMessageProtection.write(value.protection, into: &buf)
     }
 }
 
@@ -6704,20 +8428,25 @@ public func FfiConverterTypeDraftStart_lift(_ buf: RustBuffer) throws -> DraftSt
  * `google_client_secret` is for a desktop client only: an iOS client has none.
  * `push` (off by default) makes sign-ins also ask for what push needs: the Google
  * account's address (`userinfo.email`) and reading mail in Microsoft Graph (`Mail.Read`).
+ * `inbox_categories` (off by default) says the app shows each account's inbox categories
+ * (`Engine::inbox_categories`, `Mailbox::Priority` and `Mailbox::Other`): until it does, a
+ * Gmail account has Gmail's own and no other account has any.
  */
 public struct EngineConfig: Equatable, Hashable {
     public var googleClientId: String?
     public var googleClientSecret: String?
     public var microsoftClientId: String?
     public var push: Bool
+    public var inboxCategories: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(googleClientId: String?, googleClientSecret: String?, microsoftClientId: String?, push: Bool = false) {
+    public init(googleClientId: String?, googleClientSecret: String?, microsoftClientId: String?, push: Bool = false, inboxCategories: Bool = false) {
         self.googleClientId = googleClientId
         self.googleClientSecret = googleClientSecret
         self.microsoftClientId = microsoftClientId
         self.push = push
+        self.inboxCategories = inboxCategories
     }
 
     
@@ -6739,7 +8468,8 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
                 googleClientId: FfiConverterOptionString.read(from: &buf), 
                 googleClientSecret: FfiConverterOptionString.read(from: &buf), 
                 microsoftClientId: FfiConverterOptionString.read(from: &buf), 
-                push: FfiConverterBool.read(from: &buf)
+                push: FfiConverterBool.read(from: &buf), 
+                inboxCategories: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -6748,6 +8478,7 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.googleClientSecret, into: &buf)
         FfiConverterOptionString.write(value.microsoftClientId, into: &buf)
         FfiConverterBool.write(value.push, into: &buf)
+        FfiConverterBool.write(value.inboxCategories, into: &buf)
     }
 }
 
@@ -6857,11 +8588,103 @@ public func FfiConverterTypeFoundPerson_lift(_ buf: RustBuffer) throws -> FoundP
 
 
 /**
+ * How an account's inbox is divided, for its settings (`Engine::inbox_categories`).
+ */
+public struct InboxCategories: Equatable, Hashable {
+    public var style: CategoryStyle
+    /**
+     * Gmail only: Nimbra also sorts the inbox on Gmail itself (`set_sort_on_gmail`).
+     */
+    public var sortOnGmail: Bool
+    /**
+     * Only the important categories' mail notifies (`set_important_only`).
+     */
+    public var importantOnly: Bool
+    /**
+     * What a sender's "Always show in…" offers after Automatic, in order, as the Mac's
+     * menu: with `Categories`, `People`, `Forums` (say Notifications) and `Newsletters`;
+     * with `ImportantOther`, `Updates` (say Important) and `Forums` (say Other). Empty
+     * while Nimbra does not sort the account's inbox (its categories are off, or it is
+     * Gmail's and not sorted there): offer nothing.
+     */
+    public var choices: [InboxCategory]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(style: CategoryStyle, 
+        /**
+         * Gmail only: Nimbra also sorts the inbox on Gmail itself (`set_sort_on_gmail`).
+         */sortOnGmail: Bool, 
+        /**
+         * Only the important categories' mail notifies (`set_important_only`).
+         */importantOnly: Bool, 
+        /**
+         * What a sender's "Always show in…" offers after Automatic, in order, as the Mac's
+         * menu: with `Categories`, `People`, `Forums` (say Notifications) and `Newsletters`;
+         * with `ImportantOther`, `Updates` (say Important) and `Forums` (say Other). Empty
+         * while Nimbra does not sort the account's inbox (its categories are off, or it is
+         * Gmail's and not sorted there): offer nothing.
+         */choices: [InboxCategory]) {
+        self.style = style
+        self.sortOnGmail = sortOnGmail
+        self.importantOnly = importantOnly
+        self.choices = choices
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension InboxCategories: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeInboxCategories: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> InboxCategories {
+        return
+            try InboxCategories(
+                style: FfiConverterTypeCategoryStyle.read(from: &buf), 
+                sortOnGmail: FfiConverterBool.read(from: &buf), 
+                importantOnly: FfiConverterBool.read(from: &buf), 
+                choices: FfiConverterSequenceTypeInboxCategory.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: InboxCategories, into buf: inout [UInt8]) {
+        FfiConverterTypeCategoryStyle.write(value.style, into: &buf)
+        FfiConverterBool.write(value.sortOnGmail, into: &buf)
+        FfiConverterBool.write(value.importantOnly, into: &buf)
+        FfiConverterSequenceTypeInboxCategory.write(value.choices, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInboxCategories_lift(_ buf: RustBuffer) throws -> InboxCategories {
+    return try FfiConverterTypeInboxCategories.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeInboxCategories_lower(_ value: InboxCategories) -> RustBuffer {
+    return FfiConverterTypeInboxCategories.lower(value)
+}
+
+
+/**
  * Where an address's JMAP session is (`discover_jmap`).
  */
 public struct JmapDiscovery: Equatable, Hashable {
     /**
-     * The session URL to hand to `add_jmap_account`, HTTPS.
+     * The session URL to hand to `add_jmap_account`, HTTPS: where the redirects of the
+     * place that answered ended.
      */
     public var sessionUrl: String
     /**
@@ -6869,19 +8692,36 @@ public struct JmapDiscovery: Equatable, Hashable {
      * API tokens), with Email and Email submission access.
      */
     public var fastmail: Bool
+    /**
+     * The session's host (with its port, when not 443) when it is of another organisation
+     * than the address (`jmap_foreign_host`): only a DNS answer or a redirect named it,
+     * and either can be someone posing as the provider. The app shows this name and gets
+     * the user's agreement before it sends a password or token there. `None` for Fastmail
+     * and a server of the address's own organisation.
+     */
+    public var foreignHost: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
-         * The session URL to hand to `add_jmap_account`, HTTPS.
+         * The session URL to hand to `add_jmap_account`, HTTPS: where the redirects of the
+         * place that answered ended.
          */sessionUrl: String, 
         /**
          * It is Fastmail: its API tokens are made in Fastmail's settings (Privacy & Security,
          * API tokens), with Email and Email submission access.
-         */fastmail: Bool) {
+         */fastmail: Bool, 
+        /**
+         * The session's host (with its port, when not 443) when it is of another organisation
+         * than the address (`jmap_foreign_host`): only a DNS answer or a redirect named it,
+         * and either can be someone posing as the provider. The app shows this name and gets
+         * the user's agreement before it sends a password or token there. `None` for Fastmail
+         * and a server of the address's own organisation.
+         */foreignHost: String? = nil) {
         self.sessionUrl = sessionUrl
         self.fastmail = fastmail
+        self.foreignHost = foreignHost
     }
 
     
@@ -6901,13 +8741,15 @@ public struct FfiConverterTypeJmapDiscovery: FfiConverterRustBuffer {
         return
             try JmapDiscovery(
                 sessionUrl: FfiConverterString.read(from: &buf), 
-                fastmail: FfiConverterBool.read(from: &buf)
+                fastmail: FfiConverterBool.read(from: &buf), 
+                foreignHost: FfiConverterOptionString.read(from: &buf)
         )
     }
 
     public static func write(_ value: JmapDiscovery, into buf: inout [UInt8]) {
         FfiConverterString.write(value.sessionUrl, into: &buf)
         FfiConverterBool.write(value.fastmail, into: &buf)
+        FfiConverterOptionString.write(value.foreignHost, into: &buf)
     }
 }
 
@@ -6924,6 +8766,164 @@ public func FfiConverterTypeJmapDiscovery_lift(_ buf: RustBuffer) throws -> Jmap
 #endif
 @Sendable public func FfiConverterTypeJmapDiscovery_lower(_ value: JmapDiscovery) -> RustBuffer {
     return FfiConverterTypeJmapDiscovery.lower(value)
+}
+
+
+/**
+ * A picture kept for signatures (`add_signature_picture`).
+ */
+public struct KeptSignaturePicture: Equatable, Hashable {
+    /**
+     * Its name (the SHA-256 of its bytes).
+     */
+    public var id: String
+    /**
+     * What a signature's `<img src>` is for it (`nimbra-sig:` and its id).
+     */
+    public var src: String
+    /**
+     * Its size in pixels, as kept (at most 600 × 192).
+     */
+    public var width: UInt32
+    public var height: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Its name (the SHA-256 of its bytes).
+         */id: String, 
+        /**
+         * What a signature's `<img src>` is for it (`nimbra-sig:` and its id).
+         */src: String, 
+        /**
+         * Its size in pixels, as kept (at most 600 × 192).
+         */width: UInt32, height: UInt32) {
+        self.id = id
+        self.src = src
+        self.width = width
+        self.height = height
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension KeptSignaturePicture: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKeptSignaturePicture: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KeptSignaturePicture {
+        return
+            try KeptSignaturePicture(
+                id: FfiConverterString.read(from: &buf), 
+                src: FfiConverterString.read(from: &buf), 
+                width: FfiConverterUInt32.read(from: &buf), 
+                height: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: KeptSignaturePicture, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.src, into: &buf)
+        FfiConverterUInt32.write(value.width, into: &buf)
+        FfiConverterUInt32.write(value.height, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeptSignaturePicture_lift(_ buf: RustBuffer) throws -> KeptSignaturePicture {
+    return try FfiConverterTypeKeptSignaturePicture.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeKeptSignaturePicture_lower(_ value: KeptSignaturePicture) -> RustBuffer {
+    return FfiConverterTypeKeptSignaturePicture.lower(value)
+}
+
+
+/**
+ * A public key in the key book.
+ */
+public struct KnownOpenPgpKey: Equatable, Hashable {
+    public var key: OpenPgpKey
+    public var origin: OpenPgpKeyOrigin
+    public var trust: OpenPgpKeyTrust
+    /**
+     * When it was first and last seen, in ms since 1970.
+     */
+    public var firstSeenMs: Int64
+    public var lastSeenMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(key: OpenPgpKey, origin: OpenPgpKeyOrigin, trust: OpenPgpKeyTrust, 
+        /**
+         * When it was first and last seen, in ms since 1970.
+         */firstSeenMs: Int64, lastSeenMs: Int64) {
+        self.key = key
+        self.origin = origin
+        self.trust = trust
+        self.firstSeenMs = firstSeenMs
+        self.lastSeenMs = lastSeenMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension KnownOpenPgpKey: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKnownOpenPgpKey: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KnownOpenPgpKey {
+        return
+            try KnownOpenPgpKey(
+                key: FfiConverterTypeOpenPgpKey.read(from: &buf), 
+                origin: FfiConverterTypeOpenPgpKeyOrigin.read(from: &buf), 
+                trust: FfiConverterTypeOpenPgpKeyTrust.read(from: &buf), 
+                firstSeenMs: FfiConverterInt64.read(from: &buf), 
+                lastSeenMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: KnownOpenPgpKey, into buf: inout [UInt8]) {
+        FfiConverterTypeOpenPgpKey.write(value.key, into: &buf)
+        FfiConverterTypeOpenPgpKeyOrigin.write(value.origin, into: &buf)
+        FfiConverterTypeOpenPgpKeyTrust.write(value.trust, into: &buf)
+        FfiConverterInt64.write(value.firstSeenMs, into: &buf)
+        FfiConverterInt64.write(value.lastSeenMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKnownOpenPgpKey_lift(_ buf: RustBuffer) throws -> KnownOpenPgpKey {
+    return try FfiConverterTypeKnownOpenPgpKey.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeKnownOpenPgpKey_lower(_ value: KnownOpenPgpKey) -> RustBuffer {
+    return FfiConverterTypeKnownOpenPgpKey.lower(value)
 }
 
 
@@ -6951,6 +8951,12 @@ public struct Label: Equatable, Hashable {
      * deleted there (NetEase's Ads, Subscriptions and Virus folders): offer neither.
      */
     public var fixed: Bool
+    /**
+     * A tag the server keeps on each message (an IMAP keyword) rather than a folder: any
+     * number per message, and adding or removing it never moves the message. Only on an
+     * account that `keeps_tags`; made with `create_tag`.
+     */
+    public var tag: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -6971,13 +8977,19 @@ public struct Label: Equatable, Hashable {
         /**
          * One of the server's own folders, listed like the user's but never renamed or
          * deleted there (NetEase's Ads, Subscriptions and Virus folders): offer neither.
-         */fixed: Bool = false) {
+         */fixed: Bool = false, 
+        /**
+         * A tag the server keeps on each message (an IMAP keyword) rather than a folder: any
+         * number per message, and adding or removing it never moves the message. Only on an
+         * account that `keeps_tags`; made with `create_tag`.
+         */tag: Bool = false) {
         self.id = id
         self.name = name
         self.color = color
         self.proton = proton
         self.shared = shared
         self.fixed = fixed
+        self.tag = tag
     }
 
     
@@ -7001,7 +9013,8 @@ public struct FfiConverterTypeLabel: FfiConverterRustBuffer {
                 color: FfiConverterOptionString.read(from: &buf), 
                 proton: FfiConverterOptionTypeProtonPlace.read(from: &buf), 
                 shared: FfiConverterOptionTypeSharedPlace.read(from: &buf), 
-                fixed: FfiConverterBool.read(from: &buf)
+                fixed: FfiConverterBool.read(from: &buf), 
+                tag: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -7012,6 +9025,7 @@ public struct FfiConverterTypeLabel: FfiConverterRustBuffer {
         FfiConverterOptionTypeProtonPlace.write(value.proton, into: &buf)
         FfiConverterOptionTypeSharedPlace.write(value.shared, into: &buf)
         FfiConverterBool.write(value.fixed, into: &buf)
+        FfiConverterBool.write(value.tag, into: &buf)
     }
 }
 
@@ -7089,6 +9103,69 @@ public func FfiConverterTypeLabelCount_lift(_ buf: RustBuffer) throws -> LabelCo
 }
 
 
+/**
+ * The email a Nimbra link names, found in one of the accounts (`Engine::find_linked_message`).
+ */
+public struct LinkedMessage: Equatable, Hashable {
+    public var accountId: String
+    /**
+     * Its conversation, as `read_thread` takes it.
+     */
+    public var threadId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accountId: String, 
+        /**
+         * Its conversation, as `read_thread` takes it.
+         */threadId: String) {
+        self.accountId = accountId
+        self.threadId = threadId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension LinkedMessage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLinkedMessage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LinkedMessage {
+        return
+            try LinkedMessage(
+                accountId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LinkedMessage, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.accountId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLinkedMessage_lift(_ buf: RustBuffer) throws -> LinkedMessage {
+    return try FfiConverterTypeLinkedMessage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLinkedMessage_lower(_ value: LinkedMessage) -> RustBuffer {
+    return FfiConverterTypeLinkedMessage.lower(value)
+}
+
+
 public struct MailMessage: Equatable, Hashable {
     /**
      * The provider's id of the message (Gmail's message id, the IMAP or JMAP key), as its
@@ -7160,6 +9237,23 @@ public struct MailMessage: Equatable, Hashable {
      * row says (the row is unread and it is not the account's own copy).
      */
     public var unread: Bool
+    /**
+     * Its signature and encryption (OpenPGP or S/MIME), as checked when it was read with
+     * the account's keys; `None` for mail with neither, and for a message kept before it
+     * was read.
+     */
+    public var security: MessageSecurity?
+    /**
+     * The Subject its encryption hid (protected headers), to show in place of the outer
+     * one (often "..."); thread rows show it already.
+     */
+    public var protectedSubject: String?
+    /**
+     * Written but not sent, whoever wrote it (Nimbra, an assistant, another mail app):
+     * show it as a draft to edit, not as mail that went out. False for a message kept
+     * before it said, until its thread is read again.
+     */
+    public var draft: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7212,7 +9306,21 @@ public struct MailMessage: Equatable, Hashable {
          * never is), so a conversation opens on its unread messages, as on the Mac. From
          * `cached_thread`, as last read: an older message as it was then, the latest as its
          * row says (the row is unread and it is not the account's own copy).
-         */unread: Bool = false) {
+         */unread: Bool = false, 
+        /**
+         * Its signature and encryption (OpenPGP or S/MIME), as checked when it was read with
+         * the account's keys; `None` for mail with neither, and for a message kept before it
+         * was read.
+         */security: MessageSecurity? = nil, 
+        /**
+         * The Subject its encryption hid (protected headers), to show in place of the outer
+         * one (often "..."); thread rows show it already.
+         */protectedSubject: String? = nil, 
+        /**
+         * Written but not sent, whoever wrote it (Nimbra, an assistant, another mail app):
+         * show it as a draft to edit, not as mail that went out. False for a message kept
+         * before it said, until its thread is read again.
+         */draft: Bool = false) {
         self.key = key
         self.from = from
         self.to = to
@@ -7234,6 +9342,9 @@ public struct MailMessage: Equatable, Hashable {
         self.ownCopy = ownCopy
         self.bin = bin
         self.unread = unread
+        self.security = security
+        self.protectedSubject = protectedSubject
+        self.draft = draft
     }
 
     
@@ -7272,7 +9383,10 @@ public struct FfiConverterTypeMailMessage: FfiConverterRustBuffer {
                 authenticity: FfiConverterTypeAuthenticity.read(from: &buf), 
                 ownCopy: FfiConverterBool.read(from: &buf), 
                 bin: FfiConverterOptionTypeMessageBin.read(from: &buf), 
-                unread: FfiConverterBool.read(from: &buf)
+                unread: FfiConverterBool.read(from: &buf), 
+                security: FfiConverterOptionTypeMessageSecurity.read(from: &buf), 
+                protectedSubject: FfiConverterOptionString.read(from: &buf), 
+                draft: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -7298,6 +9412,9 @@ public struct FfiConverterTypeMailMessage: FfiConverterRustBuffer {
         FfiConverterBool.write(value.ownCopy, into: &buf)
         FfiConverterOptionTypeMessageBin.write(value.bin, into: &buf)
         FfiConverterBool.write(value.unread, into: &buf)
+        FfiConverterOptionTypeMessageSecurity.write(value.security, into: &buf)
+        FfiConverterOptionString.write(value.protectedSubject, into: &buf)
+        FfiConverterBool.write(value.draft, into: &buf)
     }
 }
 
@@ -7587,15 +9704,27 @@ public struct MailtoDraft: Equatable, Hashable {
     public var bcc: [String]
     public var subject: String
     public var body: String
+    /**
+     * The address `from=` asks to write from (not in RFC 6068), as it is given: the app
+     * starts the message from that account or alias only when it is one of the user's
+     * own, and otherwise leaves From as it would be.
+     */
+    public var from: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(to: [String], cc: [String], bcc: [String], subject: String, body: String) {
+    public init(to: [String], cc: [String], bcc: [String], subject: String, body: String, 
+        /**
+         * The address `from=` asks to write from (not in RFC 6068), as it is given: the app
+         * starts the message from that account or alias only when it is one of the user's
+         * own, and otherwise leaves From as it would be.
+         */from: String? = nil) {
         self.to = to
         self.cc = cc
         self.bcc = bcc
         self.subject = subject
         self.body = body
+        self.from = from
     }
 
     
@@ -7618,7 +9747,8 @@ public struct FfiConverterTypeMailtoDraft: FfiConverterRustBuffer {
                 cc: FfiConverterSequenceString.read(from: &buf), 
                 bcc: FfiConverterSequenceString.read(from: &buf), 
                 subject: FfiConverterString.read(from: &buf), 
-                body: FfiConverterString.read(from: &buf)
+                body: FfiConverterString.read(from: &buf), 
+                from: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -7628,6 +9758,7 @@ public struct FfiConverterTypeMailtoDraft: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.bcc, into: &buf)
         FfiConverterString.write(value.subject, into: &buf)
         FfiConverterString.write(value.body, into: &buf)
+        FfiConverterOptionString.write(value.from, into: &buf)
     }
 }
 
@@ -7644,6 +9775,227 @@ public func FfiConverterTypeMailtoDraft_lift(_ buf: RustBuffer) throws -> Mailto
 #endif
 @Sendable public func FfiConverterTypeMailtoDraft_lower(_ value: MailtoDraft) -> RustBuffer {
     return FfiConverterTypeMailtoDraft.lower(value)
+}
+
+
+/**
+ * What a message written asks for (`OutgoingMessage::protection`), and an account's
+ * default for new mail (`AccountSecurity::protection`).
+ */
+public struct MessageProtection: Equatable, Hashable {
+    /**
+     * Signed with the sender's key or certificate.
+     */
+    public var sign: Bool
+    /**
+     * Encrypted to every recipient's key or certificate and the sender's own. A draft
+     * that asks for it is saved encrypted to the sender alone (and never signed).
+     */
+    public var encrypt: Bool
+    public var scheme: SecurityScheme
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Signed with the sender's key or certificate.
+         */sign: Bool, 
+        /**
+         * Encrypted to every recipient's key or certificate and the sender's own. A draft
+         * that asks for it is saved encrypted to the sender alone (and never signed).
+         */encrypt: Bool, scheme: SecurityScheme) {
+        self.sign = sign
+        self.encrypt = encrypt
+        self.scheme = scheme
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MessageProtection: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMessageProtection: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MessageProtection {
+        return
+            try MessageProtection(
+                sign: FfiConverterBool.read(from: &buf), 
+                encrypt: FfiConverterBool.read(from: &buf), 
+                scheme: FfiConverterTypeSecurityScheme.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MessageProtection, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.sign, into: &buf)
+        FfiConverterBool.write(value.encrypt, into: &buf)
+        FfiConverterTypeSecurityScheme.write(value.scheme, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMessageProtection_lift(_ buf: RustBuffer) throws -> MessageProtection {
+    return try FfiConverterTypeMessageProtection.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMessageProtection_lower(_ value: MessageProtection) -> RustBuffer {
+    return FfiConverterTypeMessageProtection.lower(value)
+}
+
+
+/**
+ * What a message read was protected with (`MailMessage::security`). Only the whole
+ * message's signature is shown: a signed part inside an unsigned message says nothing.
+ */
+public struct MessageSecurity: Equatable, Hashable {
+    public var scheme: SecurityScheme
+    /**
+     * `None` when it is not signed.
+     */
+    public var signature: MessageSignature?
+    public var encryption: EncryptionState
+    /**
+     * OpenPGP: the key it was signed with is one the key book marks `changed` (another
+     * key came for an address whose key the user verified or wrote to). Show the calm
+     * warning the Mac shows, with the key before (`openpgp_key_before`).
+     */
+    public var signerKeyChanged: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(scheme: SecurityScheme, 
+        /**
+         * `None` when it is not signed.
+         */signature: MessageSignature?, encryption: EncryptionState, 
+        /**
+         * OpenPGP: the key it was signed with is one the key book marks `changed` (another
+         * key came for an address whose key the user verified or wrote to). Show the calm
+         * warning the Mac shows, with the key before (`openpgp_key_before`).
+         */signerKeyChanged: Bool) {
+        self.scheme = scheme
+        self.signature = signature
+        self.encryption = encryption
+        self.signerKeyChanged = signerKeyChanged
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MessageSecurity: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMessageSecurity: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MessageSecurity {
+        return
+            try MessageSecurity(
+                scheme: FfiConverterTypeSecurityScheme.read(from: &buf), 
+                signature: FfiConverterOptionTypeMessageSignature.read(from: &buf), 
+                encryption: FfiConverterTypeEncryptionState.read(from: &buf), 
+                signerKeyChanged: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MessageSecurity, into buf: inout [UInt8]) {
+        FfiConverterTypeSecurityScheme.write(value.scheme, into: &buf)
+        FfiConverterOptionTypeMessageSignature.write(value.signature, into: &buf)
+        FfiConverterTypeEncryptionState.write(value.encryption, into: &buf)
+        FfiConverterBool.write(value.signerKeyChanged, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMessageSecurity_lift(_ buf: RustBuffer) throws -> MessageSecurity {
+    return try FfiConverterTypeMessageSecurity.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMessageSecurity_lower(_ value: MessageSecurity) -> RustBuffer {
+    return FfiConverterTypeMessageSecurity.lower(value)
+}
+
+
+/**
+ * A message's signature, as checked.
+ */
+public struct MessageSignature: Equatable, Hashable {
+    public var verdict: SignatureVerdict
+    /**
+     * The certificate or key it was signed with, when known.
+     */
+    public var signer: SecurityCertificate?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(verdict: SignatureVerdict, 
+        /**
+         * The certificate or key it was signed with, when known.
+         */signer: SecurityCertificate?) {
+        self.verdict = verdict
+        self.signer = signer
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MessageSignature: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMessageSignature: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MessageSignature {
+        return
+            try MessageSignature(
+                verdict: FfiConverterTypeSignatureVerdict.read(from: &buf), 
+                signer: FfiConverterOptionTypeSecurityCertificate.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MessageSignature, into buf: inout [UInt8]) {
+        FfiConverterTypeSignatureVerdict.write(value.verdict, into: &buf)
+        FfiConverterOptionTypeSecurityCertificate.write(value.signer, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMessageSignature_lift(_ buf: RustBuffer) throws -> MessageSignature {
+    return try FfiConverterTypeMessageSignature.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMessageSignature_lower(_ value: MessageSignature) -> RustBuffer {
+    return FfiConverterTypeMessageSignature.lower(value)
 }
 
 
@@ -7768,6 +10120,147 @@ public func FfiConverterTypeMxRecord_lift(_ buf: RustBuffer) throws -> MxRecord 
 }
 
 
+/**
+ * A key, as the user is shown it: the account's own, or one in the key book.
+ */
+public struct OpenPgpKey: Equatable, Hashable {
+    /**
+     * The primary key's fingerprint, uppercase hex in groups of four, as GnuPG and
+     * Thunderbird show it. Pass it back as it is to the methods that take one.
+     */
+    public var fingerprint: String
+    /**
+     * The User IDs, as written ("Ana Lima <ana@example.com>"), primary first.
+     */
+    public var userIds: [String]
+    /**
+     * The addresses in them, lowercase (in the key book: the ones it is filed under).
+     */
+    public var addresses: [String]
+    /**
+     * When it was made, in ms since 1970.
+     */
+    public var createdMs: Int64
+    /**
+     * When it expires, in ms since 1970; `None` when it never does.
+     */
+    public var expiresMs: Int64?
+    /**
+     * Its primary key's algorithm, as shown ("Ed25519", "RSA 4096").
+     */
+    public var algorithm: String
+    /**
+     * It (or a subkey) can sign now.
+     */
+    public var canSign: Bool
+    /**
+     * It (or a subkey) can be encrypted to now.
+     */
+    public var canEncrypt: Bool
+    /**
+     * The secret key is on this device (only the account's own).
+     */
+    public var hasSecret: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The primary key's fingerprint, uppercase hex in groups of four, as GnuPG and
+         * Thunderbird show it. Pass it back as it is to the methods that take one.
+         */fingerprint: String, 
+        /**
+         * The User IDs, as written ("Ana Lima <ana@example.com>"), primary first.
+         */userIds: [String], 
+        /**
+         * The addresses in them, lowercase (in the key book: the ones it is filed under).
+         */addresses: [String], 
+        /**
+         * When it was made, in ms since 1970.
+         */createdMs: Int64, 
+        /**
+         * When it expires, in ms since 1970; `None` when it never does.
+         */expiresMs: Int64?, 
+        /**
+         * Its primary key's algorithm, as shown ("Ed25519", "RSA 4096").
+         */algorithm: String, 
+        /**
+         * It (or a subkey) can sign now.
+         */canSign: Bool, 
+        /**
+         * It (or a subkey) can be encrypted to now.
+         */canEncrypt: Bool, 
+        /**
+         * The secret key is on this device (only the account's own).
+         */hasSecret: Bool) {
+        self.fingerprint = fingerprint
+        self.userIds = userIds
+        self.addresses = addresses
+        self.createdMs = createdMs
+        self.expiresMs = expiresMs
+        self.algorithm = algorithm
+        self.canSign = canSign
+        self.canEncrypt = canEncrypt
+        self.hasSecret = hasSecret
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension OpenPgpKey: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOpenPgpKey: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OpenPgpKey {
+        return
+            try OpenPgpKey(
+                fingerprint: FfiConverterString.read(from: &buf), 
+                userIds: FfiConverterSequenceString.read(from: &buf), 
+                addresses: FfiConverterSequenceString.read(from: &buf), 
+                createdMs: FfiConverterInt64.read(from: &buf), 
+                expiresMs: FfiConverterOptionInt64.read(from: &buf), 
+                algorithm: FfiConverterString.read(from: &buf), 
+                canSign: FfiConverterBool.read(from: &buf), 
+                canEncrypt: FfiConverterBool.read(from: &buf), 
+                hasSecret: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OpenPgpKey, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.fingerprint, into: &buf)
+        FfiConverterSequenceString.write(value.userIds, into: &buf)
+        FfiConverterSequenceString.write(value.addresses, into: &buf)
+        FfiConverterInt64.write(value.createdMs, into: &buf)
+        FfiConverterOptionInt64.write(value.expiresMs, into: &buf)
+        FfiConverterString.write(value.algorithm, into: &buf)
+        FfiConverterBool.write(value.canSign, into: &buf)
+        FfiConverterBool.write(value.canEncrypt, into: &buf)
+        FfiConverterBool.write(value.hasSecret, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOpenPgpKey_lift(_ buf: RustBuffer) throws -> OpenPgpKey {
+    return try FfiConverterTypeOpenPgpKey.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOpenPgpKey_lower(_ value: OpenPgpKey) -> RustBuffer {
+    return FfiConverterTypeOpenPgpKey.lower(value)
+}
+
+
 public struct OutgoingFile: Equatable, Hashable {
     public var name: String
     public var mime: String
@@ -7856,6 +10349,13 @@ public struct OutgoingMessage: Equatable, Hashable {
      * `from` (`Alias.reply_to`).
      */
     public var replyTo: Person?
+    /**
+     * Sign and/or encrypt it, with OpenPGP or S/MIME (`Engine::account_security` says
+     * which the account can, and its default). `None`: neither. Sending refuses what
+     * cannot be done (`NimbraError::Protection`); a draft asking to be encrypted is saved
+     * encrypted to the sender alone.
+     */
+    public var protection: MessageProtection?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7874,7 +10374,13 @@ public struct OutgoingMessage: Equatable, Hashable {
         /**
          * Where replies should go. Left `None`, the engine fills it in from the alias in
          * `from` (`Alias.reply_to`).
-         */replyTo: Person? = nil) {
+         */replyTo: Person? = nil, 
+        /**
+         * Sign and/or encrypt it, with OpenPGP or S/MIME (`Engine::account_security` says
+         * which the account can, and its default). `None`: neither. Sending refuses what
+         * cannot be done (`NimbraError::Protection`); a draft asking to be encrypted is saved
+         * encrypted to the sender alone.
+         */protection: MessageProtection? = nil) {
         self.to = to
         self.cc = cc
         self.bcc = bcc
@@ -7886,6 +10392,7 @@ public struct OutgoingMessage: Equatable, Hashable {
         self.reply = reply
         self.from = from
         self.replyTo = replyTo
+        self.protection = protection
     }
 
     
@@ -7914,7 +10421,8 @@ public struct FfiConverterTypeOutgoingMessage: FfiConverterRustBuffer {
                 kept: FfiConverterSequenceTypeAttachmentInfo.read(from: &buf), 
                 reply: FfiConverterOptionTypeReplyRef.read(from: &buf), 
                 from: FfiConverterOptionTypePerson.read(from: &buf), 
-                replyTo: FfiConverterOptionTypePerson.read(from: &buf)
+                replyTo: FfiConverterOptionTypePerson.read(from: &buf), 
+                protection: FfiConverterOptionTypeMessageProtection.read(from: &buf)
         )
     }
 
@@ -7930,6 +10438,7 @@ public struct FfiConverterTypeOutgoingMessage: FfiConverterRustBuffer {
         FfiConverterOptionTypeReplyRef.write(value.reply, into: &buf)
         FfiConverterOptionTypePerson.write(value.from, into: &buf)
         FfiConverterOptionTypePerson.write(value.replyTo, into: &buf)
+        FfiConverterOptionTypeMessageProtection.write(value.protection, into: &buf)
     }
 }
 
@@ -8297,6 +10806,17 @@ public struct Preferences: Equatable, Hashable {
      * out and fetches none, for plain reading.
      */
     public var readerImages: Bool
+    /**
+     * Lists group messages into conversations, one row a thread. Off, each message is a
+     * row of its own: list with `Engine::messages_page` instead (Gmail's "Conversation
+     * view: off"). On unless turned off.
+     */
+    public var conversations: Bool
+    /**
+     * A message's attachments show between its sender and its text, rather than under its
+     * text. Off unless turned on.
+     */
+    public var attachmentsAbove: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -8361,7 +10881,16 @@ public struct Preferences: Equatable, Hashable {
         /**
          * The reader (the native view) shows the images in mail. Off, it leaves every image
          * out and fetches none, for plain reading.
-         */readerImages: Bool = true) {
+         */readerImages: Bool = true, 
+        /**
+         * Lists group messages into conversations, one row a thread. Off, each message is a
+         * row of its own: list with `Engine::messages_page` instead (Gmail's "Conversation
+         * view: off"). On unless turned off.
+         */conversations: Bool = true, 
+        /**
+         * A message's attachments show between its sender and its text, rather than under its
+         * text. Off unless turned on.
+         */attachmentsAbove: Bool = false) {
         self.notifications = notifications
         self.originalView = originalView
         self.loadImages = loadImages
@@ -8382,6 +10911,8 @@ public struct Preferences: Equatable, Hashable {
         self.badgeAllFolders = badgeAllFolders
         self.notifyAllFolders = notifyAllFolders
         self.readerImages = readerImages
+        self.conversations = conversations
+        self.attachmentsAbove = attachmentsAbove
     }
 
     
@@ -8419,7 +10950,9 @@ public struct FfiConverterTypePreferences: FfiConverterRustBuffer {
                 secureDns: FfiConverterBool.read(from: &buf), 
                 badgeAllFolders: FfiConverterBool.read(from: &buf), 
                 notifyAllFolders: FfiConverterBool.read(from: &buf), 
-                readerImages: FfiConverterBool.read(from: &buf)
+                readerImages: FfiConverterBool.read(from: &buf), 
+                conversations: FfiConverterBool.read(from: &buf), 
+                attachmentsAbove: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -8444,6 +10977,8 @@ public struct FfiConverterTypePreferences: FfiConverterRustBuffer {
         FfiConverterBool.write(value.badgeAllFolders, into: &buf)
         FfiConverterBool.write(value.notifyAllFolders, into: &buf)
         FfiConverterBool.write(value.readerImages, into: &buf)
+        FfiConverterBool.write(value.conversations, into: &buf)
+        FfiConverterBool.write(value.attachmentsAbove, into: &buf)
     }
 }
 
@@ -8986,6 +11521,95 @@ public func FfiConverterTypeReplyRef_lift(_ buf: RustBuffer) throws -> ReplyRef 
 
 
 /**
+ * Which folder does one job for an account (`Engine::role_folders`).
+ */
+public struct RoleFolder: Equatable, Hashable {
+    public var role: FolderRole
+    /**
+     * The label id chosen for it in Settings (`Engine::set_role_folder`); `None` for the
+     * server's own.
+     */
+    public var chosen: String?
+    /**
+     * The server's own folder for it, as one of the account's labels (its id, as `chosen`
+     * takes it), when known: `None` before the folders were first listed, and where the job
+     * is the server's own (Gmail).
+     */
+    public var serverLabelId: String?
+    /**
+     * That folder's name (its path), to show as "Server default (Archive)".
+     */
+    public var serverLabelName: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(role: FolderRole, 
+        /**
+         * The label id chosen for it in Settings (`Engine::set_role_folder`); `None` for the
+         * server's own.
+         */chosen: String?, 
+        /**
+         * The server's own folder for it, as one of the account's labels (its id, as `chosen`
+         * takes it), when known: `None` before the folders were first listed, and where the job
+         * is the server's own (Gmail).
+         */serverLabelId: String?, 
+        /**
+         * That folder's name (its path), to show as "Server default (Archive)".
+         */serverLabelName: String?) {
+        self.role = role
+        self.chosen = chosen
+        self.serverLabelId = serverLabelId
+        self.serverLabelName = serverLabelName
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension RoleFolder: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRoleFolder: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RoleFolder {
+        return
+            try RoleFolder(
+                role: FfiConverterTypeFolderRole.read(from: &buf), 
+                chosen: FfiConverterOptionString.read(from: &buf), 
+                serverLabelId: FfiConverterOptionString.read(from: &buf), 
+                serverLabelName: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RoleFolder, into buf: inout [UInt8]) {
+        FfiConverterTypeFolderRole.write(value.role, into: &buf)
+        FfiConverterOptionString.write(value.chosen, into: &buf)
+        FfiConverterOptionString.write(value.serverLabelId, into: &buf)
+        FfiConverterOptionString.write(value.serverLabelName, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRoleFolder_lift(_ buf: RustBuffer) throws -> RoleFolder {
+    return try FfiConverterTypeRoleFolder.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRoleFolder_lower(_ value: RoleFolder) -> RustBuffer {
+    return FfiConverterTypeRoleFolder.lower(value)
+}
+
+
+/**
  * Where a draft is once saved (`save_draft`). Gmail gives a draft a new message at every
  * save and, for one that is not a reply, often a new thread: Drafts lists it under
  * `thread_id` from then on (empty where the provider did not say), and `id` stays.
@@ -9048,6 +11672,67 @@ public func FfiConverterTypeSavedDraft_lift(_ buf: RustBuffer) throws -> SavedDr
 }
 
 
+/**
+ * A send-later message that left the list (`Engine::send_due_with_report`).
+ */
+public struct ScheduledReport: Equatable, Hashable {
+    public var draftId: String
+    public var subject: String
+    public var outcome: ScheduledOutcome
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(draftId: String, subject: String, outcome: ScheduledOutcome) {
+        self.draftId = draftId
+        self.subject = subject
+        self.outcome = outcome
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ScheduledReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeScheduledReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ScheduledReport {
+        return
+            try ScheduledReport(
+                draftId: FfiConverterString.read(from: &buf), 
+                subject: FfiConverterString.read(from: &buf), 
+                outcome: FfiConverterTypeScheduledOutcome.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ScheduledReport, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.draftId, into: &buf)
+        FfiConverterString.write(value.subject, into: &buf)
+        FfiConverterTypeScheduledOutcome.write(value.outcome, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeScheduledReport_lift(_ buf: RustBuffer) throws -> ScheduledReport {
+    return try FfiConverterTypeScheduledReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeScheduledReport_lower(_ value: ScheduledReport) -> RustBuffer {
+    return FfiConverterTypeScheduledReport.lower(value)
+}
+
+
 public struct ScheduledSend: Equatable, Hashable {
     public var draftId: String
     public var atMs: Int64
@@ -9103,6 +11788,109 @@ public func FfiConverterTypeScheduledSend_lift(_ buf: RustBuffer) throws -> Sche
 #endif
 @Sendable public func FfiConverterTypeScheduledSend_lower(_ value: ScheduledSend) -> RustBuffer {
     return FfiConverterTypeScheduledSend.lower(value)
+}
+
+
+/**
+ * A certificate (S/MIME) or key (OpenPGP), as the user is shown it.
+ */
+public struct SecurityCertificate: Equatable, Hashable {
+    /**
+     * Its subject's common name (S/MIME), or its primary User ID's name (OpenPGP).
+     */
+    public var name: String
+    /**
+     * The addresses it is for, lowercase.
+     */
+    public var addresses: [String]
+    /**
+     * Who issued it: the issuer's organisation, else its common name. Empty for OpenPGP.
+     */
+    public var issuer: String
+    /**
+     * When it expires, in ms since 1970; 0 for an OpenPGP key that never does.
+     */
+    public var expiresMs: Int64
+    /**
+     * S/MIME: its SHA-256 fingerprint, uppercase hex pairs joined by colons. OpenPGP: the
+     * key's fingerprint in groups of four (`OpenPgpKey::fingerprint`), to look it up in
+     * the key book (`openpgp_known_key`).
+     */
+    public var fingerprint: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Its subject's common name (S/MIME), or its primary User ID's name (OpenPGP).
+         */name: String, 
+        /**
+         * The addresses it is for, lowercase.
+         */addresses: [String], 
+        /**
+         * Who issued it: the issuer's organisation, else its common name. Empty for OpenPGP.
+         */issuer: String, 
+        /**
+         * When it expires, in ms since 1970; 0 for an OpenPGP key that never does.
+         */expiresMs: Int64, 
+        /**
+         * S/MIME: its SHA-256 fingerprint, uppercase hex pairs joined by colons. OpenPGP: the
+         * key's fingerprint in groups of four (`OpenPgpKey::fingerprint`), to look it up in
+         * the key book (`openpgp_known_key`).
+         */fingerprint: String) {
+        self.name = name
+        self.addresses = addresses
+        self.issuer = issuer
+        self.expiresMs = expiresMs
+        self.fingerprint = fingerprint
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SecurityCertificate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSecurityCertificate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SecurityCertificate {
+        return
+            try SecurityCertificate(
+                name: FfiConverterString.read(from: &buf), 
+                addresses: FfiConverterSequenceString.read(from: &buf), 
+                issuer: FfiConverterString.read(from: &buf), 
+                expiresMs: FfiConverterInt64.read(from: &buf), 
+                fingerprint: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SecurityCertificate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterSequenceString.write(value.addresses, into: &buf)
+        FfiConverterString.write(value.issuer, into: &buf)
+        FfiConverterInt64.write(value.expiresMs, into: &buf)
+        FfiConverterString.write(value.fingerprint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSecurityCertificate_lift(_ buf: RustBuffer) throws -> SecurityCertificate {
+    return try FfiConverterTypeSecurityCertificate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSecurityCertificate_lower(_ value: SecurityCertificate) -> RustBuffer {
+    return FfiConverterTypeSecurityCertificate.lower(value)
 }
 
 
@@ -9506,6 +12294,69 @@ public func FfiConverterTypeSignatureInfo_lift(_ buf: RustBuffer) throws -> Sign
 }
 
 
+/**
+ * A snooze or send-later time typed in words or shorthand (`parse_snooze_text`).
+ */
+public struct SnoozeGuess: Equatable, Hashable {
+    /**
+     * When, in ms since 1970: always after `now_ms`.
+     */
+    public var atMs: Int64
+    public var label: SnoozeLabel
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * When, in ms since 1970: always after `now_ms`.
+         */atMs: Int64, label: SnoozeLabel) {
+        self.atMs = atMs
+        self.label = label
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SnoozeGuess: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSnoozeGuess: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SnoozeGuess {
+        return
+            try SnoozeGuess(
+                atMs: FfiConverterInt64.read(from: &buf), 
+                label: FfiConverterTypeSnoozeLabel.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SnoozeGuess, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.atMs, into: &buf)
+        FfiConverterTypeSnoozeLabel.write(value.label, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSnoozeGuess_lift(_ buf: RustBuffer) throws -> SnoozeGuess {
+    return try FfiConverterTypeSnoozeGuess.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSnoozeGuess_lower(_ value: SnoozeGuess) -> RustBuffer {
+    return FfiConverterTypeSnoozeGuess.lower(value)
+}
+
+
 public struct SnoozeTime: Equatable, Hashable {
     public var kind: SnoozeKind
     public var untilMs: Int64
@@ -9682,6 +12533,11 @@ public struct Space: Equatable, Hashable {
      * (`Engine::mute_space`).
      */
     public var muted: Bool
+    /**
+     * Its accounts' unread is left off the badge, though their new mail still notifies
+     * (`Engine::hide_space_from_badge`). A muted Space is off the badge anyway.
+     */
+    public var hiddenFromBadge: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9702,12 +12558,17 @@ public struct Space: Equatable, Hashable {
         /**
          * Its accounts' new mail sends no notification and is left off the badge
          * (`Engine::mute_space`).
-         */muted: Bool) {
+         */muted: Bool, 
+        /**
+         * Its accounts' unread is left off the badge, though their new mail still notifies
+         * (`Engine::hide_space_from_badge`). A muted Space is off the badge anyway.
+         */hiddenFromBadge: Bool = false) {
         self.id = id
         self.name = name
         self.icon = icon
         self.color = color
         self.muted = muted
+        self.hiddenFromBadge = hiddenFromBadge
     }
 
     
@@ -9730,7 +12591,8 @@ public struct FfiConverterTypeSpace: FfiConverterRustBuffer {
                 name: FfiConverterString.read(from: &buf), 
                 icon: FfiConverterOptionString.read(from: &buf), 
                 color: FfiConverterOptionString.read(from: &buf), 
-                muted: FfiConverterBool.read(from: &buf)
+                muted: FfiConverterBool.read(from: &buf), 
+                hiddenFromBadge: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -9740,6 +12602,7 @@ public struct FfiConverterTypeSpace: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.icon, into: &buf)
         FfiConverterOptionString.write(value.color, into: &buf)
         FfiConverterBool.write(value.muted, into: &buf)
+        FfiConverterBool.write(value.hiddenFromBadge, into: &buf)
     }
 }
 
@@ -10088,7 +12951,8 @@ public struct TextSpan: Equatable, Hashable {
     public var italic: Bool
     public var code: Bool
     /**
-     * Already limited to http, https and mailto.
+     * Already limited to http, https, mailto and links to an email (`parse_message_link`
+     * reads them): open those with `Engine::find_linked_message`, never in a browser.
      */
     public var link: String?
 
@@ -10096,7 +12960,8 @@ public struct TextSpan: Equatable, Hashable {
     // declare one manually.
     public init(start: UInt32, end: UInt32, bold: Bool, italic: Bool, code: Bool, 
         /**
-         * Already limited to http, https and mailto.
+         * Already limited to http, https, mailto and links to an email (`parse_message_link`
+         * reads them): open those with `Engine::find_linked_message`, never in a browser.
          */link: String?) {
         self.start = start
         self.end = end
@@ -10288,6 +13153,25 @@ public struct ThreadRow: Equatable, Hashable {
      * `None` when not known, as `has_attachments` is.
      */
     public var hasInvite: Bool?
+    /**
+     * The latest message it shows was written but never sent (a draft in the
+     * conversation, by Nimbra or another app): "Draft" on the row, as the Mac shows it
+     * outside Drafts.
+     */
+    public var draft: Bool
+    /**
+     * Who the row can name (`ThreadRow::sender` stays the one name): its messages'
+     * senders, newest first, and the recipients of the latest message the account sent
+     * (else of the latest), for Sent and Drafts. Empty for a row kept before it was.
+     */
+    public var senders: [Person]
+    public var recipients: [Person]
+    /**
+     * A message listed on its own (`Engine::messages_page`, conversations off): the
+     * provider's id of the message; its `id` is then the row's (`message_row_id`), which
+     * `apply` and the like take to change only that message. `None` for a conversation.
+     */
+    public var messageKey: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -10331,7 +13215,22 @@ public struct ThreadRow: Equatable, Hashable {
          * Whether any of its messages carries a calendar invitation (an `.ics` file, or a
          * nameless `text/calendar` part as Outlook sends one), for a calendar on the row.
          * `None` when not known, as `has_attachments` is.
-         */hasInvite: Bool? = nil) {
+         */hasInvite: Bool? = nil, 
+        /**
+         * The latest message it shows was written but never sent (a draft in the
+         * conversation, by Nimbra or another app): "Draft" on the row, as the Mac shows it
+         * outside Drafts.
+         */draft: Bool = false, 
+        /**
+         * Who the row can name (`ThreadRow::sender` stays the one name): its messages'
+         * senders, newest first, and the recipients of the latest message the account sent
+         * (else of the latest), for Sent and Drafts. Empty for a row kept before it was.
+         */senders: [Person] = [], recipients: [Person] = [], 
+        /**
+         * A message listed on its own (`Engine::messages_page`, conversations off): the
+         * provider's id of the message; its `id` is then the row's (`message_row_id`), which
+         * `apply` and the like take to change only that message. `None` for a conversation.
+         */messageKey: String? = nil) {
         self.id = id
         self.accountId = accountId
         self.sender = sender
@@ -10349,6 +13248,10 @@ public struct ThreadRow: Equatable, Hashable {
         self.authenticity = authenticity
         self.hasAttachments = hasAttachments
         self.hasInvite = hasInvite
+        self.draft = draft
+        self.senders = senders
+        self.recipients = recipients
+        self.messageKey = messageKey
     }
 
     
@@ -10383,7 +13286,11 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
                 brandDomain: FfiConverterOptionString.read(from: &buf), 
                 authenticity: FfiConverterTypeAuthenticity.read(from: &buf), 
                 hasAttachments: FfiConverterOptionBool.read(from: &buf), 
-                hasInvite: FfiConverterOptionBool.read(from: &buf)
+                hasInvite: FfiConverterOptionBool.read(from: &buf), 
+                draft: FfiConverterBool.read(from: &buf), 
+                senders: FfiConverterSequenceTypePerson.read(from: &buf), 
+                recipients: FfiConverterSequenceTypePerson.read(from: &buf), 
+                messageKey: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -10405,6 +13312,10 @@ public struct FfiConverterTypeThreadRow: FfiConverterRustBuffer {
         FfiConverterTypeAuthenticity.write(value.authenticity, into: &buf)
         FfiConverterOptionBool.write(value.hasAttachments, into: &buf)
         FfiConverterOptionBool.write(value.hasInvite, into: &buf)
+        FfiConverterBool.write(value.draft, into: &buf)
+        FfiConverterSequenceTypePerson.write(value.senders, into: &buf)
+        FfiConverterSequenceTypePerson.write(value.recipients, into: &buf)
+        FfiConverterOptionString.write(value.messageKey, into: &buf)
     }
 }
 
@@ -10490,15 +13401,25 @@ public struct UnsentReport {
      */
     public var toSend: [OutgoingSend]
     public var movedToDrafts: [MovedToDrafts]
+    /**
+     * Some of what was left could not be looked at (the store was busy or could not be
+     * read): ask again later. Says nothing of whether any one message went.
+     */
+    public var incomplete: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
          * Never left: send these (`deliver`).
-         */toSend: [OutgoingSend], movedToDrafts: [MovedToDrafts]) {
+         */toSend: [OutgoingSend], movedToDrafts: [MovedToDrafts], 
+        /**
+         * Some of what was left could not be looked at (the store was busy or could not be
+         * read): ask again later. Says nothing of whether any one message went.
+         */incomplete: Bool = false) {
         self.toSend = toSend
         self.movedToDrafts = movedToDrafts
+        self.incomplete = incomplete
     }
 
     
@@ -10518,13 +13439,15 @@ public struct FfiConverterTypeUnsentReport: FfiConverterRustBuffer {
         return
             try UnsentReport(
                 toSend: FfiConverterSequenceTypeOutgoingSend.read(from: &buf), 
-                movedToDrafts: FfiConverterSequenceTypeMovedToDrafts.read(from: &buf)
+                movedToDrafts: FfiConverterSequenceTypeMovedToDrafts.read(from: &buf), 
+                incomplete: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: UnsentReport, into buf: inout [UInt8]) {
         FfiConverterSequenceTypeOutgoingSend.write(value.toSend, into: &buf)
         FfiConverterSequenceTypeMovedToDrafts.write(value.movedToDrafts, into: &buf)
+        FfiConverterBool.write(value.incomplete, into: &buf)
     }
 }
 
@@ -11279,6 +14202,92 @@ public func FfiConverterTypeBlockKind_lift(_ buf: RustBuffer) throws -> BlockKin
 
 
 /**
+ * How an account's inbox is divided (`Engine::set_category_style`).
+ */
+
+public enum CategoryStyle: Equatable, Hashable {
+    
+    /**
+     * The inbox alone. What an account that is not Gmail's starts with.
+     */
+    case off
+    /**
+     * People, Notifications and Newsletters: `Mailbox::Split` with `Primary`, `Updates` and
+     * `Promotions`. What a Gmail account starts with.
+     */
+    case categories
+    /**
+     * `Mailbox::Priority` (Important: people and one-off system mail) and `Mailbox::Other`.
+     */
+    case importantOther
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CategoryStyle: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCategoryStyle: FfiConverterRustBuffer {
+    typealias SwiftType = CategoryStyle
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CategoryStyle {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .off
+        
+        case 2: return .categories
+        
+        case 3: return .importantOther
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CategoryStyle, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .off:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .categories:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .importantOther:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCategoryStyle_lift(_ buf: RustBuffer) throws -> CategoryStyle {
+    return try FfiConverterTypeCategoryStyle.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCategoryStyle_lower(_ value: CategoryStyle) -> RustBuffer {
+    return FfiConverterTypeCategoryStyle.lower(value)
+}
+
+
+
+/**
  * What was found for an address.
  */
 
@@ -11545,6 +14554,179 @@ public func FfiConverterTypeDraftState_lift(_ buf: RustBuffer) throws -> DraftSt
 
 
 /**
+ * Whether a message read was encrypted.
+ */
+
+public enum EncryptionState: Equatable, Hashable {
+    
+    case none
+    /**
+     * It was encrypted, and was opened with the account's key or certificate.
+     */
+    case decrypted
+    /**
+     * It is encrypted to a key or certificate this device does not have.
+     */
+    case locked
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension EncryptionState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeEncryptionState: FfiConverterRustBuffer {
+    typealias SwiftType = EncryptionState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EncryptionState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .none
+        
+        case 2: return .decrypted
+        
+        case 3: return .locked
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: EncryptionState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .none:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .decrypted:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .locked:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEncryptionState_lift(_ buf: RustBuffer) throws -> EncryptionState {
+    return try FfiConverterTypeEncryptionState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEncryptionState_lower(_ value: EncryptionState) -> RustBuffer {
+    return FfiConverterTypeEncryptionState.lower(value)
+}
+
+
+
+/**
+ * A job an account's folder does that Settings can give another folder
+ * (`Engine::role_folders`).
+ */
+
+public enum FolderRole: Equatable, Hashable {
+    
+    case archive
+    case trash
+    case spam
+    case sent
+    case drafts
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FolderRole: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFolderRole: FfiConverterRustBuffer {
+    typealias SwiftType = FolderRole
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FolderRole {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .archive
+        
+        case 2: return .trash
+        
+        case 3: return .spam
+        
+        case 4: return .sent
+        
+        case 5: return .drafts
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FolderRole, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .archive:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .trash:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .spam:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .sent:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .drafts:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFolderRole_lift(_ buf: RustBuffer) throws -> FolderRole {
+    return try FfiConverterTypeFolderRole.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFolderRole_lower(_ value: FolderRole) -> RustBuffer {
+    return FfiConverterTypeFolderRole.lower(value)
+}
+
+
+
+/**
  * How a Gmail change reaches the device: a silent push the app refreshes on
  * (`background`), or an alert the extension fills in (`alert`: needs Apple's notification
  * filtering entitlement, as Gmail tells every inbox change, reads and archives too).
@@ -11694,6 +14876,240 @@ public func FfiConverterTypeImageKind_lift(_ buf: RustBuffer) throws -> ImageKin
 #endif
 @Sendable public func FfiConverterTypeImageKind_lower(_ value: ImageKind) -> RustBuffer {
     return FfiConverterTypeImageKind.lower(value)
+}
+
+
+
+/**
+ * A category a sender's mail can always go to (`Engine::choose_sender_category`).
+ */
+
+public enum InboxCategory: Equatable, Hashable {
+    
+    /**
+     * People (Gmail's Primary).
+     */
+    case people
+    /**
+     * One-off system mail (Gmail's Updates): in Notifications, or in Important.
+     */
+    case updates
+    /**
+     * Mail sent to a list (Gmail's Forums): in Notifications, or in Other.
+     */
+    case forums
+    /**
+     * Newsletters (Gmail's Promotions), or in Other.
+     */
+    case newsletters
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension InboxCategory: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeInboxCategory: FfiConverterRustBuffer {
+    typealias SwiftType = InboxCategory
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> InboxCategory {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .people
+        
+        case 2: return .updates
+        
+        case 3: return .forums
+        
+        case 4: return .newsletters
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: InboxCategory, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .people:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .updates:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .forums:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .newsletters:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInboxCategory_lift(_ buf: RustBuffer) throws -> InboxCategory {
+    return try FfiConverterTypeInboxCategory.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeInboxCategory_lower(_ value: InboxCategory) -> RustBuffer {
+    return FfiConverterTypeInboxCategory.lower(value)
+}
+
+
+
+/**
+ * Why a key or certificate was not imported (`NimbraError::KeyImport`).
+ */
+
+public enum KeyImportProblem: Equatable, Hashable {
+    
+    /**
+     * OpenPGP: the key is protected with a passphrase and none was given: ask for it,
+     * once, and import again with it.
+     */
+    case needsPassphrase
+    /**
+     * The passphrase does not unlock the key, or the password does not open the `.p12`
+     * (or it is not a PKCS#12 file).
+     */
+    case wrongPassphrase
+    /**
+     * OpenPGP: it is not an OpenPGP key (or it is damaged, or too large).
+     */
+    case unreadable
+    /**
+     * It is a public key (OpenPGP), or a file without the certificate's private key
+     * (S/MIME), where a secret key was asked for.
+     */
+    case noSecretKey
+    /**
+     * It is not for the account's address or any of its aliases.
+     */
+    case notForAddress
+    /**
+     * OpenPGP: it can neither sign nor be encrypted to (expired, revoked, or an
+     * algorithm that is not supported).
+     */
+    case unusable
+    /**
+     * S/MIME: the certificate is not for signing or encrypting mail.
+     */
+    case notForMail
+    /**
+     * S/MIME: the certificate has expired.
+     */
+    case expired
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension KeyImportProblem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKeyImportProblem: FfiConverterRustBuffer {
+    typealias SwiftType = KeyImportProblem
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KeyImportProblem {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .needsPassphrase
+        
+        case 2: return .wrongPassphrase
+        
+        case 3: return .unreadable
+        
+        case 4: return .noSecretKey
+        
+        case 5: return .notForAddress
+        
+        case 6: return .unusable
+        
+        case 7: return .notForMail
+        
+        case 8: return .expired
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: KeyImportProblem, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .needsPassphrase:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .wrongPassphrase:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unreadable:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .noSecretKey:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .notForAddress:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .unusable:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .notForMail:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .expired:
+            writeInt(&buf, Int32(8))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeyImportProblem_lift(_ buf: RustBuffer) throws -> KeyImportProblem {
+    return try FfiConverterTypeKeyImportProblem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeKeyImportProblem_lower(_ value: KeyImportProblem) -> RustBuffer {
+    return FfiConverterTypeKeyImportProblem.lower(value)
 }
 
 
@@ -11879,6 +15295,15 @@ public enum Mailbox: Equatable, Hashable {
     case inbox
     case split(category: SplitCategory
     )
+    /**
+     * The inbox's important mail: people, and one-off system mail. With `Other`, an inbox
+     * divided in two (`CategoryStyle::ImportantOther`).
+     */
+    case priority
+    /**
+     * The rest of an inbox divided in two: lists and newsletters.
+     */
+    case other
     case starred
     case important
     /**
@@ -11929,27 +15354,31 @@ public struct FfiConverterTypeMailbox: FfiConverterRustBuffer {
         case 2: return .split(category: try FfiConverterTypeSplitCategory.read(from: &buf)
         )
         
-        case 3: return .starred
+        case 3: return .priority
         
-        case 4: return .important
+        case 4: return .other
         
-        case 5: return .snoozed
+        case 5: return .starred
         
-        case 6: return .reminders
+        case 6: return .important
         
-        case 7: return .drafts
+        case 7: return .snoozed
         
-        case 8: return .sent
+        case 8: return .reminders
         
-        case 9: return .done
+        case 9: return .drafts
         
-        case 10: return .allMail
+        case 10: return .sent
         
-        case 11: return .spam
+        case 11: return .done
         
-        case 12: return .trash
+        case 12: return .allMail
         
-        case 13: return .label(id: try FfiConverterString.read(from: &buf)
+        case 13: return .spam
+        
+        case 14: return .trash
+        
+        case 15: return .label(id: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -11969,48 +15398,56 @@ public struct FfiConverterTypeMailbox: FfiConverterRustBuffer {
             FfiConverterTypeSplitCategory.write(category, into: &buf)
             
         
-        case .starred:
+        case .priority:
             writeInt(&buf, Int32(3))
         
         
-        case .important:
+        case .other:
             writeInt(&buf, Int32(4))
         
         
-        case .snoozed:
+        case .starred:
             writeInt(&buf, Int32(5))
         
         
-        case .reminders:
+        case .important:
             writeInt(&buf, Int32(6))
         
         
-        case .drafts:
+        case .snoozed:
             writeInt(&buf, Int32(7))
         
         
-        case .sent:
+        case .reminders:
             writeInt(&buf, Int32(8))
         
         
-        case .done:
+        case .drafts:
             writeInt(&buf, Int32(9))
         
         
-        case .allMail:
+        case .sent:
             writeInt(&buf, Int32(10))
         
         
-        case .spam:
+        case .done:
             writeInt(&buf, Int32(11))
         
         
-        case .trash:
+        case .allMail:
             writeInt(&buf, Int32(12))
         
         
-        case let .label(id):
+        case .spam:
             writeInt(&buf, Int32(13))
+        
+        
+        case .trash:
+            writeInt(&buf, Int32(14))
+        
+        
+        case let .label(id):
+            writeInt(&buf, Int32(15))
             FfiConverterString.write(id, into: &buf)
             
         }
@@ -12041,7 +15478,7 @@ public func FfiConverterTypeMailbox_lift(_ buf: RustBuffer) throws -> Mailbox {
 public enum MailboxSection: Equatable, Hashable {
     
     /**
-     * The Split Inbox (Gmail only).
+     * The Split Inbox: an account whose inbox has categories (Gmail's by default).
      */
     case split
     case mailboxes
@@ -12364,6 +15801,21 @@ enum NimbraError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case CertificateName(incoming: Bool, host: String, names: [String], suggested: String?
     )
+    /**
+     * The message cannot be signed or encrypted as its `protection` asks (OpenPGP or
+     * S/MIME): no key or certificate for the account or the address it is from, an
+     * expired one, or recipients without one (`ProtectionProblem`). Nothing was sent or
+     * saved. `queue_send` and `schedule_send` check before keeping it; a draft saved
+     * encrypted needs the account's own key.
+     */
+    case Protection(problem: ProtectionProblem
+    )
+    /**
+     * An OpenPGP key or S/MIME certificate was not imported: `problem` says why (on
+     * `needsPassphrase`, ask for the passphrase and import again with it).
+     */
+    case KeyImport(problem: KeyImportProblem
+    )
 
     
 
@@ -12425,6 +15877,12 @@ public struct FfiConverterTypeNimbraError: FfiConverterRustBuffer {
             host: try FfiConverterString.read(from: &buf), 
             names: try FfiConverterSequenceString.read(from: &buf), 
             suggested: try FfiConverterOptionString.read(from: &buf)
+            )
+        case 16: return .Protection(
+            problem: try FfiConverterTypeProtectionProblem.read(from: &buf)
+            )
+        case 17: return .KeyImport(
+            problem: try FfiConverterTypeKeyImportProblem.read(from: &buf)
             )
 
          default: throw UniffiInternalError.unexpectedEnumCase
@@ -12508,6 +15966,16 @@ public struct FfiConverterTypeNimbraError: FfiConverterRustBuffer {
             FfiConverterSequenceString.write(names, into: &buf)
             FfiConverterOptionString.write(suggested, into: &buf)
             
+        
+        case let .Protection(problem):
+            writeInt(&buf, Int32(16))
+            FfiConverterTypeProtectionProblem.write(problem, into: &buf)
+            
+        
+        case let .KeyImport(problem):
+            writeInt(&buf, Int32(17))
+            FfiConverterTypeKeyImportProblem.write(problem, into: &buf)
+            
         }
     }
 }
@@ -12526,6 +15994,323 @@ public func FfiConverterTypeNimbraError_lift(_ buf: RustBuffer) throws -> Nimbra
 @Sendable public func FfiConverterTypeNimbraError_lower(_ value: NimbraError) -> RustBuffer {
     return FfiConverterTypeNimbraError.lower(value)
 }
+
+
+/**
+ * Where a key in the book came from.
+ */
+
+public enum OpenPgpKeyOrigin: Equatable, Hashable {
+    
+    /**
+     * A file or paste the user imported (`import_openpgp_public_keys`), or their own key.
+     */
+    case imported
+    /**
+     * An Autocrypt header in mail.
+     */
+    case autocrypt
+    /**
+     * The address's own domain (Web Key Directory).
+     */
+    case wkd
+    /**
+     * A key server, on the user's request.
+     */
+    case keyserver
+    /**
+     * Attached to a message (`application/pgp-keys`), added by the user.
+     */
+    case attached
+    /**
+     * Chosen by hand some other way.
+     */
+    case manual
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OpenPgpKeyOrigin: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOpenPgpKeyOrigin: FfiConverterRustBuffer {
+    typealias SwiftType = OpenPgpKeyOrigin
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OpenPgpKeyOrigin {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .imported
+        
+        case 2: return .autocrypt
+        
+        case 3: return .wkd
+        
+        case 4: return .keyserver
+        
+        case 5: return .attached
+        
+        case 6: return .manual
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OpenPgpKeyOrigin, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .imported:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .autocrypt:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .wkd:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .keyserver:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .attached:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .manual:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOpenPgpKeyOrigin_lift(_ buf: RustBuffer) throws -> OpenPgpKeyOrigin {
+    return try FfiConverterTypeOpenPgpKeyOrigin.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOpenPgpKeyOrigin_lower(_ value: OpenPgpKeyOrigin) -> RustBuffer {
+    return FfiConverterTypeOpenPgpKeyOrigin.lower(value)
+}
+
+
+
+/**
+ * How far a key in the book is trusted for its addresses.
+ */
+
+public enum OpenPgpKeyTrust: Equatable, Hashable {
+    
+    /**
+     * Trusted on first use: the first key seen for the address, not checked by the user.
+     * Mail is encrypted to it; its signatures show as `untrusted`.
+     */
+    case unverified
+    /**
+     * The user compared its fingerprint (`verify_openpgp_key`), or imported it.
+     */
+    case verified
+    /**
+     * Another key came for an address whose key the user verified or encrypted to: kept
+     * beside the old one (`openpgp_key_before`), never encrypted to, until the user
+     * accepts it (`verify_openpgp_key`) or removes one of them.
+     */
+    case changed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OpenPgpKeyTrust: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOpenPgpKeyTrust: FfiConverterRustBuffer {
+    typealias SwiftType = OpenPgpKeyTrust
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OpenPgpKeyTrust {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unverified
+        
+        case 2: return .verified
+        
+        case 3: return .changed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OpenPgpKeyTrust, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unverified:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .verified:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .changed:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOpenPgpKeyTrust_lift(_ buf: RustBuffer) throws -> OpenPgpKeyTrust {
+    return try FfiConverterTypeOpenPgpKeyTrust.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOpenPgpKeyTrust_lower(_ value: OpenPgpKeyTrust) -> RustBuffer {
+    return FfiConverterTypeOpenPgpKeyTrust.lower(value)
+}
+
+
+
+/**
+ * Why a message cannot be signed or encrypted as it asks (`NimbraError::Protection`,
+ * `Engine::protection_problem`). Nothing was sent or saved.
+ */
+
+public enum ProtectionProblem: Equatable, Hashable {
+    
+    /**
+     * These recipients have no key (OpenPGP) or certificate (S/MIME) to encrypt to yet.
+     * OpenPGP: offer Find key (`discover_openpgp_key`, their own domain), then, if that
+     * found none, keys.openpgp.org (`search_openpgp_keyserver`). S/MIME: a certificate
+     * comes with a trusted signed message from them.
+     */
+    case missingKeys(scheme: SecurityScheme, addresses: [String]
+    )
+    /**
+     * The account has no key or certificate for it on this device.
+     */
+    case noKey(scheme: SecurityScheme
+    )
+    /**
+     * The account's key or certificate is not for `address`, the one it is sent from (an
+     * alias, say).
+     */
+    case notForAddress(scheme: SecurityScheme, address: String
+    )
+    /**
+     * The account's key or certificate has expired, or was revoked.
+     */
+    case expired(scheme: SecurityScheme
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ProtectionProblem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeProtectionProblem: FfiConverterRustBuffer {
+    typealias SwiftType = ProtectionProblem
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ProtectionProblem {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .missingKeys(scheme: try FfiConverterTypeSecurityScheme.read(from: &buf), addresses: try FfiConverterSequenceString.read(from: &buf)
+        )
+        
+        case 2: return .noKey(scheme: try FfiConverterTypeSecurityScheme.read(from: &buf)
+        )
+        
+        case 3: return .notForAddress(scheme: try FfiConverterTypeSecurityScheme.read(from: &buf), address: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 4: return .expired(scheme: try FfiConverterTypeSecurityScheme.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ProtectionProblem, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .missingKeys(scheme,addresses):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeSecurityScheme.write(scheme, into: &buf)
+            FfiConverterSequenceString.write(addresses, into: &buf)
+            
+        
+        case let .noKey(scheme):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeSecurityScheme.write(scheme, into: &buf)
+            
+        
+        case let .notForAddress(scheme,address):
+            writeInt(&buf, Int32(3))
+            FfiConverterTypeSecurityScheme.write(scheme, into: &buf)
+            FfiConverterString.write(address, into: &buf)
+            
+        
+        case let .expired(scheme):
+            writeInt(&buf, Int32(4))
+            FfiConverterTypeSecurityScheme.write(scheme, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeProtectionProblem_lift(_ buf: RustBuffer) throws -> ProtectionProblem {
+    return try FfiConverterTypeProtectionProblem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeProtectionProblem_lower(_ value: ProtectionProblem) -> RustBuffer {
+    return FfiConverterTypeProtectionProblem.lower(value)
+}
+
 
 
 /**
@@ -12734,6 +16519,96 @@ public func FfiConverterTypePushProvider_lift(_ buf: RustBuffer) throws -> PushP
 
 
 /**
+ * What became of a send-later message that was due (`Engine::send_due_with_report`).
+ */
+
+public enum ScheduledOutcome: Equatable, Hashable {
+    
+    /**
+     * Sent, and what became of its copy in Sent.
+     */
+    case sent(sentCopy: SentCopy
+    )
+    /**
+     * The server's answer never came (or the app stopped while it was sent): it may have
+     * gone. It left the list and its draft stays in Drafts; it is never sent again by
+     * itself. Tell the user to check Sent.
+     */
+    case unknown
+    /**
+     * Its draft is gone: sent already, or deleted. It left the list.
+     */
+    case gone
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ScheduledOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeScheduledOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = ScheduledOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ScheduledOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .sent(sentCopy: try FfiConverterTypeSentCopy.read(from: &buf)
+        )
+        
+        case 2: return .unknown
+        
+        case 3: return .gone
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ScheduledOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .sent(sentCopy):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeSentCopy.write(sentCopy, into: &buf)
+            
+        
+        case .unknown:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .gone:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeScheduledOutcome_lift(_ buf: RustBuffer) throws -> ScheduledOutcome {
+    return try FfiConverterTypeScheduledOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeScheduledOutcome_lower(_ value: ScheduledOutcome) -> RustBuffer {
+    return FfiConverterTypeScheduledOutcome.lower(value)
+}
+
+
+
+/**
  * Why a secret could not be read or written. `NotFound` is the only answer that means
  * there is none: anything else is an error, never "signed out".
  */
@@ -12823,6 +16698,81 @@ public func FfiConverterTypeSecretError_lift(_ buf: RustBuffer) throws -> Secret
 @Sendable public func FfiConverterTypeSecretError_lower(_ value: SecretError) -> RustBuffer {
     return FfiConverterTypeSecretError.lower(value)
 }
+
+
+/**
+ * The standard a message is signed or encrypted with.
+ */
+
+public enum SecurityScheme: Equatable, Hashable {
+    
+    /**
+     * S/MIME: a certificate from an authority (`.p12`).
+     */
+    case smime
+    /**
+     * OpenPGP (PGP/MIME): a key the user made or imported.
+     */
+    case openPgp
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SecurityScheme: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSecurityScheme: FfiConverterRustBuffer {
+    typealias SwiftType = SecurityScheme
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SecurityScheme {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .smime
+        
+        case 2: return .openPgp
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SecurityScheme, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .smime:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .openPgp:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSecurityScheme_lift(_ buf: RustBuffer) throws -> SecurityScheme {
+    return try FfiConverterTypeSecurityScheme.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSecurityScheme_lower(_ value: SecurityScheme) -> RustBuffer {
+    return FfiConverterTypeSecurityScheme.lower(value)
+}
+
 
 
 
@@ -13125,6 +17075,103 @@ public func FfiConverterTypeSendStage_lift(_ buf: RustBuffer) throws -> SendStag
 
 
 
+/**
+ * What became of a sent message's copy in Sent (`nimbra_core::mail::SentCopy`). The
+ * message was sent whichever it is: none of these calls for sending it again.
+ */
+
+public enum SentCopy: Equatable, Hashable {
+    
+    /**
+     * The provider files it in Sent itself.
+     */
+    case providerManaged
+    /**
+     * Found in Sent, or put there.
+     */
+    case confirmed
+    /**
+     * Not in Sent yet: kept on the device (14 days at most) for `Engine::file_sent_copies`
+     * to file, without sending it again (IMAP).
+     */
+    case savedLocally
+    /**
+     * Not in Sent, and nothing kept to file it later.
+     */
+    case unconfirmed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SentCopy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSentCopy: FfiConverterRustBuffer {
+    typealias SwiftType = SentCopy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SentCopy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .providerManaged
+        
+        case 2: return .confirmed
+        
+        case 3: return .savedLocally
+        
+        case 4: return .unconfirmed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SentCopy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .providerManaged:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .confirmed:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .savedLocally:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .unconfirmed:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSentCopy_lift(_ buf: RustBuffer) throws -> SentCopy {
+    return try FfiConverterTypeSentCopy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSentCopy_lower(_ value: SentCopy) -> RustBuffer {
+    return FfiConverterTypeSentCopy.lower(value)
+}
+
+
+
 
 public enum ServerSecurity: Equatable, Hashable {
     
@@ -13289,6 +17336,256 @@ public func FfiConverterTypeSharedRole_lift(_ buf: RustBuffer) throws -> SharedR
 
 
 /**
+ * Where a signature's picture goes beside its text (`signature_picture_html`).
+ */
+
+public enum SignaturePicturePlacement: Equatable, Hashable {
+    
+    /**
+     * To the left of the text, centred on it.
+     */
+    case beside
+    /**
+     * On a line of its own above the text.
+     */
+    case above
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SignaturePicturePlacement: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSignaturePicturePlacement: FfiConverterRustBuffer {
+    typealias SwiftType = SignaturePicturePlacement
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SignaturePicturePlacement {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .beside
+        
+        case 2: return .above
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SignaturePicturePlacement, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .beside:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .above:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSignaturePicturePlacement_lift(_ buf: RustBuffer) throws -> SignaturePicturePlacement {
+    return try FfiConverterTypeSignaturePicturePlacement.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSignaturePicturePlacement_lower(_ value: SignaturePicturePlacement) -> RustBuffer {
+    return FfiConverterTypeSignaturePicturePlacement.lower(value)
+}
+
+
+
+/**
+ * How tall a signature's picture is shown: 40, 64 or 96 points, never taller than the
+ * picture itself.
+ */
+
+public enum SignaturePictureSize: Equatable, Hashable {
+    
+    case small
+    case medium
+    case large
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SignaturePictureSize: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSignaturePictureSize: FfiConverterRustBuffer {
+    typealias SwiftType = SignaturePictureSize
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SignaturePictureSize {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .small
+        
+        case 2: return .medium
+        
+        case 3: return .large
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SignaturePictureSize, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .small:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .medium:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .large:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSignaturePictureSize_lift(_ buf: RustBuffer) throws -> SignaturePictureSize {
+    return try FfiConverterTypeSignaturePictureSize.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSignaturePictureSize_lower(_ value: SignaturePictureSize) -> RustBuffer {
+    return FfiConverterTypeSignaturePictureSize.lower(value)
+}
+
+
+
+/**
+ * What a message's signature says, the same four for both standards.
+ */
+
+public enum SignatureVerdict: Equatable, Hashable {
+    
+    /**
+     * Intact, by a certificate for the sender's address that an authority the device
+     * trusts vouches for (S/MIME), or by a key the user verified or imported (OpenPGP).
+     */
+    case trusted
+    /**
+     * Intact, but no trusted authority vouches for the certificate (self-signed, unknown,
+     * expired), or the key was learned on its own (Autocrypt, WKD, a key server, an
+     * attached key) or is not known.
+     */
+    case untrusted
+    /**
+     * Intact, but the certificate or key is for another address than the sender's.
+     */
+    case mismatch
+    /**
+     * Changed since it was signed, or not a signature that can be checked.
+     */
+    case invalid
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SignatureVerdict: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSignatureVerdict: FfiConverterRustBuffer {
+    typealias SwiftType = SignatureVerdict
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SignatureVerdict {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .trusted
+        
+        case 2: return .untrusted
+        
+        case 3: return .mismatch
+        
+        case 4: return .invalid
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SignatureVerdict, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .trusted:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .untrusted:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .mismatch:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .invalid:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSignatureVerdict_lift(_ buf: RustBuffer) throws -> SignatureVerdict {
+    return try FfiConverterTypeSignatureVerdict.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSignatureVerdict_lower(_ value: SignatureVerdict) -> RustBuffer {
+    return FfiConverterTypeSignatureVerdict.lower(value)
+}
+
+
+
+/**
  * A time the Snooze menu offers.
  */
 
@@ -13406,7 +17703,375 @@ public func FfiConverterTypeSnoozeKind_lift(_ buf: RustBuffer) throws -> SnoozeK
 
 
 /**
- * Gmail's inbox categories, the Split Inbox.
+ * What a typed snooze time was understood as (`parse_snooze_text`), for the app to say in
+ * its own words and language, as the Mac's Snooze menu says it.
+ */
+
+public enum SnoozeLabel: Equatable, Hashable {
+    
+    /**
+     * "In 10 minutes".
+     */
+    case inMinutes(minutes: Int64
+    )
+    /**
+     * "In 2 hours".
+     */
+    case inHours(hours: Int64
+    )
+    /**
+     * "In 1h 30min".
+     */
+    case inHoursMinutes(hours: Int64, minutes: Int64
+    )
+    /**
+     * "In 7 days".
+     */
+    case inDays(days: Int64
+    )
+    /**
+     * "In 2 weeks".
+     */
+    case inWeeks(weeks: UInt32
+    )
+    /**
+     * "In 10 months".
+     */
+    case inMonths(months: UInt32
+    )
+    /**
+     * "In 1 year".
+     */
+    case inYears(years: UInt32
+    )
+    /**
+     * "Later today".
+     */
+    case laterToday
+    /**
+     * "In three hours".
+     */
+    case inThreeHours
+    /**
+     * "Today, 4:00 PM".
+     */
+    case todayAt(time: TimeOfDay
+    )
+    /**
+     * "Tomorrow, 4:00 PM".
+     */
+    case tomorrowAt(time: TimeOfDay
+    )
+    /**
+     * "Tomorrow".
+     */
+    case tomorrow
+    /**
+     * "Tomorrow evening".
+     */
+    case tomorrowEvening
+    /**
+     * "This afternoon".
+     */
+    case thisAfternoon
+    /**
+     * "This evening".
+     */
+    case thisEvening
+    /**
+     * "Tonight".
+     */
+    case tonight
+    /**
+     * "End of day".
+     */
+    case endOfDay
+    /**
+     * "End of week".
+     */
+    case endOfWeek
+    /**
+     * "End of month".
+     */
+    case endOfMonth
+    /**
+     * "This weekend".
+     */
+    case thisWeekend
+    /**
+     * "Next weekend".
+     */
+    case nextWeekend
+    /**
+     * "Next week".
+     */
+    case nextWeek
+    /**
+     * "Next month".
+     */
+    case nextMonth
+    /**
+     * "Next year".
+     */
+    case nextYear
+    /**
+     * The weekday of `day` next week: "Monday next week".
+     */
+    case nextWeekday(day: CalendarDay
+    )
+    /**
+     * The weekday of `day`, this week: "Friday".
+     */
+    case weekday(day: CalendarDay
+    )
+    /**
+     * A calendar date: its weekday and date ("Fri, Jan 15"), with the year when
+     * `with_year` (another year than now's).
+     */
+    case date(day: CalendarDay, withYear: Bool
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SnoozeLabel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSnoozeLabel: FfiConverterRustBuffer {
+    typealias SwiftType = SnoozeLabel
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SnoozeLabel {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .inMinutes(minutes: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 2: return .inHours(hours: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 3: return .inHoursMinutes(hours: try FfiConverterInt64.read(from: &buf), minutes: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 4: return .inDays(days: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 5: return .inWeeks(weeks: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        case 6: return .inMonths(months: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        case 7: return .inYears(years: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        case 8: return .laterToday
+        
+        case 9: return .inThreeHours
+        
+        case 10: return .todayAt(time: try FfiConverterTypeTimeOfDay.read(from: &buf)
+        )
+        
+        case 11: return .tomorrowAt(time: try FfiConverterTypeTimeOfDay.read(from: &buf)
+        )
+        
+        case 12: return .tomorrow
+        
+        case 13: return .tomorrowEvening
+        
+        case 14: return .thisAfternoon
+        
+        case 15: return .thisEvening
+        
+        case 16: return .tonight
+        
+        case 17: return .endOfDay
+        
+        case 18: return .endOfWeek
+        
+        case 19: return .endOfMonth
+        
+        case 20: return .thisWeekend
+        
+        case 21: return .nextWeekend
+        
+        case 22: return .nextWeek
+        
+        case 23: return .nextMonth
+        
+        case 24: return .nextYear
+        
+        case 25: return .nextWeekday(day: try FfiConverterTypeCalendarDay.read(from: &buf)
+        )
+        
+        case 26: return .weekday(day: try FfiConverterTypeCalendarDay.read(from: &buf)
+        )
+        
+        case 27: return .date(day: try FfiConverterTypeCalendarDay.read(from: &buf), withYear: try FfiConverterBool.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SnoozeLabel, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .inMinutes(minutes):
+            writeInt(&buf, Int32(1))
+            FfiConverterInt64.write(minutes, into: &buf)
+            
+        
+        case let .inHours(hours):
+            writeInt(&buf, Int32(2))
+            FfiConverterInt64.write(hours, into: &buf)
+            
+        
+        case let .inHoursMinutes(hours,minutes):
+            writeInt(&buf, Int32(3))
+            FfiConverterInt64.write(hours, into: &buf)
+            FfiConverterInt64.write(minutes, into: &buf)
+            
+        
+        case let .inDays(days):
+            writeInt(&buf, Int32(4))
+            FfiConverterInt64.write(days, into: &buf)
+            
+        
+        case let .inWeeks(weeks):
+            writeInt(&buf, Int32(5))
+            FfiConverterUInt32.write(weeks, into: &buf)
+            
+        
+        case let .inMonths(months):
+            writeInt(&buf, Int32(6))
+            FfiConverterUInt32.write(months, into: &buf)
+            
+        
+        case let .inYears(years):
+            writeInt(&buf, Int32(7))
+            FfiConverterUInt32.write(years, into: &buf)
+            
+        
+        case .laterToday:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .inThreeHours:
+            writeInt(&buf, Int32(9))
+        
+        
+        case let .todayAt(time):
+            writeInt(&buf, Int32(10))
+            FfiConverterTypeTimeOfDay.write(time, into: &buf)
+            
+        
+        case let .tomorrowAt(time):
+            writeInt(&buf, Int32(11))
+            FfiConverterTypeTimeOfDay.write(time, into: &buf)
+            
+        
+        case .tomorrow:
+            writeInt(&buf, Int32(12))
+        
+        
+        case .tomorrowEvening:
+            writeInt(&buf, Int32(13))
+        
+        
+        case .thisAfternoon:
+            writeInt(&buf, Int32(14))
+        
+        
+        case .thisEvening:
+            writeInt(&buf, Int32(15))
+        
+        
+        case .tonight:
+            writeInt(&buf, Int32(16))
+        
+        
+        case .endOfDay:
+            writeInt(&buf, Int32(17))
+        
+        
+        case .endOfWeek:
+            writeInt(&buf, Int32(18))
+        
+        
+        case .endOfMonth:
+            writeInt(&buf, Int32(19))
+        
+        
+        case .thisWeekend:
+            writeInt(&buf, Int32(20))
+        
+        
+        case .nextWeekend:
+            writeInt(&buf, Int32(21))
+        
+        
+        case .nextWeek:
+            writeInt(&buf, Int32(22))
+        
+        
+        case .nextMonth:
+            writeInt(&buf, Int32(23))
+        
+        
+        case .nextYear:
+            writeInt(&buf, Int32(24))
+        
+        
+        case let .nextWeekday(day):
+            writeInt(&buf, Int32(25))
+            FfiConverterTypeCalendarDay.write(day, into: &buf)
+            
+        
+        case let .weekday(day):
+            writeInt(&buf, Int32(26))
+            FfiConverterTypeCalendarDay.write(day, into: &buf)
+            
+        
+        case let .date(day,withYear):
+            writeInt(&buf, Int32(27))
+            FfiConverterTypeCalendarDay.write(day, into: &buf)
+            FfiConverterBool.write(withYear, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSnoozeLabel_lift(_ buf: RustBuffer) throws -> SnoozeLabel {
+    return try FfiConverterTypeSnoozeLabel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSnoozeLabel_lower(_ value: SnoozeLabel) -> RustBuffer {
+    return FfiConverterTypeSnoozeLabel.lower(value)
+}
+
+
+
+/**
+ * Gmail's inbox categories, the Split Inbox; an account that is not Gmail's has the same
+ * once it is sorted into them (`CategoryStyle::Categories`), but for Social. `Primary` is
+ * People, `Updates` Notifications (Gmail's Updates, Forums and Social together) and
+ * `Promotions` Newsletters.
  */
 
 public enum SplitCategory: Equatable, Hashable {
@@ -14139,6 +18804,54 @@ fileprivate struct FfiConverterOptionTypeJmapDiscovery: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeKnownOpenPgpKey: FfiConverterRustBuffer {
+    typealias SwiftType = KnownOpenPgpKey?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeKnownOpenPgpKey.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeKnownOpenPgpKey.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeLinkedMessage: FfiConverterRustBuffer {
+    typealias SwiftType = LinkedMessage?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeLinkedMessage.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeLinkedMessage.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeMailMessage: FfiConverterRustBuffer {
     typealias SwiftType = MailMessage?
 
@@ -14203,6 +18916,126 @@ fileprivate struct FfiConverterOptionTypeMailtoDraft: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMailtoDraft.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMessageProtection: FfiConverterRustBuffer {
+    typealias SwiftType = MessageProtection?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMessageProtection.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMessageProtection.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMessageSecurity: FfiConverterRustBuffer {
+    typealias SwiftType = MessageSecurity?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMessageSecurity.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMessageSecurity.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMessageSignature: FfiConverterRustBuffer {
+    typealias SwiftType = MessageSignature?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMessageSignature.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMessageSignature.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeOpenPgpKey: FfiConverterRustBuffer {
+    typealias SwiftType = OpenPgpKey?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOpenPgpKey.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOpenPgpKey.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeOutgoingFile: FfiConverterRustBuffer {
+    typealias SwiftType = OutgoingFile?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOutgoingFile.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOutgoingFile.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -14307,6 +19140,30 @@ fileprivate struct FfiConverterOptionTypeReplyRef: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeSecurityCertificate: FfiConverterRustBuffer {
+    typealias SwiftType = SecurityCertificate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSecurityCertificate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSecurityCertificate.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeSenderPicture: FfiConverterRustBuffer {
     typealias SwiftType = SenderPicture?
 
@@ -14371,6 +19228,30 @@ fileprivate struct FfiConverterOptionTypeSignatureInfo: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeSignatureInfo.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeSnoozeGuess: FfiConverterRustBuffer {
+    typealias SwiftType = SnoozeGuess?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSnoozeGuess.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSnoozeGuess.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -14451,6 +19332,30 @@ fileprivate struct FfiConverterOptionTypeDiscovery: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeInboxCategory: FfiConverterRustBuffer {
+    typealias SwiftType = InboxCategory?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeInboxCategory.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeInboxCategory.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeMessageBin: FfiConverterRustBuffer {
     typealias SwiftType = MessageBin?
 
@@ -14475,6 +19380,30 @@ fileprivate struct FfiConverterOptionTypeMessageBin: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeProtectionProblem: FfiConverterRustBuffer {
+    typealias SwiftType = ProtectionProblem?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeProtectionProblem.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeProtectionProblem.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeProtonPlace: FfiConverterRustBuffer {
     typealias SwiftType = ProtonPlace?
 
@@ -14491,6 +19420,54 @@ fileprivate struct FfiConverterOptionTypeProtonPlace: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeProtonPlace.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeSecurityScheme: FfiConverterRustBuffer {
+    typealias SwiftType = SecurityScheme?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSecurityScheme.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSecurityScheme.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeSentCopy: FfiConverterRustBuffer {
+    typealias SwiftType = SentCopy?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSentCopy.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSentCopy.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -14821,6 +19798,31 @@ fileprivate struct FfiConverterSequenceTypeFoundPerson: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeKnownOpenPgpKey: FfiConverterRustBuffer {
+    typealias SwiftType = [KnownOpenPgpKey]
+
+    public static func write(_ value: [KnownOpenPgpKey], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeKnownOpenPgpKey.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [KnownOpenPgpKey] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [KnownOpenPgpKey]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeKnownOpenPgpKey.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLabel: FfiConverterRustBuffer {
     typealias SwiftType = [Label]
 
@@ -14971,6 +19973,31 @@ fileprivate struct FfiConverterSequenceTypeMxRecord: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeOpenPgpKey: FfiConverterRustBuffer {
+    typealias SwiftType = [OpenPgpKey]
+
+    public static func write(_ value: [OpenPgpKey], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOpenPgpKey.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OpenPgpKey] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OpenPgpKey]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOpenPgpKey.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeOutgoingFile: FfiConverterRustBuffer {
     typealias SwiftType = [OutgoingFile]
 
@@ -15063,6 +20090,56 @@ fileprivate struct FfiConverterSequenceTypePushItem: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypePushItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRoleFolder: FfiConverterRustBuffer {
+    typealias SwiftType = [RoleFolder]
+
+    public static func write(_ value: [RoleFolder], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRoleFolder.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RoleFolder] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RoleFolder]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRoleFolder.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeScheduledReport: FfiConverterRustBuffer {
+    typealias SwiftType = [ScheduledReport]
+
+    public static func write(_ value: [ScheduledReport], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeScheduledReport.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ScheduledReport] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ScheduledReport]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeScheduledReport.read(from: &buf))
         }
         return seq
     }
@@ -15371,6 +20448,31 @@ fileprivate struct FfiConverterSequenceTypeAvatarSourceId: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeInboxCategory: FfiConverterRustBuffer {
+    typealias SwiftType = [InboxCategory]
+
+    public static func write(_ value: [InboxCategory], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeInboxCategory.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [InboxCategory] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [InboxCategory]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeInboxCategory.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeThreadOutcome: FfiConverterRustBuffer {
     typealias SwiftType = [ThreadOutcome]
 
@@ -15571,6 +20673,22 @@ public func isEmailAddress(text: String) -> Bool  {
 })
 }
 /**
+ * The host of a JMAP `session_url` (with its port, when not 443) when it is of another
+ * organisation than the address `email`, as `JmapDiscovery::foreign_host` says it for one
+ * found: for a session URL typed in or kept. The app shows it and gets the user's
+ * agreement before it sends a password or token there. `None` for Fastmail's session and a
+ * server under the address's domain or of its registered domain. Memory only.
+ */
+public func jmapForeignHost(sessionUrl: String, email: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_jmap_foreign_host(
+        FfiConverterString.lower(sessionUrl),
+        FfiConverterString.lower(email),uniffiCallStatus
+    )
+})
+}
+/**
  * The servers of a well-known provider for this address, without the network. `None`
  * when it is not one (then `Engine::discover_servers` asks around). Memory only.
  */
@@ -15751,12 +20869,51 @@ public func fetchRemoteImage(url: String)throws  -> Data  {
 })
 }
 /**
+ * Whether `text` is a Nimbra link at all (`nimbra:`), understood or not: one
+ * `parse_message_link` does not read is then from a newer version. Memory only.
+ */
+public func isNimbraLink(text: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_is_nimbra_link(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
+ * The `nimbra://message/…` link to the email with this Message-ID (with or without its
+ * angle brackets), to copy and open again in Nimbra on any device that has it; `None`
+ * when it is not a Message-ID. The link names the email only: opening one only ever shows
+ * it. Memory only.
+ */
+public func messageLink(messageId: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_message_link(
+        FfiConverterString.lower(messageId),uniffiCallStatus
+    )
+})
+}
+/**
  * A `mailto:` link as a new message, or `None` when it is not one. Memory only.
  */
 public func parseMailto(link: String) -> MailtoDraft?  {
     return try!  FfiConverterOptionTypeMailtoDraft.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_func_parse_mailto(
+        FfiConverterString.lower(link),uniffiCallStatus
+    )
+})
+}
+/**
+ * The Message-ID (in angle brackets) a Nimbra link names, for `Engine::find_linked_message`;
+ * `None` when it is not one this version understands (another scheme, another kind, too
+ * long, or not a Message-ID). Memory only.
+ */
+public func parseMessageLink(link: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_parse_message_link(
         FfiConverterString.lower(link),uniffiCallStatus
     )
 })
@@ -15770,6 +20927,82 @@ public func unsubscribeAction(link: String) -> Unsubscribe?  {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_func_unsubscribe_action(
         FfiConverterString.lower(link),uniffiCallStatus
+    )
+})
+}
+/**
+ * When `time` next comes, in ms since 1970, in the device's time zone: today, or tomorrow
+ * when it has gone by today. `None` for a time that is not one. Memory only.
+ */
+public func nextTimeOfDay(time: TimeOfDay) -> Int64?  {
+    return try!  FfiConverterOptionInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_next_time_of_day(
+        FfiConverterTypeTimeOfDay_lower(time),uniffiCallStatus
+    )
+})
+}
+/**
+ * Reads a snooze (or send later) time typed in the Snooze menu's field, as the Mac reads
+ * it, from `now_ms` (ms since 1970) in the device's time zone: weekdays (`mon`,
+ * `next fri`, `mon 4pm`), shortcuts (`t`, `tod`, `we`, `nw`, `nm`, `ny`, `eod`, `eow`,
+ * `eom`, `tonight`, `noon`), clock times (`4pm`: today if still ahead, else tomorrow;
+ * `16:30`), durations (`30min`, `1h30m`, `1.5h`, `7d`, `2w`, `10mo`, `1y`, `in 2 weeks at
+ * 3pm`) and dates (`jan 5`, `5 jan`, `dec 25 2027`, `12/25`, `2027-01-15`, `15th`). The
+ * words are English; numbers with a unit, 24-hour times and ISO dates read the same in
+ * every language. `month_first`: a slash date is month then day, as in the app's language
+ * (English, Japanese, Korean, Chinese, Hungarian), else day then month. `None` when it is
+ * not a time, is past, or is longer than 64 characters. Memory only.
+ */
+public func parseSnoozeText(text: String, nowMs: Int64, monthFirst: Bool) -> SnoozeGuess?  {
+    return try!  FfiConverterOptionTypeSnoozeGuess.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_parse_snooze_text(
+        FfiConverterString.lower(text),
+        FfiConverterInt64.lower(nowMs),
+        FfiConverterBool.lower(monthFirst),uniffiCallStatus
+    )
+})
+}
+/**
+ * A typed time of day for a snooze or a send later ("4:30 PM", "4:30pm", "16:30", "430p",
+ * "4", "noon"), as the Mac reads it: without AM or PM, 1 to 7 is the afternoon unless it is
+ * written with a leading zero ("07:00"). `None` when it is not a time. Pass it to
+ * `next_time_of_day`, or with a day to `day_time`. Memory only.
+ */
+public func parseTimeOfDay(text: String) -> TimeOfDay?  {
+    return try!  FfiConverterOptionTypeTimeOfDay.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_parse_time_of_day(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
+ * Forms to type, for the Snooze menu field's placeholder (`brief`) and the hint under it,
+ * as the Mac shows them: with English's words when the app is in English (`english`),
+ * else only forms every language reads ("7d, 2w, 1h, 30min, 16:30, 2028-01-15"). Memory
+ * only.
+ */
+public func snoozeTextExamples(english: Bool, brief: Bool) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_snooze_text_examples(
+        FfiConverterBool.lower(english),
+        FfiConverterBool.lower(brief),uniffiCallStatus
+    )
+})
+}
+/**
+ * Whether an attachment's type is an OpenPGP key someone sent (`application/pgp-keys`):
+ * offer Add key under its message (`add_attached_openpgp_key`) for an account with a key
+ * of its own. Memory only.
+ */
+public func isOpenpgpKeyFile(mime: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_is_openpgp_key_file(
+        FfiConverterString.lower(mime),uniffiCallStatus
     )
 })
 }
@@ -15794,6 +21027,65 @@ public func sendLaterTimes() -> [SendLaterTime]  {
     return try!  FfiConverterSequenceTypeSendLaterTime.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_func_send_later_times(uniffiCallStatus
+    )
+})
+}
+/**
+ * Prepares a picture the user chose for a signature (PNG, JPEG, GIF or WebP, up to 10 MB)
+ * and keeps it: turned upright, made small enough for a signature and written again as
+ * PNG or JPEG of at most 100 KB, which also leaves out what else the file carried (where
+ * and when a photo was taken). Refused (`invalid`, with words to show) when it is too
+ * large, not a picture, or too detailed to fit; `failed` when it could not be kept. The
+ * same picture is kept once. Disk.
+ */
+public func addSignaturePicture(bytes: Data)throws  -> KeptSignaturePicture  {
+    return try  FfiConverterTypeKeptSignaturePicture_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_add_signature_picture(
+        FfiConverterData.lower(bytes),uniffiCallStatus
+    )
+})
+}
+/**
+ * A signature's HTML as a web view shows it: each kept picture as a `data:` image, and one
+ * no longer kept left out. Show it, never save it (save the HTML with `nimbra-sig:`). Disk.
+ */
+public func signatureHtmlShown(html: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_signature_html_shown(
+        FfiConverterString.lower(html),uniffiCallStatus
+    )
+})
+}
+/**
+ * The kept picture a signature's `<img src>` points to (`nimbra-sig:…`), as a `data:`
+ * address for a web view or an image view; `None` when it is not one, or is no longer
+ * kept. Disk.
+ */
+public func signaturePictureDataUri(src: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_signature_picture_data_uri(
+        FfiConverterString.lower(src),uniffiCallStatus
+    )
+})
+}
+/**
+ * A signature's HTML (`text_html`, may be empty) with a kept picture put in where
+ * `placement` says, at `size`, described by `alt` (for those who cannot see it, and for
+ * the text part of a message): what to hand `update_signature`. The text as it is when
+ * `picture` is not a kept one. Memory only.
+ */
+public func signaturePictureHtml(textHtml: String, picture: KeptSignaturePicture, alt: String, placement: SignaturePicturePlacement, size: SignaturePictureSize) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_func_signature_picture_html(
+        FfiConverterString.lower(textHtml),
+        FfiConverterTypeKeptSignaturePicture_lower(picture),
+        FfiConverterString.lower(alt),
+        FfiConverterTypeSignaturePicturePlacement_lower(placement),
+        FfiConverterTypeSignaturePictureSize_lower(size),uniffiCallStatus
     )
 })
 }
@@ -15847,6 +21139,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_func_is_email_address() != 2153) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_jmap_foreign_host() != 62486) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_known_servers() != 39027) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15889,16 +21184,52 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_func_fetch_remote_image() != 62596) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_is_nimbra_link() != 62243) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_message_link() != 60545) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_parse_mailto() != 14637) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_func_parse_message_link() != 51954) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_func_unsubscribe_action() != 44116) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_next_time_of_day() != 39838) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_parse_snooze_text() != 5188) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_parse_time_of_day() != 51309) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_snooze_text_examples() != 32921) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_is_openpgp_key_file() != 37096) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_func_use_shared_folder() != 1751) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_func_send_later_times() != 41834) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_add_signature_picture() != 47127) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_signature_html_shown() != 43864) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_signature_picture_data_uri() != 43346) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_func_signature_picture_html() != 18219) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_func_space_name_chars() != 9970) {
@@ -15910,6 +21241,45 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_dnsresolver_txt() != 24438) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_sent_with_signature() != 58502) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_shared_mailbox() != 48882) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_avatar_color() != 15334) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_hide_space_from_badge() != 5850) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_mute_account() != 59154) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_notifies_account() != 23392) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_shared_mailbox() != 54726) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_role_folders() != 51350) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_always_bcc() != 13976) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_avatar_color() != 45859) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_role_folder() != 56920) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_turn_account_off() != 15681) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_turn_account_on() != 18276) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_export_settings() != 57551) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -15919,7 +21289,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() != 15843) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_start_answer() != 54773) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_choose_sender_category() != 8538) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_inbox_categories() != 45373) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_sender_category() != 6996) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_category_style() != 6293) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_important_only() != 27750) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_sort_on_gmail() != 23112) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_start_answer() != 20709) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_account_photo() != 65432) {
@@ -15934,10 +21322,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_add_imap_account() != 59495) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_add_jmap_account() != 12729) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_jmap_account() != 18779) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_add_jmap_password_account() != 2251) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_jmap_password_account() != 16298) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_add_signature() != 16943) {
@@ -15955,7 +21343,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_avatar_sources() != 27559) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_badge_count() != 9347) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_badge_count() != 51018) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_begin_google_sign_in() != 22136) {
@@ -15964,7 +21352,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_begin_microsoft_sign_in() != 55953) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_block_sender() != 32514) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_block_sender() != 55650) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_blocked_senders() != 59366) {
@@ -15979,7 +21367,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cancel_sign_in() != 46164) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 42300) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 20174) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() != 17557) {
@@ -16000,10 +21388,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_count_unread_elsewhere() != 43971) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_counts() != 59907) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_counts() != 57660) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_create_label() != 37073) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_create_tag() != 12145) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_delete_draft() != 54643) {
@@ -16018,7 +21409,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_delete_thread() != 47410) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() != 43303) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() != 15548) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_discover_servers() != 32236) {
@@ -16030,7 +21421,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_draft() != 61053) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_draft_for_thread() != 46900) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_draft_for_thread() != 61266) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_draft_state() != 52957) {
@@ -16054,6 +21445,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_import_gmail_signature() != 22459) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_keeps_tags() != 29413) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_kept_account_photo() != 12275) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16069,7 +21463,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_move_account() != 28008) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_move_to_inbox() != 18440) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_move_to_inbox() != 13387) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_move_to_label() != 36179) {
@@ -16141,7 +21535,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_signatures() != 3737) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_snooze() != 32435) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_snooze() != 13074) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_snoozed() != 44478) {
@@ -16153,16 +21547,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_suggest_contacts() != 23572) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_thread_summaries() != 23171) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_thread_summaries() != 8440) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_thread_summary() != 13322) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_thread_summary() != 54559) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_unblock_sender() != 9341) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_unblock_sender() != 29576) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_unsnooze() != 7764) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_unsnooze() != 38640) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_update_imap_password() != 12633) {
@@ -16180,7 +21574,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() != 45754) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_attachment_facts() != 64282) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_attachment_facts() != 45312) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_attachment_flags() != 24893) {
@@ -16192,7 +21586,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cached_counts() != 424) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_cached_every_mailbox() != 17804) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_cached_every_mailbox() != 13853) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_cached_thread() != 43404) {
@@ -16201,19 +21595,91 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cached_threads() != 14555) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_every_mailbox() != 19916) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_every_mailbox() != 23915) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_load_more() != 48061) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_mailboxes() != 63586) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_mailboxes() != 25454) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_read_thread() != 31198) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_refresh_mailbox() != 61458) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_search_attachment_facts() != 8277) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_find_linked_message() != 31941) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_messages_page() != 31224) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_read_message() != 37646) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_search_messages() != 9683) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_attached_openpgp_key() != 41589) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_discover_openpgp_key() != 1460) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_export_openpgp_backup() != 15873) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_export_openpgp_public_key() != 37179) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_generate_openpgp_key() != 35662) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_import_openpgp_key() != 5969) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_import_openpgp_public_keys() != 12708) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_missing_openpgp_keys() != 61794) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_openpgp_book() != 11458) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_openpgp_book_key() != 12732) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_openpgp_key() != 33496) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_openpgp_key_before() != 50562) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_openpgp_known_key() != 13580) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_openpgp_public_key_file() != 57792) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_refresh_openpgp_key() != 43413) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_openpgp_book_key() != 61975) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_openpgp_key() != 38346) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_search_openpgp_keyserver() != 33411) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_verify_openpgp_key() != 16952) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_disable_push() != 43053) {
@@ -16228,7 +21694,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_register_push_device() != 27910) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_register_push_device_fcm() != 64148) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_renew_push() != 41384) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_account_security() != 33911) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_choose_security_scheme() != 22080) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_parse_message_for_account() != 29757) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_protection_problem() != 64346) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_set_default_protection() != 8790) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_cancel_scheduled() != 22653) {
@@ -16237,10 +21721,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_catch_up() != 11260) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_file_sent_copies() != 37490) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_pending_work() != 54464) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_queue_send() != 41268) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_queue_send() != 14636) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_schedule_send() != 43306) {
@@ -16249,13 +21736,28 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_scheduled_sends() != 31601) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_send_due() != 32238) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_send_due() != 54126) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_unsent() != 21657) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_send_due_with_report() != 50095) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_unsent() != 56495) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_wait_for_connection() != 47733) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_import_smime_certificate() != 9148) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_missing_smime_certificates() != 34070) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_smime_certificate() != 59080) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_smime_certificate() != 445) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_active_space() != 15915) {
@@ -16346,6 +21848,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_outgoingsend_save_to_drafts() != 8694) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_outgoingsend_sent_copy() != 2827) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_outgoingsend_stage() != 57493) {

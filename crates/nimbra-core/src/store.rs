@@ -21,10 +21,9 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -32,6 +31,20 @@ const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "store-key";
 /// Bumped whenever the stored shapes change; older stores are discarded, not misread.
 const FORMAT: u8 = 2;
+/// A record file's header: `FORMAT`, then the nonce.
+const HEADER: usize = 13;
+
+/// A record turned into JSON for `Store::save_newest_json`, with room kept in front of it for
+/// the file's header, so it is encrypted and written where it is.
+pub(crate) struct Json(Vec<u8>);
+
+impl Json {
+    pub(crate) fn of<T: Serialize + ?Sized>(value: &T) -> Result<Self> {
+        let mut bytes = vec![0u8; HEADER];
+        serde_json::to_writer(&mut bytes, value)?;
+        Ok(Json(bytes))
+    }
+}
 /// The size of a saved empty list: format, nonce, `[]`, and the cipher's tag.
 const EMPTY_LIST: u64 = 1 + 12 + 2 + 16;
 
@@ -204,10 +217,16 @@ fn holding<R>(key: &Path, work: impl FnOnce() -> R) -> R {
 
 pub struct Store {
     dir: PathBuf,
-    cipher: ChaCha20Poly1305,
+    cipher: Arc<LessSafeKey>,
     writer: Arc<Writer>,
     /// The key of the account's mail database (`mailstore`), made from this store's key.
     db_key: DbKey,
+}
+
+/// The store's ChaCha20-Poly1305 key, shared by every handle on the store.
+fn cipher(key: &[u8; 32]) -> Arc<LessSafeKey> {
+    let key = UnboundKey::new(&CHACHA20_POLY1305, key).expect("a 256-bit key");
+    Arc::new(LessSafeKey::new(key))
 }
 
 /// A key kept in memory only, wiped when it goes.
@@ -278,6 +297,27 @@ impl Store {
         Self::open_at(dir, &key)
     }
 
+    /// An app-wide store this process made before, to read: `None` when its folder or its
+    /// key is not there yet. Nothing is made: no folder, no keychain item. The keychain is
+    /// only asked once the folder exists. Blocking: may wait on the keychain.
+    #[cfg_attr(test, allow(dead_code))] // Tests keep their stores in temporary folders.
+    pub(crate) fn open_shared_if_made(name: &str) -> Result<Option<Self>> {
+        Self::open_if_made(shared_store_dir(name)?, &shared_key_user(name))
+    }
+
+    /// `open_shared_if_made` for the store at `dir` with its key kept as `user`.
+    pub(crate) fn open_if_made(dir: PathBuf, user: &str) -> Result<Option<Self>> {
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let entry = crate::secret_store::entry(KEYCHAIN_SERVICE, user)
+            .context("opening the system keychain")?;
+        match key_in(entry.get_password())? {
+            Some(key) => Self::open_at(dir, &key).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// An app-wide store as another process of the app reads it (the iOS notification
     /// extension, beside the app that keeps it): only one kept in the shared folder
     /// (senders' pictures), only once the app has made it and its key, and only to read. Nothing is made, cleared or written, so the app's own writes are
@@ -296,7 +336,7 @@ impl Store {
         }
         Ok(Self {
             dir,
-            cipher: ChaCha20Poly1305::new(&Key::from(key)),
+            cipher: cipher(&key),
             writer: Writer::global(),
             db_key: DbKey::from_store_key(&key),
         })
@@ -329,7 +369,7 @@ impl Store {
         remove_stale_writes(&dir);
         Ok(Self {
             dir,
-            cipher: ChaCha20Poly1305::new(&Key::from(*key)),
+            cipher: cipher(key),
             writer,
             db_key: DbKey::from_store_key(key),
         })
@@ -438,35 +478,84 @@ impl Store {
         holding(&self.key(name), || self.write(name, value))
     }
 
+    /// Do not start a submission until the recovery record has reached disk.
+    pub(crate) fn checkpoint<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.wait_for_writer(name, None);
+        holding(&self.key(name), || self.write_record(name, value, true))
+    }
+
     fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.write_json(name, Json::of(value)?)
+    }
+
+    fn write_record<T: Serialize>(&self, name: &str, value: &T, durable: bool) -> Result<()> {
+        self.write_sealed(name, Json::of(value)?.0, durable)
+    }
+
+    /// Writes a record already turned into JSON: encrypted where it is, its header filled in
+    /// front of it, with no second copy of it made.
+    fn write_json(&self, name: &str, json: Json) -> Result<()> {
+        self.write_sealed(name, json.0, false)
+    }
+
+    /// MIME is already encoded. Avoid a second base64 layer and its intermediate buffers.
+    pub(crate) fn checkpoint_bytes(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.wait_for_writer(name, None);
+        holding(&self.key(name), || {
+            let mut file =
+                Vec::with_capacity(HEADER + bytes.len() + self.cipher.algorithm().tag_len());
+            file.resize(HEADER, 0);
+            file.extend_from_slice(bytes);
+            self.write_sealed(name, file, true)
+        })
+    }
+
+    /// Encrypts a record where it is and writes it. `file` holds `HEADER` bytes of room for
+    /// the header, then the plain record. `durable`: on disk, and its folder entry too where
+    /// the system can say so, before this returns.
+    fn write_sealed(&self, name: &str, mut file: Vec<u8>, durable: bool) -> Result<()> {
         let path = self.path(name)?;
-        let plain = serde_json::to_vec(value)?;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| anyhow!("no secure random source: {e}"))?;
+        file[0] = FORMAT;
+        file[1..HEADER].copy_from_slice(&nonce);
         // The record name is bound in as associated data, so one record cannot be swapped
         // in for another.
-        let sealed = self
+        let tag = self
             .cipher
-            .encrypt(
-                &Nonce::from(nonce),
-                chacha20poly1305::aead::Payload {
-                    msg: &plain,
-                    aad: name.as_bytes(),
-                },
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(name.as_bytes()),
+                &mut file[HEADER..],
             )
             .map_err(|_| anyhow!("encrypting the mail store failed"))?;
-        let mut file = Vec::with_capacity(1 + nonce.len() + sealed.len());
-        file.push(FORMAT);
-        file.extend_from_slice(&nonce);
-        file.extend_from_slice(&sealed);
+        file.extend_from_slice(tag.as_ref());
         // A temporary file of its own: two writes of a record never share one.
         let temp = path.with_extension(format!("{}.tmp", random_suffix()?));
-        let written = std::fs::write(&temp, &file)
-            .and_then(|()| {
-                restrict(&temp, 0o600);
-                std::fs::rename(&temp, &path)
-            })
-            .context("writing the mail store");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut output = options
+            .open(&temp)
+            .context("creating the mail store record")?;
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            output.write_all(&file)?;
+            if durable {
+                output.sync_all()?;
+            }
+            drop(output);
+            std::fs::rename(&temp, &path)?;
+            // The rename too, where the system can say so. Some file systems cannot sync a
+            // folder: the record itself is on disk already, so that is no reason to fail.
+            #[cfg(unix)]
+            if durable {
+                let _ = std::fs::File::open(&self.dir).and_then(|dir| dir.sync_all());
+            }
+            Ok(())
+        })()
+        .context("writing the mail store");
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
@@ -484,22 +573,25 @@ impl Store {
     }
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
-        let file = std::fs::read(self.path(name).ok()?).ok()?;
-        if file.len() < 13 || file[0] != FORMAT {
+        self.read_record(name, |bytes| serde_json::from_slice(bytes).ok())
+    }
+
+    pub(crate) fn load_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        self.wait_for_writer(name, Some(READ_WAIT)).then_some(())?;
+        self.read_record(name, |bytes| Some(bytes.to_vec()))
+    }
+
+    fn read_record<T>(&self, name: &str, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        let mut file = std::fs::read(self.path(name).ok()?).ok()?;
+        if file.len() < HEADER || file[0] != FORMAT {
             return None;
         }
-        let nonce = Nonce::try_from(&file[1..13]).ok()?;
+        let nonce = Nonce::try_assume_unique_for_key(&file[1..HEADER]).ok()?;
         let plain = self
             .cipher
-            .decrypt(
-                &nonce,
-                chacha20poly1305::aead::Payload {
-                    msg: &file[13..],
-                    aad: name.as_bytes(),
-                },
-            )
+            .open_within(nonce, Aad::from(name.as_bytes()), &mut file, HEADER..)
             .ok()?;
-        serde_json::from_slice(&plain).ok()
+        decode(plain)
     }
 
     /// Numbers a copy that is about to be saved in the background, for `save_newest`.
@@ -509,6 +601,12 @@ impl Store {
 
     /// Saves a copy unless a newer one already is: background saves land in any order.
     pub fn save_newest<T: Serialize>(&self, name: &str, value: &T, taken: u64) -> Result<()> {
+        self.save_newest_json(name, Json::of(value)?, taken)
+    }
+
+    /// `save_newest` of a copy already turned into JSON (`Json::of`), so what it was made
+    /// from can be let go of before the encryption and the disk.
+    pub(crate) fn save_newest_json(&self, name: &str, json: Json, taken: u64) -> Result<()> {
         self.wait_for_writer(name, None);
         let key = self.key(name);
         holding(&key, || {
@@ -518,7 +616,7 @@ impl Store {
             {
                 return Ok(());
             }
-            self.write(name, value)?;
+            self.write_json(name, json)?;
             locked(&NEWEST).insert(key.clone(), taken);
             Ok(())
         })
@@ -530,11 +628,20 @@ impl Store {
         name: &str,
         change: impl FnOnce(&mut T),
     ) -> Result<T> {
+        self.update_record(name, change, false)
+    }
+
+    pub(crate) fn update_record<T: Serialize + DeserializeOwned + Default>(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut T),
+        durable: bool,
+    ) -> Result<T> {
         self.wait_for_writer(name, None);
         holding(&self.key(name), || {
             let mut value: T = self.read(name).unwrap_or_default();
             change(&mut value);
-            self.write(name, &value)?;
+            self.write_record(name, &value, durable)?;
             Ok(value)
         })
     }
@@ -684,17 +791,29 @@ impl Store {
 
     /// The records whose name starts with `prefix`.
     pub fn names(&self, prefix: &str) -> Vec<String> {
+        self.scan_names(prefix).0
+    }
+
+    /// Keep usable entries even if some of the directory could not be read.
+    pub(crate) fn scan_names(&self, prefix: &str) -> (Vec<String>, bool) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
+            return (Vec::new(), true);
         };
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let file = entry.file_name();
-                let name = file.to_str()?.strip_suffix(".bin")?;
-                name.starts_with(prefix).then(|| name.to_string())
-            })
-            .collect()
+        let mut incomplete = false;
+        let mut names = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                incomplete = true;
+                continue;
+            };
+            let file = entry.file_name();
+            if let Some(name) = file.to_str().and_then(|s| s.strip_suffix(".bin"))
+                && name.starts_with(prefix)
+            {
+                names.push(name.to_string());
+            }
+        }
+        (names, incomplete)
     }
 
     /// How many bytes the account takes on disk: its records and its mail database, with
@@ -756,14 +875,22 @@ impl Store {
     /// Claims a record for this process for as long as the file returned is open. `None`
     /// while someone has it.
     pub fn claim(&self, name: &str) -> Option<std::fs::File> {
-        let path = self.path(name).ok()?.with_extension("lock");
+        self.try_claim(name).ok().flatten()
+    }
+
+    /// A busy claim belongs to another sender. A filesystem error needs attention.
+    pub(crate) fn try_claim(&self, name: &str) -> Result<Option<std::fs::File>> {
+        let path = self.path(name)?.with_extension("lock");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(false);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path).ok()?;
-        file.try_lock().ok()?;
-        Some(file)
+        let file = options.open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     /// Deletes a record and its claim.
@@ -772,6 +899,20 @@ impl Store {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("lock"));
         }
+    }
+
+    /// The same, saying whether the record is gone (one that was never there is). Its
+    /// claim stays when the record could not be deleted.
+    pub(crate) fn try_remove(&self, name: &str) -> Result<()> {
+        let path = self.path(name)?;
+        for file in [&path, &path.with_extension("lock")] {
+            if let Err(error) = std::fs::remove_file(file)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 
     /// Whether the list saved under `name` is empty, as far as can be told without the key
@@ -798,6 +939,15 @@ impl Store {
                 }
             }
         }
+    }
+
+    pub(crate) fn has_record(&self, name: &str) -> Result<bool> {
+        Ok(self.path(name)?.try_exists()?)
+    }
+
+    /// When a record was last written.
+    pub(crate) fn written(&self, name: &str) -> Option<std::time::SystemTime> {
+        self.path(name).ok()?.metadata().ok()?.modified().ok()
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {
@@ -863,6 +1013,9 @@ fn empty_list_at(dir: &Path, name: &str) -> bool {
 pub fn wipe(account: &str) {
     if let Ok(dir) = default_dir(account) {
         crate::mailstore::close_in(&dir);
+        if let Some(aside) = set_aside_dir(&dir) {
+            let _ = std::fs::remove_dir_all(aside);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
     if let Ok(user) = key_user(account)
@@ -948,7 +1101,10 @@ fn load_or_create_key(account: &str) -> Result<[u8; 32]> {
 }
 
 /// The key kept in the keychain under `user`, made on first use. A new key cannot read
-/// what an old one wrote, so `dir` (what that key protects) is cleared when one is made.
+/// what an old one wrote, so what `dir` holds then (messages waiting to send among it) is
+/// set aside, never deleted: `<dir>.set-aside` keeps it for the old key, should it come
+/// back (a keychain restored), and signing out (`wipe`) removes it. The account itself
+/// starts afresh and works, as before.
 fn key_for(user: &str, dir: &Path) -> Result<[u8; 32]> {
     let entry = crate::secret_store::entry(KEYCHAIN_SERVICE, user)
         .context("opening the system keychain")?;
@@ -959,19 +1115,44 @@ fn key_for(user: &str, dir: &Path) -> Result<[u8; 32]> {
     if let Some(key) = key_in(entry.get_password())? {
         return Ok(key); // made meanwhile
     }
+    set_aside(dir)?;
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|e| anyhow!("no secure random source: {e}"))?;
     entry
         .set_password(&STANDARD.encode(key))
         .context("saving the mail store key to the keychain")?;
-    // A new key cannot read anything written with the old one.
-    let _ = std::fs::remove_dir_all(dir);
     Ok(key)
 }
 
-/// The key in a keychain's answer. `None` only when there certainly is none: a read that
-/// failed (denied, locked) is an error, as making a key then would delete what the real one
-/// protects.
+/// Where `dir`'s files go when its key is gone: beside it, for that key alone.
+fn set_aside_dir(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    Some(dir.with_file_name(format!("{name}.set-aside")))
+}
+
+/// Moves what `dir` holds to `set_aside_dir` (in place of an older one, which no key reads
+/// any more either), so that a new key starts on an empty folder. Nothing there, nothing
+/// done. When it can't be moved, the error: never a key over files it can't read.
+fn set_aside(dir: &Path) -> Result<()> {
+    let empty = match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error).context("checking the mail store folder"),
+    };
+    if empty {
+        return Ok(());
+    }
+    let aside = set_aside_dir(dir).context("the mail store folder has no name")?;
+    crate::mailstore::close_in(dir);
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::rename(dir, &aside).context("setting the mail store without a key aside")?;
+    eprintln!("nimbra: the mail store's key was gone; its files were set aside");
+    Ok(())
+}
+
+/// The key in a keychain's answer. `None` only when there certainly is none (or what is
+/// there is no key): a read that failed (denied, locked) is an error, as making a key then
+/// would set aside what the real one protects.
 fn key_in(read: keyring_core::Result<String>) -> Result<Option<[u8; 32]>> {
     match read {
         Ok(saved) => Ok(STANDARD
@@ -1043,6 +1224,30 @@ mod tests {
         )
         .unwrap();
         assert!(store.read::<serde_json::Value>("other").is_none());
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    /// A record written now is byte for byte what earlier versions wrote with its nonce
+    /// (format byte, nonce, then the JSON sealed with its tag after it), so they read it.
+    #[test]
+    fn a_record_written_now_is_laid_out_as_earlier_versions_wrote_it() {
+        let store = temp_store(7);
+        let value = serde_json::json!({ "subject": "Hello", "seen": [1, 2, 3] });
+        store.save("laid-out", &value).unwrap();
+        let file = std::fs::read(store.path("laid-out").unwrap()).unwrap();
+        let mut earlier = serde_json::to_vec(&value).unwrap();
+        store
+            .cipher
+            .seal_in_place_append_tag(
+                Nonce::try_assume_unique_for_key(&file[1..HEADER]).unwrap(),
+                Aad::from("laid-out".as_bytes()),
+                &mut earlier,
+            )
+            .unwrap();
+        let mut expected = vec![FORMAT];
+        expected.extend_from_slice(&file[1..HEADER]);
+        expected.extend_from_slice(&earlier);
+        assert_eq!(file, expected);
         std::fs::remove_dir_all(&store.dir).unwrap();
     }
 
@@ -1211,6 +1416,24 @@ mod tests {
     }
 
     #[test]
+    fn binary_checkpoints_use_the_same_record_binding_and_permissions() {
+        let store = Store::temp();
+        let data = b"synthetic mail body kept locally";
+        store.checkpoint_bytes("original", data).unwrap();
+        let original = store.path("original").unwrap();
+        let file = std::fs::read(&original).unwrap();
+        assert!(!file.windows(data.len()).any(|part| part == data));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(original.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(store.load_bytes("original").unwrap(), data);
+        std::fs::copy(original, store.path("other").unwrap()).unwrap();
+        assert!(store.load_bytes("other").is_none());
+    }
+
+    #[test]
     fn a_claimed_record_cannot_be_claimed_again_until_let_go() {
         let store = temp_store(5);
         store.save("sending-1", &1).unwrap();
@@ -1226,6 +1449,51 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_key_sets_the_old_store_aside_and_starts_afresh() {
+        crate::testing::keychain_in_memory();
+        let store = temp_store(6);
+        let user = store.dir.file_name().unwrap().to_str().unwrap().to_string();
+        store.save("sending-test", &42_u32).unwrap();
+        let aside = set_aside_dir(&store.dir).unwrap();
+        // No key in the keychain: a new one, on an empty folder; the old files kept aside.
+        let key = key_for(&user, &store.dir).unwrap();
+        assert_ne!(key, [6; 32]);
+        assert!(!store.dir.exists());
+        let fresh = Store::open_at(store.dir.clone(), &key).unwrap();
+        assert_eq!(fresh.load::<u32>("sending-test"), None);
+        // The old key still reads what was set aside.
+        let old = Store::open_at(aside.clone(), &[6; 32]).unwrap();
+        assert_eq!(old.load::<u32>("sending-test"), Some(42));
+        // What is in the keychain is no key: the same, and the newer files go aside in
+        // place of the older ones.
+        fresh.save("sending-again", &7_u32).unwrap();
+        let entry = crate::secret_store::entry(KEYCHAIN_SERVICE, &user).unwrap();
+        entry.set_password("invalid").unwrap();
+        let other = key_for(&user, &store.dir).unwrap();
+        assert_ne!(other, key);
+        let newer = Store::open_at(aside.clone(), &key).unwrap();
+        assert_eq!(newer.load::<u32>("sending-again"), Some(7));
+        // A key that reads is used as it is, and the folder stays.
+        let kept = Store::open_at(store.dir.clone(), &other).unwrap();
+        kept.save("still-here", &1_u32).unwrap();
+        assert_eq!(key_for(&user, &store.dir).unwrap(), other);
+        assert_eq!(kept.load::<u32>("still-here"), Some(1));
+        std::fs::remove_dir_all(&store.dir).unwrap();
+        std::fs::remove_dir_all(&aside).unwrap();
+    }
+
+    #[test]
+    fn a_new_store_can_make_and_reuse_its_key() {
+        crate::testing::keychain_in_memory();
+        let store = temp_store(6);
+        let user = store.dir.file_name().unwrap().to_str().unwrap();
+        let key = key_for(user, &store.dir).unwrap();
+        assert!(store.dir.is_dir());
+        assert_eq!(key_for(user, &store.dir).unwrap(), key);
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
     fn a_key_is_only_made_when_there_is_none() {
         use keyring_core::Error;
         let failed = || Box::new(std::io::Error::other("denied"));
@@ -1233,6 +1501,8 @@ mod tests {
         assert!(key_in(Err(Error::NoStorageAccess(failed()))).is_err());
         assert_eq!(key_in(Err(Error::NoEntry)).unwrap(), None);
         assert_eq!(key_in(Ok("not a key".into())).unwrap(), None);
+        assert_eq!(key_in(Ok(STANDARD.encode([0; 31]))).unwrap(), None);
+        assert_eq!(key_in(Err(Error::BadEncoding(vec![0xff]))).unwrap(), None);
         let saved = STANDARD.encode([4; 32]);
         assert_eq!(key_in(Ok(saved)).unwrap(), Some([4; 32]));
     }

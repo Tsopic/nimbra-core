@@ -42,6 +42,18 @@ And one allowance for Gmail: a label in `X-GM-LABELS` may come as a literal
 (`gmail_label_list` in `src/parser/gmail.rs`, with a test in `src/parser/tests.rs`). A
 message with such a label failed its whole FETCH, even asked alone, so it was passed over.
 
+And one allowance for Dovecot: a file name its message wrote in raw Latin-1 comes so in a
+`BODYSTRUCTURE`, and is read as that when it is not UTF-8 (`string_text` in
+`src/parser/core.rs`, with a test in `src/parser/rfc3501/body_structure.rs`). One umlaut in
+an attachment's name failed the whole FETCH.
+
+And one limit: a `BODYSTRUCTURE` nests at most 32 levels (`MAX_DEPTH` in
+`src/parser/rfc3501/body_structure.rs`, with a test), and so do the lists of a body
+extension. Upstream calls itself once a level, and the sender chooses the levels: a message
+with 80 others attached one in another ran a 512 KiB thread out of stack, and the app ended
+each time it read the folder. Deeper, the reply is an error, and the engine asks for
+the messages without their structure.
+
 Used through `[patch.crates-io]` in this workspace and in the desktop app. Remove this
 folder and both patches once `imap` depends on an imap-proto that does all of this.
 

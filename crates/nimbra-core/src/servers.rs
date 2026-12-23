@@ -79,6 +79,15 @@ impl Server {
         matches!(self.host.as_str(), "smtp.gmail.com" | "smtp.googlemail.com")
     }
 
+    /// Microsoft's own SMTP servers, for Microsoft 365 (Exchange Online) and Outlook.com,
+    /// whether signed in to with Microsoft or a password.
+    pub(crate) fn is_microsoft_smtp(&self) -> bool {
+        matches!(
+            self.host.as_str(),
+            "smtp.office365.com" | "smtp-mail.outlook.com"
+        )
+    }
+
     /// Yahoo's, AOL's and iCloud's own servers (any host under yahoo.com, aol.com or me.com,
     /// such as imap.mail.yahoo.com, smtp.aol.com or imap.mail.me.com), which take only an app
     /// password and refuse the account's own with nothing but "invalid credentials" (iCloud:
@@ -164,6 +173,21 @@ impl Servers {
             self.imap.host.as_str(),
             "imap.gmail.com" | "imap.googlemail.com"
         ) && self.smtp.is_gmail_smtp()
+    }
+
+    /// Microsoft's own servers, both of them: Microsoft 365 (Exchange Online) and
+    /// Outlook.com.
+    pub fn is_microsoft(&self) -> bool {
+        matches!(
+            self.imap.host.as_str(),
+            "outlook.office365.com" | "imap-mail.outlook.com"
+        ) && self.smtp.is_microsoft_smtp()
+    }
+
+    /// The server files what is sent over its SMTP in Sent itself (Gmail, Microsoft's), so
+    /// Nimbra never files a copy of its own there: it would be a second one.
+    pub fn files_sent_itself(&self) -> bool {
+        self.is_gmail() || self.is_microsoft()
     }
 
     /// The password to sign in with, from what was typed or pasted: without control
@@ -475,6 +499,41 @@ mod tests {
             "abcd efgh ijkl mnop"
         );
         assert_eq!(other.normalize_password(" pass word \r\n"), " pass word ");
+    }
+
+    #[test]
+    fn only_microsofts_own_hosts_file_sent_like_gmail() {
+        let microsoft = |imap: &str, smtp: &str| Servers {
+            username: "ana@outlook.com".into(),
+            imap: Server::new(imap, 993, Security::Tls),
+            smtp: Server::new(smtp, 587, Security::StartTls),
+        };
+        for (imap, smtp) in [
+            ("outlook.office365.com", "smtp.office365.com"),
+            ("outlook.office365.com", "smtp-mail.outlook.com"),
+            ("imap-mail.outlook.com", "smtp-mail.outlook.com"),
+        ] {
+            let servers = microsoft(imap, smtp);
+            assert!(
+                servers.is_microsoft() && servers.files_sent_itself(),
+                "{smtp}"
+            );
+        }
+        assert!(crate::microsoft::servers("ana@outlook.com").is_microsoft());
+        assert!(gmail("jo@example.com").files_sent_itself());
+        for (imap, smtp) in [
+            ("outlook.office365.com", "smtp.example.com"),
+            ("imap.example.com", "smtp.office365.com"),
+            ("outlook.office365.com", "smtp.office365.com.evil.net"),
+            ("mail.contoso.com", "mail.contoso.com"),
+        ] {
+            let servers = microsoft(imap, smtp);
+            assert!(
+                !servers.is_microsoft() && !servers.files_sent_itself(),
+                "{smtp}"
+            );
+        }
+        assert!(!on("imap.example.com").files_sent_itself());
     }
 
     #[test]

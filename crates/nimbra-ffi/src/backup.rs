@@ -13,10 +13,11 @@ use crate::engine::{Engine, locked};
 use crate::error::{NimbraError, Result};
 
 /// The preferences a backup made here leaves out: the Mac's own (its theme, interface
-/// size, language, sidebar, how long it keeps mail, updates, usage counts and its
-/// keyboard's Space moving on to the next unread), which this
-/// app neither shows nor changes. A Mac that imports the file keeps its own for them (a
-/// preference missing from a file leaves the setting as it is).
+/// size, language, sidebar, how long it keeps mail, updates, usage counts, its
+/// keyboard's Space moving on to the next unread and composing in a window of its own),
+/// which this app neither shows nor changes. A Mac that
+/// imports the file keeps its own for them (a preference missing from a file leaves the
+/// setting as it is).
 const MAC_ONLY: &[&str] = &[
     "theme",
     "theme_colors",
@@ -32,6 +33,7 @@ const MAC_ONLY: &[&str] = &[
     "auto_update",
     "notification_pictures",
     "space_next_unread",
+    "compose_in_window",
 ];
 
 /// What importing a backup does (`Engine::review_settings_backup`), by the file's
@@ -129,6 +131,8 @@ impl Engine {
             plan = backup.apply(settings);
             Ok(())
         })?;
+        // It may have changed how the accounts' inboxes are divided.
+        self.tell_all_sorting();
         Ok(BackupReview::of(plan, &backup))
     }
 }
@@ -148,6 +152,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     id: "m1".into(),
                     email: email.into(),
                     name: "Mac Name".into(),
@@ -166,6 +171,7 @@ mod tests {
                 AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     id: "m2".into(),
                     email: without.into(),
                     name: String::new(),
@@ -213,6 +219,7 @@ mod tests {
         let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let preferences = file["preferences"].as_object().unwrap();
         assert!(preferences.contains_key("undo_send"));
+        assert!(preferences.contains_key("attachments_above"));
         for key in MAC_ONLY {
             assert!(!preferences.contains_key(*key), "{key}");
         }

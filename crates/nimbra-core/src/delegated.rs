@@ -392,6 +392,18 @@ impl Provider for Delegated {
             .fold(self.own.writes(), |all, share| all + share.client.writes())
     }
 
+    fn sort_with(&self, contacts: &Arc<crate::contacts::Contacts>) {
+        self.own.sort_with(contacts);
+    }
+
+    fn sort_inbox(&self, on: bool) {
+        self.own.sort_inbox(on);
+    }
+
+    fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
+        self.own.choose_category(address, category);
+    }
+
     fn forget_rows(&self) {
         self.own.forget_rows();
         for share in &self.shares {
@@ -531,6 +543,10 @@ impl Provider for Delegated {
         self.own.fill_page()
     }
 
+    fn downloaded(&self) -> u64 {
+        self.own.downloaded()
+    }
+
     fn messages_page(
         &self,
         view: View,
@@ -666,20 +682,31 @@ impl Provider for Delegated {
     /// From the account's own address; a draft kept in a shared mailbox is deleted there
     /// once sent.
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
-        match self.route(id) {
-            Route::Own => self
-                .own
-                .send_draft(id, &*self.outgoing_for(None, outgoing)?),
-            _ => {
-                self.send_message(outgoing)?;
-                if let Err(error) = self.delete_draft(id)
-                    && !crate::mail::is_gone(&error)
-                {
-                    eprintln!("nimbra: a sent message's draft was left in a shared mailbox");
-                }
-                Ok(())
+        self.send_with_copy(Some(id), outgoing).map(|_| ())
+    }
+
+    fn retry_sent_copies(&self) -> Option<crate::mail::SentCopy> {
+        self.own.retry_sent_copies()
+    }
+
+    fn send_with_copy(
+        &self,
+        draft: Option<&str>,
+        outgoing: &Outgoing,
+    ) -> Result<crate::mail::SentCopy> {
+        let outgoing = self.outgoing_for(None, outgoing)?;
+        if let Some(id) = draft
+            && !matches!(self.route(id), Route::Own)
+        {
+            let copy = self.own.send_with_copy(None, &outgoing)?;
+            if let Err(error) = self.delete_draft(id)
+                && !crate::mail::is_gone(&error)
+            {
+                eprintln!("nimbra: a sent message's draft was left in a shared mailbox");
             }
+            return Ok(copy);
         }
+        self.own.send_with_copy(draft, &outgoing)
     }
 
     fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
@@ -703,9 +730,13 @@ impl Provider for Delegated {
     }
 
     fn send_saved_draft(&self, id: &str) -> Result<()> {
+        self.send_saved_with_copy(id).map(|_| ())
+    }
+
+    fn send_saved_with_copy(&self, id: &str) -> Result<crate::mail::SentCopy> {
         match self.route(id) {
-            Route::Own => self.own.send_saved_draft(id),
-            _ => self.send_draft(id, &Outgoing::from(&self.draft(id)?)),
+            Route::Own => self.own.send_saved_with_copy(id),
+            _ => self.send_with_copy(Some(id), &Outgoing::from(&self.draft(id)?)),
         }
     }
 
@@ -757,6 +788,17 @@ impl Provider for Delegated {
 
     fn folders_only(&self) -> bool {
         self.own.folders_only()
+    }
+    fn keeps_tags(&self) -> bool {
+        self.own.keeps_tags()
+    }
+    /// In the account's own mailbox.
+    fn create_tag(&self, name: &str) -> Result<Label> {
+        self.own.create_tag(name)
+    }
+
+    fn role_folders(&self) -> Vec<(crate::mail::Role, crate::mail::Label)> {
+        self.own.role_folders()
     }
 
     /// In the account's own mailbox.

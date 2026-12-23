@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nimbra_core::imap_mail::Credential;
+use nimbra_core::notifying::new_important_mail;
 use nimbra_core::settings::{AccountRef, Settings};
 use nimbra_core::store::Store;
 use nimbra_core::{
@@ -23,6 +24,9 @@ use nimbra_core::{
 use crate::error::{NimbraError, Result};
 use crate::secrets::{self, SecretStore};
 use crate::types::*;
+
+/// Why an account turned off is not opened (`connect`).
+pub(crate) const OFF: &str = "This account is turned off. Turn it on in Settings to use it.";
 
 /// The account store's record of `count_unread_elsewhere`'s last number.
 const UNREAD_ELSEWHERE: &str = "unread-elsewhere";
@@ -64,12 +68,17 @@ pub struct Engine {
     google: Option<gmail::Config>,
     microsoft: Option<microsoft::Config>,
     pub(crate) settings: Mutex<Settings>,
-    open: Mutex<HashMap<String, Arc<Open>>>,
+    /// The app shows each account's inbox categories (`EngineConfig::inbox_categories`).
+    pub(crate) categories_on: bool,
+    pub(crate) open: Mutex<HashMap<String, Arc<Open>>>,
     pending: Mutex<HashMap<String, Pending>>,
     /// Numbers the messages handed to `queue_send` (the core's "composer").
     pub(crate) sends: Mutex<u64>,
     /// Messages that wait for the connection, by account: sent by `catch_up`.
     pub(crate) waiting: Mutex<HashMap<String, Vec<Arc<sending::Job>>>>,
+    /// The messages handed out to send (`queue_send`, `unsent`), while the app holds them:
+    /// one still held or out keeps its account from being turned off.
+    pub(crate) in_flight: Mutex<Vec<std::sync::Weak<sending::Job>>>,
     /// Each account's catch-ups that stopped while its server answered (`outbox::Stuck`).
     pub(crate) stuck: Mutex<HashMap<String, nimbra_core::outbox::Stuck>>,
     /// Brand logos, kept once for every account (`Store::open_shared`), opened on first use.
@@ -113,10 +122,12 @@ impl Engine {
             google,
             microsoft,
             settings: Mutex::new(settings),
+            categories_on: config.inbox_categories,
             open: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             sends: Mutex::new(0),
             waiting: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(Vec::new()),
             stuck: Mutex::new(HashMap::new()),
             brands: Mutex::new(None),
             avatars: Mutex::new(None),
@@ -427,6 +438,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: account,
@@ -521,6 +533,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,
@@ -575,6 +588,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,
@@ -591,16 +605,26 @@ impl Engine {
     /// Finds where an address's JMAP session is: Fastmail's for its own domains and for a
     /// domain whose mail Fastmail runs (its MX records), else the first place a server
     /// answers (asked without any token or password): where the domain's `_jmap._tcp` SRV
-    /// record points (where the app's DNS resolver answers SRV), the domain's own
-    /// `.well-known/jmap`, then `mail.{domain}`'s. `None` when there is none to be found:
-    /// then IMAP is the way in (`discover_servers`). Network (MX and SRV lookups and up to
-    /// three HTTPS requests; none for Fastmail's own domains).
+    /// record points within the address's own organisation (where the app's DNS resolver
+    /// answers SRV), the domain's own `.well-known/jmap`, `mail.{domain}`'s, and last an SRV
+    /// target of another organisation. A provider whose servers are known
+    /// (`known_servers`: iCloud, Yahoo) is `None` without a lookup. A session of another
+    /// organisation has `foreign_host`: show it and get the user's agreement before
+    /// `add_jmap_account` or `add_jmap_password_account` sends anything there. `None` when
+    /// there is none to be found: then IMAP is the way in (`discover_servers`). Network (MX
+    /// and SRV lookups, then an HTTPS request to each place in turn; none for Fastmail's
+    /// own domains and the known providers).
     pub fn discover_jmap(&self, email: String) -> Result<Option<JmapDiscovery>> {
         Ok(jmap::discover(&email)?.map(JmapDiscovery::from))
     }
 
     /// Adds a JMAP account (Fastmail's, say) with an API token, at `session_url` (as
-    /// `discover_jmap` found it, or typed in: HTTPS only). Checks first that the token opens
+    /// `discover_jmap` found it, or typed in: HTTPS only). The token goes to that server: when
+    /// it is of another organisation than the address (`JmapDiscovery::foreign_host`, or
+    /// `jmap_foreign_host` for a typed URL), the app shows its name and gets the user's
+    /// agreement first. A `.well-known/jmap` URL that redirects to another organisation is
+    /// `invalid` with nothing sent, and after signing in only redirects within the same
+    /// origin are followed. Checks first that the token opens
     /// the session, may read and send mail, and sends as `email`; a refused token is
     /// `invalid` with what to do, and nothing is kept. The token is kept in the Keychain,
     /// never in the settings. An existing Fastmail account added over IMAP stays as it is.
@@ -625,9 +649,11 @@ impl Engine {
 
     /// Adds a JMAP account that signs in with its password (Stalwart's, and most servers'
     /// other than Fastmail; an app password works too), at `session_url` as
-    /// `discover_jmap` found it. `login` is the user name; when `None` the address signs in,
-    /// and a password refused that looks like an API token is tried as one (Stalwart's API
-    /// keys), so one field takes either. Checks
+    /// `discover_jmap` found it. The password goes to that server: as for `add_jmap_account`,
+    /// one of another organisation (`JmapDiscovery::foreign_host`, `jmap_foreign_host`) is
+    /// shown to the user and agreed to first. `login` is the user name; when `None` the
+    /// address signs in, and a password refused that looks like an API token is tried as
+    /// one (Stalwart's API keys), so one field takes either. Checks
     /// it as `add_jmap_account` does; a refused password is `invalid` with what to do, and
     /// nothing is kept. The password is kept in the Keychain, never in the settings.
     /// Network (the session and two requests), then Keychain and disk.
@@ -836,6 +862,16 @@ impl Engine {
         Ok(self.connect(&account_id)?.client.folders_only())
     }
 
+    /// Whether the account keeps tags beside its folders (an IMAP server that keeps its own
+    /// keywords; never Gmail, Proton Mail Bridge or an account that `folders_only`): its
+    /// `labels` then include tags (`Label::tag`), added and removed with `relabel` and the
+    /// like without moving anything, and made with `create_tag`. Offer them as labels and
+    /// its folders in Move to. Opens the account; no network of its own (`false` until its
+    /// inbox was first opened).
+    pub fn keeps_tags(&self, account_id: String) -> Result<bool> {
+        Ok(self.connect(&account_id)?.client.keeps_tags())
+    }
+
     /// Unread and total threads for these labels ("INBOX", "STARRED", label ids). Network.
     ///
     /// For a Gmail account, Gmail counts each label over all mail, as the Mac shows it:
@@ -843,6 +879,12 @@ impl Engine {
     /// `CATEGORY_PROMOTIONS`, `CATEGORY_SOCIAL`) counts its threads archived out of the
     /// inbox too, so a category's unread number can be more than its list in the inbox
     /// shows. "INBOX" counts only the inbox.
+    ///
+    /// An account sorted on this device counts the same labels, over its inbox. A category
+    /// that is several labels' is their sum: Notifications `CATEGORY_UPDATES`,
+    /// `CATEGORY_FORUMS` and `CATEGORY_SOCIAL`; `Priority` `CATEGORY_PERSONAL` and
+    /// `CATEGORY_UPDATES`; `Other` `CATEGORY_FORUMS`, `CATEGORY_PROMOTIONS` and
+    /// `CATEGORY_SOCIAL`.
     pub fn counts(&self, account_id: String, label_ids: Vec<String>) -> Result<Vec<LabelCount>> {
         let open = self.connect(&account_id)?;
         let counts = open.client.counts(&label_ids);
@@ -882,22 +924,28 @@ impl Engine {
             open.client
                 .threads_page(mail::View::Search, Some(query), limit, page.as_deref())?;
         Ok(ThreadPage {
-            threads: threads.iter().map(ThreadRow::from).collect(),
+            threads: self.shown_rows(
+                Some(&account_id),
+                mail::View::Search,
+                threads.iter().map(ThreadRow::from).collect(),
+            ),
             next_page,
         })
     }
 
-    /// One thread's row, fresh. Network.
+    /// One thread's row, fresh; for a message's row id (`messages_page`), that message's
+    /// row. Network.
     pub fn thread_summary(&self, account_id: String, thread_id: String) -> Result<ThreadRow> {
         let open = self.connect(&account_id)?;
-        Ok((&open.client.summary(&thread_id, false)?).into())
+        Ok((&mail::row_of(&*open.client, &thread_id, false)?).into())
     }
 
     /// Several threads' rows, fresh, in the order given: each its row, or `None` when the
     /// thread is gone from the account. For what a notification is about, to tell whether
     /// it was read or left the inbox elsewhere when the inbox kept does not list it (it
     /// keeps only its newest threads). Gmail asks in batches of 50; other accounts, one
-    /// thread at a time. Network.
+    /// thread at a time. A message's row id (`messages_page`) gives that message's row.
+    /// Network.
     pub fn thread_summaries(
         &self,
         account_id: String,
@@ -907,7 +955,7 @@ impl Engine {
             return Ok(Vec::new());
         }
         let open = self.connect(&account_id)?;
-        let rows = open.client.summaries(&thread_ids, false)?;
+        let rows = mail::rows_of(&*open.client, &thread_ids, false)?;
         Ok(rows
             .iter()
             .map(|row| row.as_ref().map(ThreadRow::from))
@@ -922,7 +970,10 @@ impl Engine {
     /// the inbox's while they notify about all folders (`new_unread_elsewhere`). On the
     /// first look (no cursor) the account is swept: the Blocked label's newest senders are
     /// learnt, and blocked mail left in the inbox meanwhile (also mail that arrived already
-    /// read) is put away. Network.
+    /// read) is put away. `SyncResult::notify` is false for an account muted on its own
+    /// (`mute_account`) or in a muted Space, and for one turned off. For an account that
+    /// notifies only about important mail (`set_important_only`), only that is named and
+    /// counted. Network.
     pub fn check_for_changes(
         &self,
         account_id: String,
@@ -930,9 +981,13 @@ impl Engine {
     ) -> Result<SyncResult> {
         let open = self.connect(&account_id)?;
         let preferences = self.preferences();
-        let notify = preferences.notifications
-            && !crate::spaces::space_muted(&locked(&self.settings), &account_id);
+        // As the Mac: silent for a muted account or Space, and for one turned off.
+        let notify = {
+            let settings = locked(&self.settings);
+            settings.notifies_account(&account_id) && !settings.is_off(&account_id)
+        };
         let notify_filed = notify && preferences.notify_all_folders;
+        let only = self.notifies_only(&account_id);
         let screen_filed = notify_filed || (preferences.badge && preferences.badge_all_folders);
         let fresh = |expired: bool| -> Result<SyncResult> {
             let (_, latest) = open.client.profile()?;
@@ -967,16 +1022,12 @@ impl Engine {
                 };
                 let news = if notify_filed {
                     let all = inbox.iter().chain(&filed).cloned().collect();
-                    nimbra_core::notifying::new_mail(&*open.client, Some(&open.store), all)
+                    new_important_mail(&*open.client, Some(&open.store), all, only)
                 } else {
                     if !filed.is_empty() {
                         blocking::screen(&*open.client, &open.store, filed);
                     }
-                    nimbra_core::notifying::new_mail(
-                        &*open.client,
-                        Some(&open.store),
-                        inbox.clone(),
-                    )
+                    new_important_mail(&*open.client, Some(&open.store), inbox.clone(), only)
                 };
                 let (new_unread_inbox, new_unread_elsewhere) =
                     news.fresh.into_iter().partition(|t| inbox.contains(t));
@@ -999,8 +1050,9 @@ impl Engine {
     /// The app icon's number: unread threads in every account's inbox, as last counted
     /// (each account once), and while Preferences count all folders
     /// (`badge_all_folders`) each account's unread in its own folders and labels as
-    /// `count_unread_elsewhere` last counted it; 0 when the badge is off. Every Space's
-    /// accounts count but a muted Space's. Disk.
+    /// `count_unread_elsewhere` last counted it; 0 when the badge is off. As on the Mac,
+    /// accounts turned off or muted (`mute_account`) do not count, nor those of a Space
+    /// muted or kept off the badge (`hide_space_from_badge`). Disk.
     pub fn badge_count(&self) -> Result<u32> {
         let preferences = self.preferences();
         if !preferences.badge {
@@ -1011,7 +1063,7 @@ impl Engine {
         let accounts = {
             let settings = locked(&self.settings);
             let mut accounts = accounts_of(&settings);
-            accounts.retain(|a| !crate::spaces::space_muted(&settings, &a.id));
+            accounts.retain(|a| crate::account_settings::badges(&settings, &a.id));
             accounts
         };
         for account in accounts {
@@ -1086,7 +1138,12 @@ impl Engine {
     ) -> Result<ActionOutcome> {
         let open = self.connect(&account_id)?;
         match open.client.change(&thread_id, action.change()) {
-            Ok(()) => Ok(ActionOutcome::Done),
+            Ok(()) => {
+                if action.changes_counts() {
+                    Self::recount_inbox(&open);
+                }
+                Ok(ActionOutcome::Done)
+            }
             // Offline, or the server too busy for it now: it waits, as on the Mac.
             Err(error) if mail::retry_later(&error) => {
                 nimbra_core::outbox::queue(&open.store, &thread_id, action.change())?;
@@ -1110,7 +1167,7 @@ impl Engine {
         let change = action.change();
         let results = open.client.change_many(&thread_ids, change);
         let mut waiting = Vec::new();
-        let outcomes = thread_ids
+        let outcomes: Vec<ThreadOutcome> = thread_ids
             .iter()
             .zip(results)
             .map(|(id, result)| match result {
@@ -1128,6 +1185,9 @@ impl Engine {
         if !waiting.is_empty() {
             nimbra_core::outbox::queue_all(&open.store, waiting)?;
         }
+        if action.changes_counts() && outcomes.contains(&ThreadOutcome::Done) {
+            Self::recount_inbox(&open);
+        }
         Ok(outcomes)
     }
 
@@ -1142,7 +1202,7 @@ impl Engine {
         let open = self.connect(&account_id)?;
         let add: Vec<&str> = add.iter().map(String::as_str).collect();
         let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
-        Ok(open
+        let outcomes: Vec<ThreadOutcome> = open
             .client
             .relabel_many(&thread_ids, &add, &remove)
             .into_iter()
@@ -1152,7 +1212,11 @@ impl Engine {
                     reason: NimbraError::from(error).to_string(),
                 },
             })
-            .collect())
+            .collect();
+        if Self::moves_inbox(&add, &remove) && outcomes.contains(&ThreadOutcome::Done) {
+            Self::recount_inbox(&open);
+        }
+        Ok(outcomes)
     }
 
     /// Adds and removes labels in one change (a move: add the label, remove "INBOX").
@@ -1168,6 +1232,9 @@ impl Engine {
         let add: Vec<&str> = add.iter().map(String::as_str).collect();
         let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
         open.client.relabel(&thread_id, &add, &remove)?;
+        if Self::moves_inbox(&add, &remove) {
+            Self::recount_inbox(&open);
+        }
         Ok(())
     }
 
@@ -1181,12 +1248,41 @@ impl Engine {
         }
         let open = self.connect(&account_id)?;
         let meta: listing::Meta = open.store.load(listing::META).unwrap_or_default();
-        if let Some(existing) = listing::label_named(&meta.labels, name) {
+        // A tag by that name is another thing (`create_tag`): a folder is made beside it.
+        let folders: Vec<_> = meta
+            .labels
+            .iter()
+            .filter(|l| !l.is_tag())
+            .cloned()
+            .collect();
+        if let Some(existing) = listing::label_named(&folders, name) {
             return Ok(self.label_out(&account_id, existing.clone()));
         }
         let label = open.client.create_label(name)?;
         let made = label.clone();
         Self::keep_labels(&open, move |kept| kept.push(made))?;
+        Ok(self.label_out(&account_id, label))
+    }
+
+    /// A new tag (`Label::tag`), unless the account already has one that is the same tag
+    /// on the server (a name that differs only in the case of its letters, as the engine
+    /// tells them apart): then that one. Only on an account that `keeps_tags`; an error
+    /// elsewhere. Nothing reaches the server until a thread gets it (`relabel`). Disk.
+    pub fn create_tag(&self, account_id: String, name: String) -> Result<Label> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(NimbraError::invalid("A tag needs a name."));
+        }
+        let open = self.connect(&account_id)?;
+        // The engine knows when two names are one tag (its id is its keyword's): the same
+        // tag comes back with the id it has.
+        let label = open.client.create_tag(name)?;
+        let made = label.clone();
+        Self::keep_labels(&open, move |kept| {
+            if !kept.iter().any(|l| l.id == made.id) {
+                kept.push(made);
+            }
+        })?;
         Ok(self.label_out(&account_id, label))
     }
 
@@ -1204,7 +1300,7 @@ impl Engine {
             Ok(mut labels) => {
                 listing::sort_labels(&mut labels);
                 if let Some(old) = before.labels.iter().find(|l| l.id == label_id) {
-                    self.move_label_colors(&account_id, &before.labels, &labels, &old.name, &name)?;
+                    self.move_label_colors(&account_id, &before.labels, &labels, old, &name)?;
                 }
                 Self::keep_labels(&open, |kept| *kept = labels)
             }
@@ -1228,6 +1324,7 @@ impl Engine {
     pub fn delete_thread(&self, account_id: String, thread_id: String) -> Result<()> {
         let open = self.connect(&account_id)?;
         open.client.delete_thread(&thread_id)?;
+        Self::recount_inbox(&open);
         Ok(())
     }
 
@@ -1251,7 +1348,9 @@ impl Engine {
 
     /// Puts a thread away until `until_ms`, kept with its account as the macOS app keeps it:
     /// out of the inbox now, back unread when the time comes (`wake_due`).
-    /// `only_if_no_reply` makes it a reminder. Network (disk when it is already out).
+    /// `only_if_no_reply` makes it a reminder. A message's row id (`messages_page`) puts its
+    /// whole conversation away, as on the Mac: Snoozed lists conversations, and all of its
+    /// rows leave the inbox. Network (disk when it is already out).
     pub fn snooze(
         &self,
         account_id: String,
@@ -1260,6 +1359,7 @@ impl Engine {
         only_if_no_reply: bool,
     ) -> Result<()> {
         let open = self.connect(&account_id)?;
+        let thread_id = mail::thread_of_row(&thread_id).to_string();
         let row = match listing::find_kept(&open.store, &thread_id) {
             Some(row) => row,
             None => listing::Row::from_summary(open.client.summary(&thread_id, false)?),
@@ -1271,6 +1371,7 @@ impl Engine {
             })?;
         if row.labels.iter().any(|label| label == "INBOX") {
             open.client.change(&thread_id, mail::Change::Archive)?;
+            Self::recount_inbox(&open);
         }
         Ok(())
     }
@@ -1283,9 +1384,11 @@ impl Engine {
         Ok(list.iter().map(SnoozedThread::from).collect())
     }
 
-    /// Cancels a snooze (Undo): out of the list, and the thread back in the inbox. Network.
+    /// Cancels a snooze (Undo): out of the list, and the thread back in the inbox. Takes a
+    /// message's row id as `snooze` does. Network.
     pub fn unsnooze(&self, account_id: String, thread_id: String) -> Result<()> {
         let open = self.connect(&account_id)?;
+        let thread_id = mail::thread_of_row(&thread_id).to_string();
         let mut had = false;
         open.store
             .update(snooze::LIST, |list: &mut Vec<snooze::Snooze>| {
@@ -1294,6 +1397,7 @@ impl Engine {
             })?;
         if had {
             open.client.change(&thread_id, mail::Change::Unarchive)?;
+            Self::recount_inbox(&open);
         }
         Ok(())
     }
@@ -1317,6 +1421,7 @@ impl Engine {
                 snooze::wake_kept(&open.store, &*theirs.client, &item),
                 Ok(true)
             ) {
+                Self::recount_inbox(&theirs);
                 back.push(SnoozedThread::from(&item));
             }
         }
@@ -1325,8 +1430,8 @@ impl Engine {
 
     /// Blocks a sender, as the Mac does: on the account's list from now on, their threads
     /// in the inbox put away in the Blocked label (made when there is none), and
-    /// `thread_id` (theirs, open in `from`) moved there as Move to does. Their mail never
-    /// notifies. Network.
+    /// `thread_id` (theirs, open in `from`) moved there as Move to does (for a message's row
+    /// id, that message). Their mail never notifies. Network.
     pub fn block_sender(
         &self,
         account_id: String,
@@ -1349,8 +1454,9 @@ impl Engine {
     /// Unblocks a sender: off the list, never learnt again from their mail still in the
     /// Blocked label, and `thread_id` (theirs) out of the Blocked label and back in the
     /// inbox. Their other threads stay in the label. The list is saved once the thread has
-    /// moved: offline, it fails and the sender stays blocked. Network (disk without a
-    /// thread).
+    /// moved: offline, it fails and the sender stays blocked. For a message's row id its
+    /// whole conversation moves: one message of it left in the label would keep all of it
+    /// hidden. Network (disk without a thread).
     pub fn unblock_sender(
         &self,
         account_id: String,
@@ -1358,7 +1464,8 @@ impl Engine {
         thread_id: Option<String>,
     ) -> Result<()> {
         let open = self.connect(&account_id)?;
-        blocking::unblock(&*open.client, &open.store, &address, thread_id.as_deref())?;
+        let thread = thread_id.as_deref().map(mail::thread_of_row);
+        blocking::unblock(&*open.client, &open.store, &address, thread)?;
         Ok(())
     }
 
@@ -1369,7 +1476,8 @@ impl Engine {
     /// again from their mail still in the label. Otherwise the thread would stay hidden from
     /// the inbox and the next sweep would put it back. Offline, a plain move waits as
     /// `apply` does; one out of the Blocked label fails as offline and leaves the block list
-    /// as it was. Network.
+    /// as it was. A message's row id moves that message alone, but out of the Blocked label
+    /// its whole conversation, as `unblock_sender`. Network.
     pub fn move_to_inbox(
         &self,
         account_id: String,
@@ -1379,10 +1487,12 @@ impl Engine {
         let (view, label) = from.view();
         let change = listing::to_inbox(view);
         let open = self.connect(&account_id)?;
-        let Some(blocked) = blocking::label_to_leave(&open.store, view, label, &thread_id) else {
+        let thread = mail::thread_of_row(&thread_id);
+        let Some(blocked) = blocking::label_to_leave(&open.store, view, label, thread) else {
             return self.apply(account_id, thread_id, ThreadAction::from_change(change));
         };
-        blocking::release(&*open.client, &open.store, &thread_id, change, &blocked)?;
+        blocking::release(&*open.client, &open.store, thread, change, &blocked)?;
+        Self::recount_inbox(&open);
         Ok(ActionOutcome::Done)
     }
 
@@ -1405,6 +1515,9 @@ impl Engine {
         };
         open.client
             .relabel(&thread_id, &[label_id.as_str()], leaves)?;
+        if !leaves.is_empty() {
+            Self::recount_inbox(&open);
+        }
         Ok(())
     }
 
@@ -1416,10 +1529,11 @@ impl Engine {
 
     // -------------------------------------------------------------- drafts and sending
 
-    /// The draft in a thread (Drafts lists threads). Network.
+    /// The draft in a thread (Drafts lists threads), or in a message row's thread. Network.
     pub fn draft_for_thread(&self, account_id: String, thread_id: String) -> Result<DraftMessage> {
         let open = self.connect(&account_id)?;
-        Ok(open.client.draft_for_thread(&thread_id)?.into())
+        let thread = mail::thread_of_row(&thread_id);
+        Ok(open.client.draft_for_thread(thread)?.into())
     }
 
     /// A draft by its id, which stays the same across saves (its thread may not: see
@@ -1808,7 +1922,8 @@ impl Engine {
     /// out. Disk (and the Keychain for a store not opened yet).
     pub fn clear_kept_mail(&self) {
         for account in self.accounts() {
-            if let Ok(open) = self.connect(&account.id) {
+            // Those turned off too: what they keep is mail on this device as well.
+            if let Ok(open) = self.connect_even_off(&account.id) {
                 Self::clear_kept(&open);
             }
         }
@@ -1850,7 +1965,7 @@ impl Engine {
     /// `storage` again after for the space freed. A signed-out account fails with
     /// `SignedOut`. Disk.
     pub fn clear_account_mail(&self, account_id: String) -> Result<()> {
-        let open = self.connect(&account_id)?;
+        let open = self.connect_even_off(&account_id)?;
         Self::clear_kept(&open);
         Ok(())
     }
@@ -1916,7 +2031,9 @@ fn check_password(servers: &servers::Servers, password: &str) -> Result<()> {
 /// offer when its certificate is for other names, as the Mac's `certificate_fix` finds
 /// it: the first of `tls::names_to_try` whose server answers with its certificate checked
 /// (TLS from the start), or whose name is found (STARTTLS, which needs the protocol to
-/// reach). No password goes there. Network (for that error only).
+/// reach). Only a name of the same organisation as the server or the address
+/// (`tls::same_organisation`): anyone on the way can answer with a certificate for a name
+/// of their own, and the apps sign in to the name offered at one tap. No password goes there. Network (for that error only).
 fn certificate_name(
     servers: &servers::Servers,
     error: anyhow::Error,
@@ -1935,6 +2052,7 @@ fn certificate_name(
     };
     let suggested = nimbra_core::tls::names_to_try(names, host, kind)
         .into_iter()
+        .filter(|name| nimbra_core::tls::same_organisation(name, host, &servers.username))
         .find(|name| match server.security {
             servers::Security::Tls => nimbra_core::tls::connect(name, server.port).is_ok(),
             servers::Security::StartTls => (name.as_str(), server.port)
@@ -1986,6 +2104,14 @@ pub(crate) fn accounts_of(settings: &Settings) -> Vec<Account> {
             nickname: account.nickname.clone(),
             color: account.color.clone(),
             space: settings.space_of(&account.id).to_string(),
+            off: settings.is_off(&account.id),
+            muted: settings.muted_accounts.contains(&account.id),
+            always_bcc: settings.always_bcc_of(&account.id).to_vec(),
+            shared_mailboxes: account
+                .shared_mailboxes
+                .iter()
+                .map(|m| m.address.clone())
+                .collect(),
         })
         .collect()
 }
@@ -2080,6 +2206,31 @@ impl Engine {
             .any(|a| a.email.eq_ignore_ascii_case(email))
     }
 
+    /// After a change the server took that can change the inbox (read, Done, a move): the
+    /// inbox's unread and total as the server counts them now, kept for `badge_count` and
+    /// `cached_counts`, which otherwise hold the last listing's until the next refresh.
+    /// Only once the inbox was listed; a count that fails keeps the last one. Network (one
+    /// request), then disk.
+    pub(crate) fn recount_inbox(open: &Open) {
+        if open.store.load::<listing::Meta>(listing::META).is_none() {
+            return;
+        }
+        let Some(&inbox) = open.client.counts(&["INBOX".to_string()]).get("INBOX") else {
+            return;
+        };
+        // The action was made: a count that cannot be kept is caught up by the next listing.
+        let _ = open
+            .store
+            .update(listing::META, |meta: &mut listing::Meta| {
+                meta.counts.insert("INBOX".to_string(), inbox);
+            });
+    }
+
+    /// Whether a relabel takes threads into or out of the inbox.
+    fn moves_inbox(add: &[&str], remove: &[&str]) -> bool {
+        add.contains(&"INBOX") || remove.contains(&"INBOX")
+    }
+
     /// Changes the account's kept labels (sorted, as they are listed) as the server has
     /// them now. Disk.
     fn keep_labels(open: &Open, change: impl FnOnce(&mut Vec<mail::Label>)) -> Result<()> {
@@ -2104,17 +2255,22 @@ impl Engine {
         out
     }
 
-    /// The colours kept on this device for an account's labels follow a rename of `old`
-    /// to `new` to the ids they are listed under now (`after`): an IMAP folder's id is its
-    /// name, so it and every folder inside it has a new one. As the Mac does. Disk.
+    /// The colours kept on this device for an account's labels follow a rename of
+    /// `renamed_label` to `new` to the ids they are listed under now (`after`): an IMAP
+    /// folder's id is its name, so it and every folder inside it has a new one, and a tag's
+    /// is its keyword's. Only labels of its kind move (`Label::kind`). As the Mac does.
+    /// Disk.
     fn move_label_colors(
         &self,
         account_id: &str,
         before: &[mail::Label],
         after: &[mail::Label],
-        old: &str,
+        renamed_label: &mail::Label,
         new: &str,
     ) -> Result<()> {
+        // A folder's colour moves to folders, a tag's to the tag: an IMAP account may have
+        // a folder and a tag by one name, and only the one renamed moves.
+        let (old, kind) = (renamed_label.name.as_str(), renamed_label.kind);
         let renamed = |name: &str| -> Option<String> {
             if name == old {
                 Some(new.to_string())
@@ -2127,10 +2283,13 @@ impl Engine {
         self.change_settings(|settings| {
             let moved: Vec<(String, String, String)> = before
                 .iter()
+                .filter(|label| label.kind == kind)
                 .filter_map(|label| {
                     let color = settings.label_color(account_id, &label.id)?.to_string();
                     let name = renamed(&label.name)?;
-                    let to = after.iter().find(|l| l.name == name)?;
+                    let to = after
+                        .iter()
+                        .find(|l| l.name == name && l.kind == label.kind)?;
                     (to.id != label.id).then(|| (label.id.clone(), to.id.clone(), color))
                 })
                 .collect();
@@ -2169,6 +2328,7 @@ impl Engine {
         self.keep_account(AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,
@@ -2235,8 +2395,17 @@ impl Engine {
     }
 
     /// The account's connection and store, opened on first use with its sign-in from the
-    /// Keychain.
+    /// Keychain. An account turned off is refused (`invalid`): it is not checked, listed or
+    /// sent from until it is on again.
     pub(crate) fn connect(&self, account_id: &str) -> Result<Arc<Open>> {
+        if locked(&self.settings).is_off(account_id) {
+            return Err(NimbraError::invalid(OFF));
+        }
+        self.connect_even_off(account_id)
+    }
+
+    /// `connect`, also for an account turned off: only to clear what it keeps.
+    pub(crate) fn connect_even_off(&self, account_id: &str) -> Result<Arc<Open>> {
         if let Some(open) = locked(&self.open).get(account_id) {
             return Ok(open.clone());
         }
@@ -2271,7 +2440,12 @@ impl Engine {
         client.keep_rows_in(&store);
         // Another thread may have opened it meanwhile: theirs is kept.
         let open = Arc::new(Open { client, store });
-        Ok(locked(&self.open).entry(account.id).or_insert(open).clone())
+        let open = locked(&self.open)
+            .entry(account.id.clone())
+            .or_insert(open)
+            .clone();
+        self.tell_sorting(&account.id, &open);
+        Ok(open)
     }
 }
 
@@ -2294,6 +2468,7 @@ pub(crate) mod tests {
                         google_client_secret: None,
                         microsoft_client_id: None,
                         push: false,
+                        inbox_categories: true,
                     },
                     dir.join("data").to_string_lossy().into_owned(),
                     dir.join("cache").to_string_lossy().into_owned(),
@@ -2315,10 +2490,12 @@ pub(crate) mod tests {
             google: shared.google.clone(),
             microsoft: shared.microsoft.clone(),
             settings: Mutex::new(settings),
+            categories_on: false,
             open: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             sends: Mutex::new(0),
             waiting: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(Vec::new()),
             stuck: Mutex::new(HashMap::new()),
             brands: Mutex::new(None),
             avatars: Mutex::new(None),
@@ -2331,6 +2508,7 @@ pub(crate) mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.to_string(),
@@ -2359,6 +2537,8 @@ pub(crate) mod tests {
         let engine = engine();
         let mut preferences = engine.preferences();
         preferences.undo_send_seconds = 10;
+        assert!(!preferences.attachments_above, "under the text at first");
+        preferences.attachments_above = true;
         preferences.load_images = !preferences.load_images;
         engine.set_preferences(preferences.clone()).unwrap();
         assert_eq!(engine.preferences(), preferences);
@@ -2375,6 +2555,7 @@ pub(crate) mod tests {
             google_client_secret: None,
             microsoft_client_id: None,
             push: false,
+            inbox_categories: false,
         };
         assert!(Engine::new(config(), String::new(), "/tmp".into(), None).is_err());
         assert!(Engine::new(config(), "/elsewhere".into(), "/elsewhere/c".into(), None).is_err());
@@ -2441,6 +2622,7 @@ pub(crate) mod tests {
                 settings.accounts.push(AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: id.clone(),
@@ -2686,6 +2868,7 @@ pub(crate) mod tests {
             reply: None,
             from: None,
             reply_to: None,
+            protection: None,
         };
         // Undo before it leaves: nothing goes.
         let undone = engine
@@ -2743,6 +2926,133 @@ pub(crate) mod tests {
             engine.queue_send(id.clone(), empty, None),
             Err(NimbraError::Invalid { .. })
         ));
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
+    fn a_send_says_what_became_of_its_copy_in_sent_and_files_the_kept_ones_later() {
+        use std::sync::atomic::Ordering;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "copies@example.com");
+        let message = OutgoingMessage {
+            to: "ana@example.com".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Hello".into(),
+            body: "Hi Ana".into(),
+            html: None,
+            files: Vec::new(),
+            kept: Vec::new(),
+            reply: None,
+            from: None,
+            reply_to: None,
+            protection: None,
+        };
+        assert_eq!(engine.file_sent_copies(id.clone()).unwrap(), None);
+        // Filed by the provider.
+        let send = engine
+            .queue_send(id.clone(), message.clone(), None)
+            .unwrap();
+        assert_eq!(send.sent_copy(), None);
+        assert_eq!(send.deliver(), SendOutcome::Sent);
+        assert_eq!(send.sent_copy(), Some(SentCopy::ProviderManaged));
+        // Sent, its copy kept on the device until Sent takes it.
+        fake.sent_copy_missing.store(true, Ordering::SeqCst);
+        let send = engine
+            .queue_send(id.clone(), message.clone(), None)
+            .unwrap();
+        assert_eq!(send.deliver(), SendOutcome::Sent);
+        assert_eq!(send.sent_copy(), Some(SentCopy::SavedLocally));
+        // The same for one that waited for the connection.
+        fake.offline.store(true, Ordering::SeqCst);
+        let waiting = engine
+            .queue_send(id.clone(), message.clone(), None)
+            .unwrap();
+        assert_eq!(waiting.deliver(), SendOutcome::WaitingForConnection);
+        engine.wait_for_connection(waiting.clone());
+        fake.offline.store(false, Ordering::SeqCst);
+        let done = engine.catch_up(id.clone()).unwrap();
+        assert_eq!(done.sent, 1);
+        assert_eq!(done.sent_copy, Some(SentCopy::SavedLocally));
+        assert_eq!(fake.sent.lock().unwrap().len(), 3);
+        // Filing them sends nothing again.
+        assert_eq!(
+            engine.file_sent_copies(id.clone()).unwrap(),
+            Some(SentCopy::SavedLocally)
+        );
+        fake.sent_copy_missing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            engine.file_sent_copies(id.clone()).unwrap(),
+            Some(SentCopy::Confirmed)
+        );
+        assert_eq!(engine.file_sent_copies(id.clone()).unwrap(), None);
+        assert_eq!(fake.sent.lock().unwrap().len(), 3, "never sent again");
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
+    fn a_scheduled_send_whose_answer_never_came_is_reported_and_never_sent_again() {
+        use std::sync::atomic::Ordering;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "unsure@example.com");
+        let message = |subject: &str| OutgoingMessage {
+            to: "ana@example.com".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: subject.into(),
+            body: "Hi Ana".into(),
+            html: None,
+            files: Vec::new(),
+            kept: Vec::new(),
+            reply: None,
+            from: None,
+            reply_to: None,
+            protection: None,
+        };
+        let sent = engine
+            .schedule_send(id.clone(), message("Sent"), None, 1)
+            .unwrap();
+        let later = engine
+            .schedule_send(id.clone(), message("Later"), None, i64::MAX)
+            .unwrap();
+        assert_eq!(
+            engine.send_due_with_report(id.clone()).unwrap(),
+            [ScheduledReport {
+                draft_id: sent.draft_id,
+                subject: "Sent".into(),
+                outcome: ScheduledOutcome::Sent {
+                    sent_copy: SentCopy::ProviderManaged,
+                },
+            }]
+        );
+        // The server takes the next one, but its answer never comes.
+        fake.send_answer_lost.store(true, Ordering::SeqCst);
+        let unsure = engine
+            .schedule_send(id.clone(), message("Unsure"), None, 1)
+            .unwrap();
+        assert_eq!(
+            engine.send_due_with_report(id.clone()).unwrap(),
+            [ScheduledReport {
+                draft_id: unsure.draft_id.clone(),
+                subject: "Unsure".into(),
+                outcome: ScheduledOutcome::Unknown,
+            }]
+        );
+        assert_eq!(fake.sent.lock().unwrap().len(), 2);
+        // Off the list, never tried again; the one not due stays.
+        let left = engine.scheduled_sends(id.clone()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].draft_id, later.draft_id);
+        fake.send_answer_lost.store(false, Ordering::SeqCst);
+        assert!(engine.send_due_with_report(id.clone()).unwrap().is_empty());
+        assert_eq!(fake.sent.lock().unwrap().len(), 2, "sent once, not twice");
+        // `send_due` leaves out what it cannot say was sent.
+        fake.send_answer_lost.store(true, Ordering::SeqCst);
+        engine
+            .schedule_send(id.clone(), message("Unsure too"), None, 1)
+            .unwrap();
+        assert!(engine.send_due(id.clone()).unwrap().is_empty());
+        assert_eq!(engine.scheduled_sends(id.clone()).unwrap().len(), 1);
         engine.remove_account(id).unwrap();
     }
 
@@ -2879,6 +3189,7 @@ pub(crate) mod tests {
                 address: address.into(),
             }),
             reply_to: None,
+            protection: None,
         };
         let sent = engine.outgoing(&id, &message(Some("team@example.com")));
         assert_eq!(sent.reply_to.unwrap().address, "desk@example.com");
@@ -3021,6 +3332,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tags_are_made_once_by_name_beside_folders_where_the_account_keeps_them() {
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "tags@example.com");
+        assert!(!engine.keeps_tags(id.clone()).unwrap());
+        assert!(engine.create_tag(id.clone(), "Later".into()).is_err());
+        fake.keeps_tags
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(engine.keeps_tags(id.clone()).unwrap());
+        let tag = engine.create_tag(id.clone(), "Work".into()).unwrap();
+        assert!(tag.tag);
+        assert_eq!(
+            tag.id, "k776f726b",
+            "an IMAP account's id: k and the keyword in hex"
+        );
+        let again = engine.create_tag(id.clone(), " work ".into()).unwrap();
+        assert_eq!(tag, again, "a tag by that name is that tag");
+        assert_eq!(*locked(&fake.tags_asked), ["Later", "Work", "work"]);
+        assert!(matches!(
+            engine.create_tag(id.clone(), "  ".into()),
+            Err(NimbraError::Invalid { .. })
+        ));
+        // A folder by the same name is another thing: made beside the tag.
+        let folder = engine.create_label(id.clone(), "Work".into()).unwrap();
+        assert!(!folder.tag);
+        assert_ne!(folder.id, tag.id);
+        // Listed: folders, then tags.
+        let listed: Vec<(String, bool)> = engine
+            .labels(id.clone())
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.name, l.tag))
+            .collect();
+        assert_eq!(
+            listed,
+            [("Work".to_string(), false), ("Work".to_string(), true)]
+        );
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
+    fn a_label_says_whether_it_is_a_tag() {
+        let tag = Label::from(mail::Label::tag("k776f726b", "work"));
+        assert!(tag.tag);
+        let folder = Label::from(mail::Label::new("f576f726b", "Work"));
+        assert!(!folder.tag);
+    }
+
+    #[test]
     fn a_watch_wakes_on_a_change_and_stops_when_cancelled() {
         let engine = engine();
         let (id, fake) = fake_account(&engine, "watch@example.com");
@@ -3078,6 +3437,7 @@ pub(crate) mod tests {
                 settings.accounts.push(AccountRef {
                     space: None,
                     shared_mailboxes: Vec::new(),
+                    mailboxes: Default::default(),
                     nickname: String::new(),
                     color: None,
                     id: id.clone(),
@@ -3125,6 +3485,7 @@ pub(crate) mod tests {
         let account = |id: String| AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id,
@@ -3773,6 +4134,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn many_folders_never_hide_the_tags() {
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "many@example.com");
+        for i in 0..listing::LABELS_SHOWN + 5 {
+            locked(&fake.labels).push(mail::Label::new(format!("F{i:02}"), format!("F{i:02}")));
+        }
+        locked(&fake.labels).push(mail::Label::tag("k6c61746572", "later"));
+        engine.labels(id.clone()).unwrap();
+        let listed: Vec<Mailbox> = engine
+            .mailboxes(id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.section == MailboxSection::Labels)
+            .map(|e| e.mailbox)
+            .collect();
+        assert_eq!(listed.len(), listing::LABELS_SHOWN + 1);
+        assert_eq!(
+            listed.last(),
+            Some(&Mailbox::Label {
+                id: "k6c61746572".into()
+            })
+        );
+    }
+
+    /// A tag renamed beside a folder of the same name: the tag's colour goes to the tag,
+    /// the folder keeps its own.
+    #[test]
+    fn a_renamed_tag_takes_its_own_colour_not_a_folders() {
+        let engine = engine();
+        let id = fake_imap_account(&engine, "tagcolour@example.com");
+        let before = [
+            mail::Label::new("fA", "Work"),
+            mail::Label::new("fB", "Job"),
+            mail::Label::tag("kA", "Work"),
+        ];
+        let after = [
+            mail::Label::new("fA", "Work"),
+            mail::Label::new("fB", "Job"),
+            mail::Label::tag("kB", "Job"),
+        ];
+        engine
+            .change_settings(|settings| {
+                settings.set_label_color(&id, "fA", Some("#fb4c2f"));
+                settings.set_label_color(&id, "fB", Some("#999999"));
+                settings.set_label_color(&id, "kA", Some("#4a86e8"));
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .move_label_colors(&id, &before, &after, &before[2], "Job")
+            .unwrap();
+        let settings = locked(&engine.settings);
+        assert_eq!(settings.label_color(&id, "kB"), Some("#4a86e8"));
+        assert_eq!(settings.label_color(&id, "kA"), None);
+        assert_eq!(settings.label_color(&id, "fB"), Some("#999999"));
+    }
+
+    #[test]
     fn a_renamed_folder_keeps_its_colour_and_so_do_those_inside_it() {
         let engine = engine();
         let id = fake_imap_account(&engine, "renamed@example.com");
@@ -3795,7 +4214,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         engine
-            .move_label_colors(&id, &before, &after, "Finance", "Money")
+            .move_label_colors(&id, &before, &after, &before[0], "Money")
             .unwrap();
         let settings = locked(&engine.settings);
         assert_eq!(settings.label_color(&id, "Money"), Some("#fb4c2f"));
@@ -3818,6 +4237,86 @@ pub(crate) mod tests {
         assert_eq!(left, ["s1", "i1"]);
         assert_eq!(engine.empty_bin(id.clone(), MessageBin::Trash).unwrap(), 0);
         assert_eq!(engine.empty_bin(id, MessageBin::Spam).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_change_the_server_took_recounts_the_inbox_for_the_badge() {
+        use nimbra_core::testing::Fake;
+        use std::sync::atomic::Ordering;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "badge@example.com");
+        for (thread, at) in [("r1", 1), ("r2", 2), ("r3", 3)] {
+            fake.add(Fake::thread(thread, &["INBOX", "UNREAD"], at));
+        }
+        let inbox = |engine: &Engine| {
+            engine
+                .cached_counts(id.clone())
+                .unwrap()
+                .into_iter()
+                .find(|c| c.label_id == "INBOX")
+                .map(|c| (c.unread, c.total))
+        };
+        // Not listed yet: nothing is asked for or kept.
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::Star)
+            .unwrap();
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::Unstar)
+            .unwrap();
+        engine.refresh_mailbox(id.clone(), Mailbox::Inbox).unwrap();
+        assert_eq!(inbox(&engine), Some((3, 3)));
+
+        let asked = fake.counts_asked.load(Ordering::SeqCst);
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::Star)
+            .unwrap();
+        assert_eq!(
+            fake.counts_asked.load(Ordering::SeqCst),
+            asked,
+            "a star counts nothing"
+        );
+        engine
+            .apply(id.clone(), "r1".into(), ThreadAction::MarkRead)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((2, 3)));
+        engine
+            .apply(id.clone(), "r2".into(), ThreadAction::Done)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        engine
+            .apply_many(id.clone(), vec!["r3".into()], ThreadAction::Done)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((0, 1)));
+        engine
+            .relabel(id.clone(), "r2".into(), vec!["INBOX".into()], vec![])
+            .unwrap();
+        // Back in the inbox, still unread.
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        engine
+            .snooze(id.clone(), "r2".into(), i64::MAX, false)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((0, 1)));
+        engine.unsnooze(id.clone(), "r2".into()).unwrap();
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        engine
+            .move_to_label(id.clone(), "r2".into(), "L1".into(), Mailbox::Inbox)
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((0, 1)));
+        engine
+            .move_to_inbox(id.clone(), "r2".into(), Mailbox::Label { id: "L1".into() })
+            .unwrap();
+        assert_eq!(inbox(&engine), Some((1, 2)));
+
+        // Made offline: recounted once it goes out.
+        fake.offline.store(true, Ordering::SeqCst);
+        let outcome = engine
+            .apply(id.clone(), "r1".into(), ThreadAction::MarkUnread)
+            .unwrap();
+        assert_eq!(outcome, ActionOutcome::Queued);
+        assert_eq!(inbox(&engine), Some((1, 2)));
+        fake.offline.store(false, Ordering::SeqCst);
+        assert_eq!(engine.catch_up(id.clone()).unwrap().changes, 1);
+        assert_eq!(inbox(&engine), Some((2, 2)));
     }
 
     #[test]
@@ -3910,6 +4409,7 @@ pub(crate) mod tests {
                     reply: None,
                     from: None,
                     reply_to: None,
+                    protection: None,
                 },
             )
             .unwrap();
@@ -3981,6 +4481,16 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // One of someone else's that is found (`localhost` stands in for it) is named, but
+        // never offered: at one tap it would get the password.
+        let foreign = anyhow::Error::new(nimbra_core::tls::CertificateProblem::OtherName {
+            host: "mail.alias.example".into(),
+            names: vec!["localhost".into()],
+        });
+        assert!(matches!(
+            certificate_name(&servers, foreign, true),
+            NimbraError::CertificateName { names, suggested: None, .. } if names == ["localhost"]
+        ));
         let error = certificate_name(&servers, problem(), true);
         assert!(error.to_string().contains("*.hosting.invalid"), "{error}");
         // Anything else is as it was.

@@ -1,0 +1,27 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Inline signed note
+Date: Tue, 22 Dec 2026 12:00:00 +0100
+Message-ID: <inline-signed-0009@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Hi Bob,
+
+This message is signed inline, the old way. Nothing else to it.
+
+Alice
+- --
+Alice Example, release team
+
+-----BEGIN PGP SIGNATURE-----
+
+iIgEARYKADAWIQT7gpB2btOyROUVJE741/WdezAkmQUCaypILhIcYWxpY2VAZXhh
+bXBsZS5vcmcACgkQ+Nf1nXswJJkIpgD+L33/3egTRmddQbMdF2WJ9PJB+8h0YqcJ
+e1YsZIt37uUBAIoaag2QQz6+8JbvPS1Yu0DG8bJYrOIzboeLjhNJ6AAK
+=yX/Y
+-----END PGP SIGNATURE-----

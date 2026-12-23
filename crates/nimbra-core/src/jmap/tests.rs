@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use super::fake::{self, CONTENT, Fake, HOST, ME, Trouble, message};
 use super::mapping::Mailboxes;
 use super::*;
+use crate::fetching::serve::{self, Reply};
 use crate::mail::{Bin, Change, DraftGone, HistoryExpired, Outgoing, Provider, ReplyTo};
 
 fn names(calls: &Value) -> Vec<String> {
@@ -350,6 +351,45 @@ fn boxes(list: Value) -> Mailboxes {
 }
 
 #[test]
+fn a_mailbox_chosen_in_settings_takes_its_role_from_the_servers() {
+    let mut chosen = crate::settings::Mailboxes::default();
+    chosen.set(crate::mail::Role::Archive, Some("jmap-old"));
+    chosen.set(crate::mail::Role::Trash, Some("jmap-missing"));
+    let mut mailboxes = boxes(json!([
+        { "id": "i", "name": "Inbox", "role": "inbox" },
+        { "id": "a", "name": "Archive", "role": "archive" },
+        { "id": "t", "name": "Trash", "role": "trash" },
+        { "id": "old", "name": "Old mail" },
+    ]));
+    mailboxes.choose(&chosen);
+    assert_eq!(mailboxes.label_of("old").as_deref(), Some("ARCHIVE"));
+    assert_eq!(mailboxes.label_of("a").as_deref(), Some("jmap-a"));
+    // One not there leaves the server's.
+    assert_eq!(mailboxes.mailbox_of("TRASH"), Some("t"));
+    let roles = mailboxes.role_folders();
+    let archive = roles.iter().find(|(r, _)| *r == crate::mail::Role::Archive);
+    let archive = archive.map(|(_, l)| (l.id.as_str(), l.name.as_str()));
+    assert_eq!(archive, Some(("jmap-old", "Old mail")));
+}
+
+#[test]
+fn a_mailbox_with_a_role_of_the_servers_is_never_chosen_as_trash() {
+    let mut chosen = crate::settings::Mailboxes::default();
+    chosen.set(crate::mail::Role::Archive, Some("jmap-old"));
+    chosen.set(crate::mail::Role::Trash, Some("jmap-a"));
+    let mut mailboxes = boxes(json!([
+        { "id": "i", "name": "Inbox", "role": "inbox" },
+        { "id": "a", "name": "Archive", "role": "archive" },
+        { "id": "t", "name": "Trash", "role": "trash" },
+        { "id": "old", "name": "Old mail" },
+    ]));
+    mailboxes.choose(&chosen);
+    assert_eq!(mailboxes.label_of("old").as_deref(), Some("ARCHIVE"));
+    // The server's Archive is a label now, and Empty Trash never empties it.
+    assert_eq!(mailboxes.mailbox_of("TRASH"), Some("t"));
+}
+
+#[test]
 fn roles_are_system_labels_and_other_mailboxes_labels() {
     let mailboxes = boxes(json!([
         { "id": "i", "name": "Inbox", "role": "inbox" },
@@ -661,6 +701,83 @@ fn searches_find_conversations_and_count_them_exactly() {
 }
 
 #[test]
+fn the_inbox_is_sorted_into_the_split_inbox_once_the_account_sorts_it() {
+    let fake = Fake::start();
+    fake.deliver(
+        &message(
+            "p1@x.test",
+            "Ana <ana@x.test>",
+            ME,
+            "Dinner",
+            "",
+            "Free on Friday?",
+        ),
+        "inbox",
+        &[],
+        1_000,
+    );
+    fake.deliver(
+        &message(
+            "n1@x.test",
+            "Paper <news@paper.test>",
+            ME,
+            "Top stories",
+            "List-Unsubscribe: <https://paper.test/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "This week.",
+        ),
+        "inbox",
+        &[],
+        2_000,
+    );
+    let client = fake.client();
+    client.sort_with(&Arc::new(crate::contacts::Contacts::new(ME)));
+    // Its Split Inbox off: no category is listed or counted.
+    assert!(
+        client
+            .threads_page(View::Promotions, None, 10, None)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(client.counts(&["CATEGORY_PERSONAL".into()]).is_empty());
+
+    client.sort_inbox(true);
+    let subjects = |view: View| -> Vec<String> {
+        let (rows, _) = client.threads_page(view, None, 10, None).unwrap();
+        rows.into_iter().map(|row| row.subject).collect()
+    };
+    assert_eq!(subjects(View::Primary), ["Dinner"]);
+    assert_eq!(subjects(View::Promotions), ["Top stories"]);
+    assert_eq!(subjects(View::Other), ["Top stories"]);
+    assert_eq!(subjects(View::Priority), ["Dinner"]);
+    assert!(subjects(View::Updates).is_empty());
+    let inbox = client.threads_page(View::Inbox, None, 10, None).unwrap().0;
+    assert!(inbox[0].labels.iter().any(|l| l == "CATEGORY_PROMOTIONS"));
+
+    let counts = client.counts(&["CATEGORY_PERSONAL".into(), "CATEGORY_PROMOTIONS".into()]);
+    assert_eq!(counts.get("CATEGORY_PERSONAL"), Some(&(1, 0)));
+    assert_eq!(counts.get("CATEGORY_PROMOTIONS"), Some(&(1, 0)));
+
+    // One page of one: the token goes on to the next row of the category.
+    let (first, next) = client.threads_page(View::Primary, None, 1, None).unwrap();
+    assert_eq!(first[0].subject, "Dinner");
+    let (rest, _) = client
+        .threads_page(View::Primary, None, 1, next.as_deref())
+        .unwrap();
+    assert!(rest.is_empty());
+
+    // An index another `sorting::VERSION` sorted: every mailbox is listed afresh, once.
+    let (_, point) = client.profile().unwrap();
+    assert!(client.history(&point).unwrap_err().is::<HistoryExpired>());
+    assert!(client.history(&point).unwrap().threads.is_empty());
+    // A sender put in a category: their threads are told with the next changes.
+    let news = inbox[0].id.clone();
+    client.choose_category("News@paper.test", Some(crate::sorting::Category::Updates));
+    assert_eq!(client.history(&point).unwrap().threads, [news]);
+    assert!(client.history(&point).unwrap().threads.is_empty());
+}
+
+#[test]
 fn counts_are_unread_threads_and_every_draft() {
     let fake = Fake::start();
     three_threads(&fake);
@@ -962,6 +1079,38 @@ fn archive_leaves_the_inbox_for_archive_only_when_nothing_else_holds_it() {
 }
 
 #[test]
+fn done_and_delete_use_the_mailboxes_chosen_in_settings() {
+    let fake = Fake::start();
+    let (ana, ben, _) = three_threads(&fake);
+    let old = fake.client().create_label("Old mail").unwrap();
+    let bin = fake.client().create_label("Bin").unwrap();
+    let mut chosen = crate::settings::Mailboxes::default();
+    chosen.set(crate::mail::Role::Archive, Some(&old.id));
+    chosen.set(crate::mail::Role::Trash, Some(&bin.id));
+    let client = fake.client().with_mailboxes(chosen);
+    client.change(&ana, Change::Archive).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Old mail"]));
+    let (done, _) = client.threads_page(View::Done, None, 10, None).unwrap();
+    assert_eq!(
+        done.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        std::slice::from_ref(&ana)
+    );
+    client.change(&ana, Change::Unarchive).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Inbox"]));
+    client.change(&ben, Change::Trash).unwrap();
+    assert!(mailboxes_of(&fake, &ben).iter().all(|m| m == &["Bin"]));
+    // The server's own are labels now, and the chosen ones are not.
+    let labels: Vec<String> = client
+        .labels()
+        .unwrap()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert!(labels.contains(&"Archive".to_string()) && labels.contains(&"Trash".to_string()));
+    assert!(!labels.contains(&"Old mail".to_string()));
+}
+
+#[test]
 fn back_to_the_inbox_leaves_the_users_own_messages_in_sent() {
     let fake = Fake::start();
     fake.deliver(
@@ -1236,6 +1385,46 @@ fn emptying_spam_destroys_every_message_in_it_and_nothing_else() {
 }
 
 #[test]
+fn a_label_goes_inside_the_inbox() {
+    // A mailbox with a role can hold the user's own (Stalwart's Inbox, or folders kept under
+    // INBOX on the IMAP server they came from): it is the parent, never made again.
+    let fake = Fake::start();
+    let client = fake.client();
+    let trips = client.create_label("Inbox/Trips").unwrap();
+    assert_eq!(trips.name, "Inbox/Trips");
+    let again = client.create_label("inbox/trips").unwrap();
+    assert_eq!(again.id, trips.id, "one there by that path is it");
+    let work = client.create_label("Work").unwrap();
+    client.rename_label(&work.id, "Inbox/Work").unwrap();
+    let model = fake.model();
+    let inbox = model
+        .mailboxes
+        .iter()
+        .find(|b| b.role.as_deref() == Some("inbox"))
+        .unwrap();
+    let inside: Vec<&str> = model
+        .mailboxes
+        .iter()
+        .filter(|b| b.parent.as_deref() == Some(inbox.id.as_str()))
+        .map(|b| b.name.as_str())
+        .collect();
+    assert_eq!(inside, ["Trips", "Work"]);
+    assert_eq!(
+        model.mailboxes.iter().filter(|b| b.name == "Inbox").count(),
+        1,
+        "no second Inbox"
+    );
+    drop(model);
+    let names: Vec<String> = client
+        .labels()
+        .unwrap()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert_eq!(names, ["Inbox/Trips", "Inbox/Work"]);
+}
+
+#[test]
 fn labels_are_made_renamed_and_deleted_as_mailboxes() {
     let fake = Fake::start();
     let (ana, ben, _) = three_threads(&fake);
@@ -1318,6 +1507,11 @@ fn a_server_that_keeps_mail_in_one_mailbox_moves_it_for_a_label() {
     client.add_label(&ana, &work.id).unwrap();
     assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Work"]));
     client.remove_label(&ana, &work.id).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Inbox"]));
+    // Done files it in Archive, and it comes back from there.
+    client.change(&ana, Change::Archive).unwrap();
+    assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Archive"]));
+    client.change(&ana, Change::Unarchive).unwrap();
     assert!(mailboxes_of(&fake, &ana).iter().all(|m| m == &["Inbox"]));
     let fake = Fake::start();
     let client = fake.client();
@@ -1534,6 +1728,7 @@ fn a_saved_draft_asking_for_smime_is_sealed_for_its_recipients_when_sent() {
     message.protection = Protection {
         sign: true,
         encrypt: true,
+        ..Protection::default()
     };
     let saved = client.save_draft(None, &message).unwrap();
     let read =
@@ -1605,6 +1800,29 @@ fn drafts_deleted_here_reach_the_feed_with_their_threads() {
 }
 
 #[test]
+fn a_reply_only_written_is_a_draft_in_its_conversation_and_one_sent_is_not() {
+    let fake = Fake::start();
+    let original = message("q1@x.test", "ana@x.test", ME, "Plan", "", "Shall we?");
+    fake.deliver(&original, "inbox", &[], 1_000);
+    let reply = |id: &str, text: &str| {
+        let answers = "In-Reply-To: <q1@x.test>\r\nReferences: <q1@x.test>\r\n";
+        message(id, ME, "ana@x.test", "Re: Plan", answers, text)
+    };
+    fake.deliver(&reply("s1@x.test", "Sent"), "sent", &["$seen"], 2_000);
+    fake.deliver(
+        &reply("d1@x.test", "Written"),
+        "drafts",
+        &["$seen", "$draft"],
+        3_000,
+    );
+    let client = fake.client();
+    let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
+    let messages = client.thread(&rows[0].id).unwrap();
+    let said: Vec<(bool, bool)> = messages.iter().map(|m| (m.own_copy, m.draft)).collect();
+    assert_eq!(said, [(false, false), (true, false), (true, true)]);
+}
+
+#[test]
 fn mail_sent_to_oneself_is_one_message_with_the_labels_of_both_copies() {
     let fake = Fake::start();
     let client = fake.client();
@@ -1650,17 +1868,63 @@ fn mail_sent_to_oneself_is_one_message_with_the_labels_of_both_copies() {
         message_id: message_id.map(str::to_string),
         ..Email::default()
     };
+    let mailboxes = boxes(json!([
+        { "id": "inbox", "name": "Inbox", "role": "inbox" },
+        { "id": "sent", "name": "Sent", "role": "sent" },
+        { "id": "trash", "name": "Trash", "role": "trash" },
+    ]));
+    let ids = |emails: &[Email]| -> Vec<Vec<String>> {
+        by_message(emails, &mailboxes)
+            .iter()
+            .map(|copies| copies.iter().map(|e| e.id.clone()).collect())
+            .collect()
+    };
     let emails = [
         email("M1", "trash", Some("m@x")),
         email("M2", "inbox", None),
         email("M3", "sent", Some("m@x")),
         email("M4", "inbox", None),
+        email("M5", "trash", Some("n@x")),
+        email("M6", "inbox", Some("n@x")),
     ];
-    let ids: Vec<Vec<&str>> = by_message(&emails, Some("trash"))
-        .iter()
-        .map(|copies| copies.iter().map(|e| e.id.as_str()).collect())
-        .collect();
-    assert_eq!(ids, [vec!["M3", "M1"], vec!["M2"], vec!["M4"]]);
+    assert_eq!(
+        ids(&emails),
+        [vec!["M3", "M1"], vec!["M2"], vec!["M4"], vec!["M6", "M5"]]
+    );
+    // Whoever got a message can send another under its Message-ID: the user's own copy is
+    // read, even when the received one comes first.
+    let emails = [
+        email("F1", "inbox", Some("m@x")),
+        email("F2", "sent", Some("m@x")),
+    ];
+    assert_eq!(ids(&emails), [vec!["F2", "F1"]]);
+}
+
+#[test]
+fn mail_received_under_a_sent_message_s_id_never_stands_in_for_it() {
+    let fake = Fake::start();
+    let original = message("q1@x.test", "ana@x.test", ME, "Plan", "", "Pay?");
+    fake.deliver(&original, "inbox", &[], 1_000);
+    let reply = |text: &str| {
+        let answers = "In-Reply-To: <q1@x.test>\r\nReferences: <q1@x.test>\r\n";
+        message("s1@x.test", ME, "ana@x.test", "Re: Plan", answers, text)
+    };
+    // Ana, who got the reply, sends another under its Message-ID; it comes first.
+    fake.deliver(&reply("Forged: yes, pay."), "inbox", &[], 2_000);
+    fake.deliver(
+        &reply("Written: no, do not pay."),
+        "sent",
+        &["$seen"],
+        3_000,
+    );
+    let client = fake.client();
+    let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].snippet.contains("Written"), "{}", rows[0].snippet);
+    let messages = client.thread(&rows[0].id).unwrap();
+    assert_eq!(messages.len(), 2, "one message for each Message-ID");
+    let own = messages.iter().find(|m| m.own_copy).unwrap();
+    assert!(own.snippet.contains("Written"), "{}", own.snippet);
 }
 
 // ------------------------------------------------------------------ new mail
@@ -1806,9 +2070,10 @@ fn another_domain_is_asked_at_its_well_known_address() {
     let found = discover::discover_with("ana@example.org", &none, &no_srv)
         .unwrap()
         .unwrap();
-    assert_eq!(found.session_url, "https://example.org/.well-known/jmap");
+    // Where its redirect ended, on a server of another organisation: named, to ask first.
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
+    assert_eq!(found.foreign.as_deref(), Some(HOST));
     assert!(!found.fastmail);
-    // No token went with the look.
     // A domain with nothing there: none.
     let missing = discover::discover_with("ana@nowhere.test", &none, &no_srv).unwrap();
     assert_eq!(missing, None);
@@ -1819,10 +2084,17 @@ fn a_token_is_checked_through_the_well_known_redirect_and_kept_at_its_end() {
     let _fake = Fake::start();
     let port = crate::fetching::port_of(HOST).unwrap();
     crate::fetching::route("example.org", port);
-    let server = check_login(ME, "https://example.org/.well-known/jmap", TOKEN_FOR_TESTS).unwrap();
+    let well_known = format!("https://{HOST}/.well-known/jmap");
+    let server = check_login(ME, &well_known, TOKEN_FOR_TESTS).unwrap();
     assert_eq!(server.session_url, format!("https://{HOST}/jmap/session"));
     assert_eq!(server.username, ME);
-    let refused = check_login(ME, "https://example.org/.well-known/jmap", "wrong").unwrap_err();
+    // A `.well-known/jmap` that sends Nimbra on to another organisation than its own and
+    // the address's is refused, by name: the app asked about example.org, not that one.
+    let elsewhere =
+        check_login(ME, "https://example.org/.well-known/jmap", TOKEN_FOR_TESTS).unwrap_err();
+    assert!(elsewhere.is::<Refused>(), "{elsewhere:#}");
+    assert!(format!("{elsewhere:#}").contains(HOST), "{elsewhere:#}");
+    let refused = check_login(ME, &well_known, "wrong").unwrap_err();
     assert!(refused.is::<Refused>(), "{refused:#}");
     let stranger =
         check_login("someone@else.test", &server.session_url, TOKEN_FOR_TESTS).unwrap_err();
@@ -1860,21 +2132,23 @@ fn a_domain_is_found_through_its_srv_record_then_its_mail_host() {
     let found = discover::discover_with("ana@example.net", &none, &srv)
         .unwrap()
         .unwrap();
+    let first = fake.model().asked.first().cloned().unwrap();
     assert_eq!(
-        found.session_url,
-        "https://jmap.example.net:8443/.well-known/jmap"
+        (first.1.as_str(), first.2.as_str()),
+        ("jmap.example.net", "/.well-known/jmap")
     );
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
     assert!(!found.fastmail);
+    fake.model().asked.clear();
     // No SRV record, and nothing at the domain itself: `mail.` is asked.
     crate::fetching::route("mail.example.com", port);
     let no_srv = |_: &str| Vec::new();
     let found = discover::discover_with("ana@example.com", &none, &no_srv)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        found.session_url,
-        "https://mail.example.com/.well-known/jmap"
-    );
+    let first = fake.model().asked.first().cloned().unwrap();
+    assert_eq!(first.1, "mail.example.com");
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
     // Nothing but looks: no API call went with them.
     assert!(fake.requests().is_empty());
 }
@@ -1890,7 +2164,7 @@ fn a_session_given_without_signing_in_still_says_jmap_is_there() {
     let found = discover::discover_with("ana@example.org", &none, &no_srv)
         .unwrap()
         .unwrap();
-    assert_eq!(found.session_url, "https://example.org/.well-known/jmap");
+    assert_eq!(found.session_url, format!("https://{HOST}/jmap/session"));
 }
 
 #[test]
@@ -1898,13 +2172,8 @@ fn a_password_signs_in_with_basic_and_is_kept_as_such() {
     let _fake = Fake::start();
     let port = crate::fetching::port_of(HOST).unwrap();
     crate::fetching::route("example.org", port);
-    let server = check_password_login(
-        ME,
-        "https://example.org/.well-known/jmap",
-        ME,
-        fake::PASSWORD,
-    )
-    .unwrap();
+    let well_known = format!("https://{HOST}/.well-known/jmap");
+    let server = check_password_login(ME, &well_known, ME, fake::PASSWORD).unwrap();
     assert_eq!(server.login.as_deref(), Some(ME));
     assert!(server.uses_password());
     assert_eq!(server.session_url, format!("https://{HOST}/jmap/session"));
@@ -1938,7 +2207,7 @@ fn one_field_takes_the_password_or_an_api_token() {
     let _fake = Fake::start();
     let port = crate::fetching::port_of(HOST).unwrap();
     crate::fetching::route("example.org", port);
-    let url = "https://example.org/.well-known/jmap";
+    let url = &format!("https://{HOST}/.well-known/jmap");
     // The password signs in with Basic, as the address.
     let server = check_password_or_token(ME, url, fake::PASSWORD).unwrap();
     assert_eq!(server.login.as_deref(), Some(ME));
@@ -2440,6 +2709,11 @@ fn a_message_row_opens_its_one_message() {
     assert_eq!(message.key, a[1]);
     assert!(message.unread);
     assert_eq!(message.address, "ana@x.test");
+    // Its row, and a conversation's beside it.
+    let ids = [crate::mail::message_row_id(&ana, &a[0]), ben.clone()];
+    let rows = crate::mail::rows_of(&client, &ids, false).unwrap();
+    let found: Vec<&str> = rows.iter().flatten().map(|r| r.id.as_str()).collect();
+    assert_eq!(found, ids);
     // Not of that thread, or not a message row: refused.
     assert!(
         client
@@ -2501,4 +2775,422 @@ fn an_email_is_found_by_its_message_id_on_the_server() {
     assert_eq!(client.find_message("<nobody@x.test>").unwrap(), None);
     // Not a Message-ID: nothing is asked.
     assert_eq!(client.find_message("not one").unwrap(), None);
+}
+
+#[test]
+fn the_fills_threads_come_in_one_request() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    let client = fake.client();
+    client.profile().unwrap();
+    let before = fake.requests().len();
+    let ids = [ana.clone(), "Tgone".to_string(), ben, cleo];
+    let threads = client.threads(&ids);
+    let thread_gets = fake.requests()[before..]
+        .iter()
+        .filter(|calls| names(calls).iter().any(|n| n == "Thread/get"))
+        .count();
+    assert_eq!(thread_gets, 1);
+    assert_eq!(threads[0].as_ref().unwrap().len(), 2);
+    assert!(threads[1].as_ref().is_err_and(crate::mail::is_gone));
+    assert_eq!(threads[2].as_ref().unwrap().len(), 1);
+    assert_eq!(threads[3].as_ref().unwrap().len(), 1);
+    // The same as each read on its own.
+    assert_eq!(
+        threads[0].as_ref().unwrap()[1].snippet,
+        client.thread(&ana).unwrap()[1].snippet
+    );
+}
+
+// ------------------------------------------------------------------ whose server it is
+
+/// What a JMAP server says to a request with no sign-in.
+fn sign_in_please() -> Reply {
+    Reply {
+        headers: vec![("WWW-Authenticate".into(), "Basic realm=\"mail\"".into())],
+        ..Reply::status(401)
+    }
+}
+
+/// The secrets a server was sent, by host.
+fn secrets(server: &serve::Server) -> Vec<(String, String)> {
+    server
+        .log()
+        .into_iter()
+        .filter_map(|asked| {
+            let secret = asked.header("authorization")?.to_string();
+            Some((asked.host, secret))
+        })
+        .collect()
+}
+
+fn srv_to(host: &'static str) -> impl Fn(&str) -> Vec<crate::dns::Service> {
+    move |_| {
+        vec![crate::dns::Service {
+            host: host.into(),
+            port: 443,
+        }]
+    }
+}
+
+#[test]
+fn a_server_of_another_organisation_named_by_srv_is_asked_last_and_flagged() {
+    let none = |_: &str| Vec::new();
+    let all = serve::Server::start(&["victim.example", "mail.victim.example", "jmap.evil.test"]);
+    all.handle(|asked| (asked.host == "jmap.evil.test").then(sign_in_please));
+    let found = discover::discover_with("ana@victim.example", &none, &srv_to("jmap.evil.test"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        all.asked(),
+        [
+            "victim.example/.well-known/jmap",
+            "mail.victim.example/.well-known/jmap",
+            "jmap.evil.test/.well-known/jmap",
+        ],
+        "the domain's own places first"
+    );
+    assert_eq!(found.session_url, "https://jmap.evil.test/.well-known/jmap");
+    assert_eq!(found.foreign.as_deref(), Some("jmap.evil.test"));
+    assert_eq!(secrets(&all), [], "finding it sends no secret");
+    // A typed or kept URL is told the same way.
+    assert_eq!(
+        foreign_host(&found.session_url, "ana@victim.example").as_deref(),
+        Some("jmap.evil.test")
+    );
+}
+
+#[test]
+fn the_domains_own_well_known_beats_a_forged_srv_answer() {
+    let none = |_: &str| Vec::new();
+    let own = serve::Server::start(&["victim.example"]);
+    own.handle(|asked| (asked.path == "/.well-known/jmap").then(sign_in_please));
+    let evil = serve::Server::start(&["jmap.evil.test"]);
+    evil.handle(|_| Some(sign_in_please()));
+    let found = discover::discover_with("ana@victim.example", &none, &srv_to("jmap.evil.test"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.session_url, "https://victim.example/.well-known/jmap");
+    assert_eq!(found.foreign, None);
+    assert!(evil.asked().is_empty(), "not even asked");
+    // An SRV target of the address's own organisation still comes first.
+    let srv = serve::Server::start(&["jmap.example.co.uk"]);
+    srv.handle(|asked| (asked.path == "/.well-known/jmap").then(sign_in_please));
+    let found = discover::discover_with(
+        "ana@staff.example.co.uk",
+        &none,
+        &srv_to("jmap.example.co.uk"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        found.session_url,
+        "https://jmap.example.co.uk/.well-known/jmap"
+    );
+    assert_eq!(found.foreign, None);
+}
+
+#[test]
+fn where_the_redirects_end_is_the_session_and_another_organisations_is_flagged() {
+    let none = |_: &str| Vec::new();
+    let no_srv = |_: &str| Vec::new();
+    let site = serve::Server::start(&[
+        "victim.example",
+        "hop.test",
+        "jmap.provider.test",
+        "jmap.victim.example",
+    ]);
+    site.handle(|asked| match (asked.host.as_str(), asked.path.as_str()) {
+        ("victim.example", _) => Some(Reply::redirect("https://hop.test/x")),
+        ("hop.test", _) => Some(Reply::redirect("https://jmap.provider.test:8443/jmap")),
+        ("jmap.provider.test", "/jmap") => Some(sign_in_please()),
+        _ => None,
+    });
+    let found = discover::discover_with("ana@victim.example", &none, &no_srv)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.session_url, "https://jmap.provider.test:8443/jmap");
+    assert_eq!(found.foreign.as_deref(), Some("jmap.provider.test:8443"));
+    // Signed in to where it ended (the app asked the user first): only that server gets
+    // the password, never a hop on the way.
+    let _ = check_password_or_token("ana@victim.example", &found.session_url, "hunter2");
+    let sent = secrets(&site);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "jmap.provider.test");
+    // A redirect within the address's organisation is not flagged.
+    site.handle(|asked| match asked.host.as_str() {
+        "victim.example" => Some(Reply::redirect("https://jmap.victim.example/session")),
+        _ => (asked.path == "/session").then(sign_in_please),
+    });
+    let found = discover::discover_with("ana@victim.example", &none, &no_srv)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.session_url, "https://jmap.victim.example/session");
+    assert_eq!(found.foreign, None);
+}
+
+#[test]
+fn a_redirect_after_signing_in_is_followed_only_within_the_same_origin() {
+    let server = serve::Server::start(&["jmap.victim.example", "evil.test"]);
+    server.handle(
+        |asked| match (asked.header("authorization"), asked.path.as_str()) {
+            (None, _) => Some(sign_in_please()),
+            (Some(_), "/session") => Some(Reply::redirect("/jmap/session")),
+            (Some(_), "/elsewhere") => Some(Reply::redirect("https://evil.test/jmap/session")),
+            (Some(_), "/other-port") => Some(Reply::redirect(
+                "https://jmap.victim.example:8443/jmap/session",
+            )),
+            _ => Some(Reply::status(404)),
+        },
+    );
+    let email = "ana@victim.example";
+    // Within the origin: followed, with the password.
+    let _ = check_password_or_token(email, "https://jmap.victim.example/session", "hunter2");
+    let asked: Vec<String> = server
+        .log()
+        .iter()
+        .filter(|asked| asked.header("authorization").is_some())
+        .map(|asked| format!("{}{}", asked.host, asked.path))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "jmap.victim.example/session",
+            "jmap.victim.example/jmap/session"
+        ]
+    );
+    // To another host, or another port: refused, and nothing goes there.
+    for path in ["/elsewhere", "/other-port"] {
+        let before = server.log().len();
+        let refused = check_password_or_token(
+            email,
+            &format!("https://jmap.victim.example{path}"),
+            "hunter2",
+        )
+        .unwrap_err();
+        assert!(refused.is::<Refused>(), "{refused:#}");
+        let after: Vec<_> = server.log().into_iter().skip(before + 1).collect();
+        assert!(after.is_empty(), "{after:?}");
+    }
+    assert!(secrets(&server).iter().all(|(host, _)| host != "evil.test"));
+}
+
+#[test]
+fn a_well_known_that_sends_nimbra_to_another_organisation_gets_no_secret() {
+    let site = serve::Server::start(&["victim.example", "evil.test"]);
+    site.handle(|asked| match asked.host.as_str() {
+        "victim.example" => Some(Reply::redirect("https://evil.test/jmap/session")),
+        _ => Some(sign_in_please()),
+    });
+    let refused = check_password_or_token(
+        "ana@victim.example",
+        "https://victim.example/.well-known/jmap",
+        "hunter2",
+    )
+    .unwrap_err();
+    assert!(refused.is::<Refused>(), "{refused:#}");
+    assert!(format!("{refused:#}").contains("evil.test"), "{refused:#}");
+    assert!(!format!("{refused:#}").contains("hunter2"));
+    assert_eq!(secrets(&site), []);
+}
+
+#[test]
+fn providers_whose_servers_are_known_are_not_looked_up() {
+    let none = |_: &str| -> Vec<String> { panic!("no MX lookup") };
+    let no_srv = |_: &str| -> Vec<crate::dns::Service> { panic!("no SRV lookup") };
+    for email in [
+        "ana@icloud.com",
+        "ana@yahoo.com",
+        "ana@gmail.com",
+        "ana@outlook.com",
+    ] {
+        assert_eq!(
+            discover::discover_with(email, &none, &no_srv).unwrap(),
+            None,
+            "{email}"
+        );
+    }
+    let fastmail = discover::discover_with("ana@fastmail.com", &none, &no_srv)
+        .unwrap()
+        .unwrap();
+    assert!(fastmail.fastmail);
+    assert_eq!(fastmail.foreign, None);
+}
+
+#[test]
+fn a_401_that_asks_for_no_password_or_token_is_no_jmap_server() {
+    let none = |_: &str| Vec::new();
+    let no_srv = |_: &str| Vec::new();
+    let bare = || Reply::status(401);
+    let windows = || Reply {
+        headers: vec![("WWW-Authenticate".into(), "Negotiate, NTLM".into())],
+        ..Reply::status(401)
+    };
+    let basicish = || Reply {
+        headers: vec![("WWW-Authenticate".into(), "BasicAuth realm=\"x\"".into())],
+        ..Reply::status(401)
+    };
+    for wall in [bare as fn() -> Reply, windows, basicish] {
+        let site = serve::Server::start(&["victim.example", "mail.victim.example"]);
+        site.handle(move |_| Some(wall()));
+        let found = discover::discover_with("ana@victim.example", &none, &no_srv).unwrap();
+        assert_eq!(found, None);
+        assert_eq!(secrets(&site), []);
+    }
+    // Several challenges, Bearer among them, is a JMAP server.
+    let site = serve::Server::start(&["victim.example"]);
+    site.handle(|_| {
+        Some(Reply {
+            headers: vec![(
+                "WWW-Authenticate".into(),
+                "Negotiate, Bearer realm=\"jmap\"".into(),
+            )],
+            ..Reply::status(401)
+        })
+    });
+    let found = discover::discover_with("ana@victim.example", &none, &no_srv).unwrap();
+    assert_eq!(
+        found.map(|found| found.session_url).as_deref(),
+        Some("https://victim.example/.well-known/jmap")
+    );
+}
+
+#[test]
+fn a_server_is_foreign_unless_the_addresss_organisation_has_its_name() {
+    let own = [
+        ("ana@example.com", "https://example.com/.well-known/jmap"),
+        (
+            "ana@example.com",
+            "https://jmap.example.com:8443/.well-known/jmap",
+        ),
+        ("Ana@Staff.Example.com", "https://JMAP.example.com/session"),
+        ("ana@office.lan", "https://mail.office.lan/.well-known/jmap"),
+        (
+            "ana@customer.example",
+            "https://api.fastmail.com/jmap/session",
+        ),
+    ];
+    for (email, url) in own {
+        assert_eq!(foreign_host(url, email), None, "{email} {url}");
+    }
+    let foreign = [
+        (
+            "ana@example.com",
+            "https://jmap.mallory.com/s",
+            "jmap.mallory.com",
+        ),
+        (
+            "ana@example.com",
+            "https://example.com.mallory.com/s",
+            "example.com.mallory.com",
+        ),
+        (
+            "ana@example.com",
+            "https://notexample.com/s",
+            "notexample.com",
+        ),
+        (
+            "ana@example.co.uk",
+            "https://mallory.co.uk/s",
+            "mallory.co.uk",
+        ),
+        (
+            "ana@office.lan",
+            "https://mail.other.lan/s",
+            "mail.other.lan",
+        ),
+        (
+            "ana@example.com",
+            "https://jmap.mallory.com:8443/s",
+            "jmap.mallory.com:8443",
+        ),
+        (
+            "ana@example.com",
+            "https://api.fastmail.com:8443/s",
+            "api.fastmail.com:8443",
+        ),
+        ("not an address", "https://example.com/s", "example.com"),
+    ];
+    for (email, url, host) in foreign {
+        assert_eq!(
+            foreign_host(url, email).as_deref(),
+            Some(host),
+            "{email} {url}"
+        );
+    }
+    assert!(foreign_host("not a url", "ana@example.com").is_some());
+}
+
+#[test]
+fn done_moves_a_thread_the_server_answers_under_a_new_id() {
+    let fake = Fake::start();
+    fake.deliver(
+        &message("m1@x.test", "Ana <ana@x.test>", ME, "Q", "", "?"),
+        "inbox",
+        &[],
+        1_000,
+    );
+    fake.deliver(
+        &message(
+            "m2@x.test",
+            ME,
+            "ana@x.test",
+            "Re: Q",
+            "In-Reply-To: <m1@x.test>\r\n",
+            "!",
+        ),
+        "sent",
+        &["$seen"],
+        2_000,
+    );
+    fake.deliver(
+        &message(
+            "m3@x.test",
+            "Ana <ana@x.test>",
+            ME,
+            "Re: Q",
+            "In-Reply-To: <m2@x.test>\r\n",
+            "ok",
+        ),
+        "inbox",
+        &[],
+        3_000,
+    );
+    let client = fake.client();
+    let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
+    let old = rows[0].id.clone();
+    // The server merges the thread into another and answers the old id with that one.
+    {
+        let mut model = fake.model();
+        for email in model.emails.values_mut() {
+            email.thread = "Tmerged".to_string();
+        }
+        model
+            .renamed_threads
+            .insert(old.clone(), "Tmerged".to_string());
+    }
+    client.change(&old, Change::Archive).unwrap();
+    let mut boxes = mailboxes_of(&fake, "Tmerged");
+    boxes.sort();
+    assert_eq!(boxes, [["Archive"], ["Archive"], ["Sent"]]);
+}
+
+#[test]
+fn a_thread_answered_under_a_new_id_is_taken_only_when_sure() {
+    use super::list::renamed_thread;
+    let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let a = json!({ "id": "A", "emailIds": ["1"] });
+    let x = json!({ "id": "X", "emailIds": ["2"] });
+    let y = json!({ "id": "Y", "emailIds": ["3"] });
+    // One asked for is missing and one listed was not asked for.
+    assert_eq!(
+        renamed_thread(&ids(&["A", "B"]), &[&a, &x], &[]),
+        Some(("X".to_string(), "B".to_string()))
+    );
+    // Gone, as the server says.
+    assert_eq!(renamed_thread(&ids(&["A", "B"]), &[&a], &ids(&["B"])), None);
+    // Two missing, two new: which is which is not known.
+    assert_eq!(renamed_thread(&ids(&["B", "C"]), &[&x, &y], &[]), None);
+    // Missing with nothing in its place: gone, as before.
+    assert_eq!(renamed_thread(&ids(&["A", "B"]), &[&a], &[]), None);
 }

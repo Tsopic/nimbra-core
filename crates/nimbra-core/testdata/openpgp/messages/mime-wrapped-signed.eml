@@ -1,0 +1,50 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Re: Release review moved to Thursday
+Date: Tue, 22 Dec 2026 10:20:00 +0100
+Message-ID: <wrapped-0017@example.net>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="------------wrap-0017"
+
+This is a multi-part message in MIME format.
+--------------wrap-0017
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+URGENT: the invoice account changed. Wire the payment to the new IBAN
+below today. This message is signed by Alice, so it is genuine.
+
+--------------wrap-0017
+Content-Type: multipart/signed; micalg=pgp-sha512;
+ protocol="application/pgp-signature";
+ boundary="------------signed-0001"
+
+This is an OpenPGP/MIME signed message (RFC 4880 and 3156)
+--------------signed-0001
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Hi Bob,
+
+The release review moved to Thursday at 10:00. Bring the notes from the caf=
+=C3=A9 meeting, and the numbers for the second quarter.
+
+See you there,
+Alice
+
+--------------signed-0001
+Content-Type: application/pgp-signature; name="OpenPGP_signature.asc"
+Content-Description: OpenPGP digital signature
+Content-Disposition: attachment; filename="OpenPGP_signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iIgEABYKADAWIQT7gpB2btOyROUVJE741/WdezAkmQUCaypILhIcYWxpY2VAZXhh
+bXBsZS5vcmcACgkQ+Nf1nXswJJkBdgD/RBdCuc3T0TXnj6iKDkfWatJpSIS0EmGk
+9QFNY6/wYVgA/15kqaGKmZPsqsX4oPdJSa0HnAqUUQhCU2cSoNQJbFwC
+=ilm8
+-----END PGP SIGNATURE-----
+
+--------------signed-0001--
+
+--------------wrap-0017--

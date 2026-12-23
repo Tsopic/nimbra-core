@@ -1,0 +1,37 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Lab door code
+Date: Tue, 22 Dec 2026 11:00:00 +0100
+Message-ID: <encrypted-0005@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted;
+ protocol="application/pgp-encrypted";
+ boundary="------------enc-0005"
+
+This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)
+--------------enc-0005
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--------------enc-0005
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4D6UQQbOkBJfMSAQdAKBC7Y6YioEBdDurQ3Ul9by1bfWPOe1oQA7w4AtuU2gcw
+E1H4npfCLOSdls+zF7LYMMvikAWid2m5trE7zykxcfAl8/HXlF9eqwhMjRBtZ7tn
+hF4DpuoqUaoH4a8SAQdAOKDnWAL8xVX2aWdapI911R5Sty4ItiFvZUg0oteV+wEw
+0UniVX7RhZH9Jfa3mj2uZSG1r2/wydRn9bZoHsfboRyAzm1yu6UQdDuR0jiYqpXz
+0sAHAWbMKTSMn3uP24rQJpkvHdfykyLiqPhGwCQMFI276b9IQQP1AKedNGMdYwqR
+OUvhdrOvnC6R/dwn0gnb6MSD3jrIOEd5X6GNcJNB/cjWwweu7cHKcj6sj9itXl/4
+QkWGUjNf93FG9L/vmilvqgRFTK/fUIuRkXlmozC6mxkPgVaHpjVggqmP0zP9uT3H
+SaXvxpLuoBNmS5P+3+8N6BuGiz+07SLxELe3Dn0vo8lSwX+dCp04cUv74CsRs9jt
+OPq6b3QEf7ssXw==
+=aKyh
+-----END PGP MESSAGE-----
+
+--------------enc-0005--

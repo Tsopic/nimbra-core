@@ -8,7 +8,8 @@
 //!   decrypted with the account's key.
 //!
 //! What is left keeps the outer message's headers (From, Subject, Date) and takes the
-//! inner entity's `Content-*` ones. Anything that cannot be opened is left as it is, so a
+//! inner entity's `Content-*` ones, and no other: whoever signed or encrypted it wrote
+//! those, and nothing checked them. Anything that cannot be opened is left as it is, so a
 //! message is always shown.
 
 use std::borrow::Cow;
@@ -16,25 +17,18 @@ use std::borrow::Cow;
 use mail_parser::MessageParser;
 
 use super::cms::{self, Kind};
-use super::{Certificate, Encryption, Keys, Security, Signature, Verdict};
+use super::{Certificate, Encryption, Keys, Signature, Verdict};
+pub(super) use crate::protection::layers::parts;
+use crate::protection::layers::{body_offset, canonical, spliced};
+use crate::protection::{Opened, Scheme, scheme_of};
 
 /// The most layers taken off one message: signed and encrypted, and signed again inside.
 const MAX_LAYERS: usize = 3;
 
-/// A message with its S/MIME layers taken off.
-pub(crate) struct Opened<'a> {
-    /// The message to read: `raw` itself when it was not S/MIME.
-    pub raw: Cow<'a, [u8]>,
-    pub security: Security,
-}
-
 /// Takes `raw`'s S/MIME layers off. Ordinary mail is handed back as it is, after reading
 /// its headers alone.
 pub(crate) fn open<'a>(raw: &'a [u8], keys: &Keys) -> Opened<'a> {
-    let mut opened = Opened {
-        raw: Cow::Borrowed(raw),
-        security: Security::default(),
-    };
+    let mut opened = Opened::plain(raw);
     for _ in 0..MAX_LAYERS {
         match peel(&opened.raw, keys) {
             Peeled::Plain => break,
@@ -58,7 +52,22 @@ pub(crate) fn open<'a>(raw: &'a [u8], keys: &Keys) -> Opened<'a> {
             }
         }
     }
+    // The signature was checked against the sender `raw` names. Should what is read name
+    // another all the same (`spliced` keeps it from that), it does not speak for them.
+    if let Some(signature) = &mut opened.security.signature
+        && signature.verdict != Verdict::Invalid
+        && sender(raw) != sender(&opened.raw)
+    {
+        signature.verdict = Verdict::Mismatch;
+    }
     opened
+}
+
+/// The From address of a message, as the reader shows it.
+fn sender(raw: &[u8]) -> String {
+    crate::mime::headers(raw)
+        .map(|headers| headers.from.address)
+        .unwrap_or_default()
 }
 
 enum Peeled {
@@ -85,10 +94,16 @@ fn peel(raw: &[u8], keys: &Keys) -> Peeled {
     };
     let subtype = kind.subtype().unwrap_or_default().to_ascii_lowercase();
     match (kind.ctype().to_ascii_lowercase().as_str(), subtype.as_str()) {
-        ("multipart", "signed") => match kind.attribute("boundary") {
-            Some(boundary) => detached(raw, boundary),
-            None => Peeled::Plain,
-        },
+        // Only S/MIME's: an OpenPGP one, or one of a protocol not known, is not taken off
+        // here (`protection::open`).
+        ("multipart", "signed")
+            if scheme_of("multipart/signed", kind.attribute("protocol")) == Some(Scheme::Smime) =>
+        {
+            match kind.attribute("boundary") {
+                Some(boundary) => detached(raw, boundary),
+                None => Peeled::Plain,
+            }
+        }
         ("application", "pkcs7-mime" | "x-pkcs7-mime") => opaque(raw, keys),
         _ => Peeled::Plain,
     }
@@ -112,7 +127,7 @@ fn detached(raw: &[u8], boundary: &str) -> Peeled {
     let content = canonical(content);
     let checked = cms::verify(&der, Some(&content));
     Peeled::Layer {
-        inner: spliced(raw, body, &content),
+        inner: spliced(raw, &content),
         signature: Some(signature_of(raw, checked.verdict, checked.signer)),
     }
 }
@@ -124,7 +139,6 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
     };
     let decoded = parsed.root_part().decoded();
     let der: &[u8] = &decoded;
-    let body = parsed.root_part().offset_body() as usize;
     match cms::kind(der) {
         Kind::Signed => {
             let checked = cms::verify(der, None);
@@ -132,7 +146,7 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
                 return Peeled::Unopened(signature_of(raw, checked.verdict, checked.signer));
             }
             Peeled::Layer {
-                inner: spliced(raw, body, &checked.content),
+                inner: spliced(raw, &checked.content),
                 signature: Some(signature_of(raw, checked.verdict, checked.signer)),
             }
         }
@@ -144,7 +158,7 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
                 .and_then(|identity| cms::decrypt(&identity, der).ok());
             match decrypted {
                 Some(entity) => Peeled::Layer {
-                    inner: spliced(raw, body, &entity),
+                    inner: spliced(raw, &entity),
                     signature: None,
                 },
                 None => Peeled::Locked,
@@ -157,9 +171,7 @@ fn opaque(raw: &[u8], keys: &Keys) -> Peeled {
 /// The signature as the user is shown it: a `Mismatch` when its certificate is not for
 /// the sender; a trusted one's certificate is kept to encrypt to them.
 fn signature_of(raw: &[u8], verdict: Verdict, signer: Option<openssl::x509::X509>) -> Signature {
-    let from = crate::mime::headers(raw)
-        .map(|headers| headers.from.address)
-        .unwrap_or_default();
+    let from = sender(raw);
     let certificate = signer.as_ref().map(|cert| Certificate::of(cert));
     let verdict = match (&certificate, verdict) {
         (_, Verdict::Invalid) => Verdict::Invalid,
@@ -175,112 +187,4 @@ fn signature_of(raw: &[u8], verdict: Verdict, signer: Option<openssl::x509::X509
         verdict,
         signer: certificate,
     }
-}
-
-/// The message inside: the outer headers but its `Content-*` ones, then `entity`.
-fn spliced(raw: &[u8], body: usize, entity: &[u8]) -> Vec<u8> {
-    let mut inner = Vec::with_capacity(body + entity.len());
-    for field in fields(&raw[..body.min(raw.len())]) {
-        let name = field.split(|&b| b == b':').next().unwrap_or_default();
-        if !name
-            .trim_ascii()
-            .to_ascii_lowercase()
-            .starts_with(b"content-")
-        {
-            inner.extend_from_slice(field);
-        }
-    }
-    inner.extend_from_slice(entity);
-    inner
-}
-
-/// A header block's fields, each with its folded lines and line breaks.
-fn fields(head: &[u8]) -> Vec<&[u8]> {
-    let mut fields: Vec<&[u8]> = Vec::new();
-    let mut start = 0;
-    for (at, _) in head.iter().enumerate().filter(|(_, b)| **b == b'\n') {
-        let next = at + 1;
-        let folded = matches!(head.get(next), Some(b' ' | b'\t'));
-        if !folded {
-            let field = &head[start..next];
-            if !field.trim_ascii().is_empty() {
-                fields.push(field);
-            }
-            start = next;
-        }
-    }
-    fields
-}
-
-/// Where the body starts: after the first empty line.
-fn body_offset(raw: &[u8]) -> Option<usize> {
-    let crlf = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|at| at + 4);
-    let lf = raw.windows(2).position(|w| w == b"\n\n").map(|at| at + 2);
-    match (crlf, lf) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
-/// A multipart body's parts (RFC 2046), each without the line break before the next
-/// boundary, which belongs to the boundary.
-pub(super) fn parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
-    let delimiter = format!("--{boundary}");
-    let delimiter = delimiter.as_bytes();
-    let mut parts = Vec::new();
-    let mut open: Option<usize> = None;
-    let line_starts = std::iter::once(0).chain(
-        body.iter()
-            .enumerate()
-            .filter_map(|(at, b)| (*b == b'\n').then_some(at + 1)),
-    );
-    for at in line_starts {
-        let Some(rest) = body[at..].strip_prefix(delimiter) else {
-            continue;
-        };
-        // A longer boundary that starts with this one is not this one.
-        if !matches!(
-            rest.first(),
-            None | Some(b'\r' | b'\n' | b' ' | b'\t' | b'-')
-        ) {
-            continue;
-        }
-        if let Some(start) = open {
-            let mut end = at;
-            if end > start && body[end - 1] == b'\n' {
-                end -= 1;
-                if end > start && body[end - 1] == b'\r' {
-                    end -= 1;
-                }
-            }
-            parts.push(&body[start..end]);
-        }
-        if rest.starts_with(b"--") {
-            break;
-        }
-        let next_line = body[at..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(body.len(), |end| at + end + 1);
-        open = Some(next_line);
-    }
-    parts
-}
-
-/// What was signed, with CRLF line breaks as it was signed: a server or a file that kept
-/// bare LFs changed only that.
-fn canonical(content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(content.len() + content.len() / 32);
-    let mut previous = 0u8;
-    for &b in content {
-        if b == b'\n' && previous != b'\r' {
-            out.push(b'\r');
-        }
-        out.push(b);
-        previous = b;
-    }
-    out
 }

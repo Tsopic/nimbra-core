@@ -8,7 +8,10 @@ use nom::{
     IResult,
 };
 
-use std::str::{from_utf8, FromStr};
+use std::{
+    borrow::Cow,
+    str::{from_utf8, FromStr},
+};
 
 // ----- number -----
 
@@ -64,6 +67,22 @@ pub fn string(i: &[u8]) -> IResult<&[u8], &[u8]> {
 // string bytes as utf8
 pub fn string_utf8(i: &[u8]) -> IResult<&[u8], &str> {
     map_res(string, from_utf8)(i)
+}
+
+// string bytes as text: UTF-8, else Latin-1
+//
+// Nimbra: servers such as Dovecot hand on a file name as its message has it, and older
+// mail programs wrote umlauts there as raw Latin-1 bytes. Refusing them fails the whole
+// FETCH.
+pub fn string_text(i: &[u8]) -> IResult<&[u8], Cow<'_, str>> {
+    map(string, text_of)(i)
+}
+
+fn text_of(bytes: &[u8]) -> Cow<'_, str> {
+    match from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(bytes.iter().map(|&byte| char::from(byte)).collect()),
+    }
 }
 
 // quoted = DQUOTE *QUOTED-CHAR DQUOTE
@@ -158,6 +177,11 @@ pub fn nstring(i: &[u8]) -> IResult<&[u8], Option<&[u8]>> {
 // nstring bytes as utf8
 pub fn nstring_utf8(i: &[u8]) -> IResult<&[u8], Option<&str>> {
     alt((map(nil, |_| None), map(string_utf8, Some)))(i)
+}
+
+// nstring bytes as text (`string_text`)
+pub fn nstring_text(i: &[u8]) -> IResult<&[u8], Option<Cow<'_, str>>> {
+    alt((map(nil, |_| None), map(string_text, Some)))(i)
 }
 
 // nil = "NIL"

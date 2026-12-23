@@ -23,7 +23,8 @@ jobs:
   check:
     needs: vouch
     name: Format, lint and test
-    # Main only, on Blacksmith: a pull request is checked on Linux, on GitHub's own runners.
+    # Main only, on Blacksmith: GitHub's free macOS runners queue for a long time or never
+    # start. A pull request is checked on Linux.
     if: github.event_name != 'pull_request'
     runs-on: blacksmith-6vcpu-macos-26
     steps:
@@ -43,7 +44,8 @@ jobs:
   linux:
     needs: vouch
     name: Format, lint and test on Linux
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    # GitHub's own runner, for pull requests and main alike.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # OpenSSL for the encrypted store's SQLCipher.
@@ -70,7 +72,7 @@ jobs:
   ios:
     needs: vouch
     name: iOS targets and XCFramework
-    # Main only, on Blacksmith: a pull request is checked on Linux, on GitHub's own runners.
+    # Main only, on Blacksmith, as the check above. A pull request is checked on Linux.
     if: github.event_name != 'pull_request'
     runs-on: blacksmith-6vcpu-macos-26
     steps:

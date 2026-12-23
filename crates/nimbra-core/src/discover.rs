@@ -14,6 +14,8 @@
 //! - Looking up the domain's MX records sends the domain to the system's own DNS resolver,
 //!   as any app looking up a name does (see `dns`). The answer is not trusted further than
 //!   choosing which provider to suggest: its host names are checked like any other.
+//! - The presets (`known`) also say that a provider has no JMAP: `jmap::discover` does not
+//!   look one up for them, so no DNS answer can send their passwords elsewhere.
 //! - Asking Thunderbird's ISPDB sends Mozilla the domain only, never the full address; a
 //!   domain whose mail server is Google, Microsoft, iCloud or Zoho is not sent at all. The
 //!   lookup by mail server sends only the mail server's domain.

@@ -94,7 +94,8 @@ pub fn imap_connection(
         account.email.clone(),
         servers.clone(),
         credential.clone(),
-    );
+    )
+    .with_mailboxes(account.mailboxes.clone());
     if account.kind() != Kind::Microsoft {
         return Some(contacts::wrap(own, &account.email));
     }
@@ -168,7 +169,8 @@ pub fn check_password(
 pub fn jmap_connection(account: &AccountRef, token: Option<String>) -> Option<Arc<mail::Client>> {
     let server = account.jmap.clone()?;
     Some(contacts::wrap(
-        jmap::Client::new(account.id.clone(), account.email.clone(), server, token?),
+        jmap::Client::new(account.id.clone(), account.email.clone(), server, token?)
+            .with_mailboxes(account.mailboxes.clone()),
         &account.email,
     ))
 }
@@ -180,26 +182,24 @@ pub fn gmail_connection(
     account: &AccountRef,
 ) -> Arc<mail::Client> {
     contacts::wrap(
-        gmail::Client::new(config, token, account.id.clone()).with_address(&account.email),
+        gmail::Client::new(config, token, account.id.clone())
+            .with_address(&account.email)
+            .with_mailboxes(&account.mailboxes),
         &account.email,
     )
 }
 
-/// Signs an account out for good, as removing it or signing out does: first ends its
-/// sign-in at the provider where the provider allows it (Google: the refresh token is
-/// revoked), then forgets everything kept of it (`forget_secrets_and_mail`). Microsoft has
-/// no way for an installed app to end one refresh token, and a password stays the user's
-/// at their provider: for those the copy on this device is deleted. Not for a duplicate
-/// sign-in being dropped, which shares its Google grant with the account that stays.
-/// Blocking (Keychain, disk; network: Google).
+/// Signs an account out on this device, as removing it or signing out does: forgets
+/// everything kept of it here (`forget_secrets_and_mail`). Its sign-in at the provider is
+/// left alone: Google ends the whole grant when one token is revoked, which would sign the
+/// same account out of Nimbra on every other device too. Blocking (Keychain, disk).
 pub fn sign_out(id: &str) {
-    gmail::revoke_refresh_token(id);
     forget_secrets_and_mail(id);
 }
 
 /// Deletes what the device keeps of an account: its sign-ins, password, API token, push
-/// key and S/MIME certificate in the Keychain, and its encrypted store. Nothing at the
-/// provider changes (`sign_out` ends the sign-in there first). Blocking (Keychain, disk).
+/// key, S/MIME certificate and OpenPGP key in the Keychain, and its encrypted store. Nothing at the
+/// provider changes. Blocking (Keychain, disk).
 pub fn forget_secrets_and_mail(id: &str) {
     gmail::forget_refresh_token(id);
     servers::forget_password(id);
@@ -207,6 +207,7 @@ pub fn forget_secrets_and_mail(id: &str) {
     jmap::forget_token(id);
     crate::push::forget_secrets(id);
     crate::smime::remove(id);
+    crate::openpgp::remove(id);
     store::wipe(id);
 }
 
@@ -428,17 +429,23 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
 }
 
 /// Takes an account out of the settings: its entry, its signatures, its label colours, its
-/// own "Keep mail on this Mac for", its S/MIME defaults, and its place as the default
-/// account. The last account on going, the first one turned off comes on.
+/// own "Keep mail on this Mac for", its S/MIME and OpenPGP defaults and chosen standard,
+/// its Always Bcc, and its place as the default account. The last account on going, the first one turned off comes on.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
     settings.off_accounts.remove(id);
     settings.keep_one_on();
     settings.muted_accounts.remove(id);
+    settings.inbox_categories.remove(id);
+    settings.important_only.remove(id);
+    settings.sort_on_gmail.remove(id);
     settings.forget_signatures(id);
     settings.forget_label_colors(id);
     settings.keep_mail_for.remove(id);
     settings.smime.remove(id);
+    settings.openpgp.remove(id);
+    settings.scheme.remove(id);
+    settings.always_bcc.remove(id);
     if settings.default_account.as_deref() == Some(id) {
         settings.default_account = None;
     }
@@ -484,6 +491,7 @@ mod tests {
         AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: id.into(),
@@ -547,12 +555,21 @@ mod tests {
             ..Settings::default()
         };
         let id = settings.add_signature("c1").unwrap();
+        settings.set_scheme_of("c1", Some(crate::protection::Scheme::OpenPgp));
+        settings.set_scheme_of("b1", Some(crate::protection::Scheme::Smime));
+        settings.set_always_bcc_of("c1", &["crm@example.com".to_string()]);
         assert!(turn_off(&mut settings, "b1"));
         assert!(turn_off(&mut settings, "c1"));
         // Removed while off, it goes for good.
         remove(&mut settings, "c1");
         assert!(!settings.is_off("c1"));
         assert!(settings.signature(&id).is_none());
+        assert_eq!(settings.scheme_of("c1"), None);
+        assert!(settings.always_bcc_of("c1").is_empty());
+        assert_eq!(
+            settings.scheme_of("b1"),
+            Some(crate::protection::Scheme::Smime)
+        );
         // The last one on going, the first one off comes on and is shown.
         remove(&mut settings, "a1");
         assert_eq!(settings.accounts, [account("b1", "b@example.com")]);
@@ -824,6 +841,7 @@ mod tests {
         let account = |servers: bool, oauth: Option<&str>, jmap: bool| AccountRef {
             space: None,
             shared_mailboxes: Vec::new(),
+            mailboxes: Default::default(),
             nickname: String::new(),
             color: None,
             id: "a".into(),

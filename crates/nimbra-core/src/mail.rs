@@ -107,6 +107,8 @@ impl View {
             View::Updates => 2,
             View::Promotions => 3,
             View::Social => 4,
+            View::Other => 17,
+            View::Priority => 18,
             View::Starred => 5,
             View::Snoozed => 6,
             View::Reminders => 15,
@@ -142,6 +144,8 @@ impl View {
             14 => View::Trash,
             15 => View::Reminders,
             16 => View::Scheduled,
+            17 => View::Other,
+            18 => View::Priority,
             100..10_000 => View::Label(number - 100),
             _ => View::Inbox,
         }
@@ -152,7 +156,13 @@ impl View {
     pub fn gmail_only(self) -> bool {
         matches!(
             self.base(),
-            View::Primary | View::Updates | View::Promotions | View::Social | View::Important
+            View::Primary
+                | View::Updates
+                | View::Promotions
+                | View::Social
+                | View::Other
+                | View::Priority
+                | View::Important
         )
     }
 
@@ -167,9 +177,19 @@ impl View {
             View::Every(_) => return None,
             View::Inbox => has("INBOX"),
             View::Primary => has("INBOX") && has("CATEGORY_PERSONAL"),
-            View::Updates => has("INBOX") && has("CATEGORY_UPDATES"),
+            View::Updates => {
+                has("INBOX")
+                    && (has("CATEGORY_UPDATES") || has("CATEGORY_FORUMS") || has("CATEGORY_SOCIAL"))
+            }
             View::Promotions => has("INBOX") && has("CATEGORY_PROMOTIONS"),
             View::Social => has("INBOX") && has("CATEGORY_SOCIAL"),
+            View::Priority => has("INBOX") && (has("CATEGORY_PERSONAL") || has("CATEGORY_UPDATES")),
+            View::Other => {
+                has("INBOX")
+                    && !has("CATEGORY_PERSONAL")
+                    && !has("CATEGORY_UPDATES")
+                    && labels.iter().any(|l| l.starts_with("CATEGORY_"))
+            }
             View::Starred => has("STARRED"),
             View::Drafts => has("DRAFT"),
             View::Sent => has("SENT"),
@@ -224,9 +244,13 @@ impl View {
     /// mailboxes that are searches).
     fn own_label<'a>(&self, label_id: Option<&'a str>) -> Option<&'a str> {
         match self {
-            View::Inbox | View::Primary | View::Updates | View::Promotions | View::Social => {
-                Some("INBOX")
-            }
+            View::Inbox
+            | View::Primary
+            | View::Updates
+            | View::Promotions
+            | View::Social
+            | View::Other
+            | View::Priority => Some("INBOX"),
             View::Starred => Some("STARRED"),
             View::Drafts => Some("DRAFT"),
             View::Sent => Some("SENT"),
@@ -532,6 +556,56 @@ pub(crate) fn delivered() {
     }
 }
 
+/// A row, fresh, for either kind of id: a thread's (`Provider::summary`), or for a message
+/// row's (`message_row_id`) that message's alone, from its thread's (`Provider::
+/// message_rows`). Blocking (network, as the one it asks).
+pub fn row_of(client: &Client, id: &str, recipient: bool) -> Result<Summary> {
+    let Some((thread, _)) = message_row(id) else {
+        return client.summary(id, recipient);
+    };
+    client
+        .message_rows(&[thread.to_string()], recipient)?
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|row| row.id == id)
+        .ok_or_else(|| anyhow!(Answered::gone("That message is not here any more.")))
+}
+
+/// `row_of` for several ids of either kind, in the order given: each its row, or `None` when
+/// it is gone. Threads are asked for together (`Provider::summaries`), and so are the
+/// threads of the message rows. Blocking (network).
+pub fn rows_of(client: &Client, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
+    let (messages, threads): (Vec<&String>, Vec<&String>) =
+        ids.iter().partition(|id| is_message_row(id));
+    let threads: Vec<String> = threads.into_iter().cloned().collect();
+    let mut found = std::collections::HashMap::new();
+    if !threads.is_empty() {
+        let rows = client.summaries(&threads, recipient)?;
+        found.extend(threads.into_iter().zip(rows));
+    }
+    if !messages.is_empty() {
+        let mut of: Vec<String> = messages
+            .iter()
+            .map(|id| thread_of_row(id).to_string())
+            .collect();
+        of.sort();
+        of.dedup();
+        for row in client
+            .message_rows(&of, recipient)?
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            found.insert(row.id.clone(), Some(row));
+        }
+    }
+    Ok(ids
+        .iter()
+        .map(|id| found.get(id).cloned().flatten())
+        .collect())
+}
+
 /// Whether what was asked for is not on the server (sent or deleted, say).
 pub fn is_gone(error: &anyhow::Error) -> bool {
     error.is::<DraftGone>()
@@ -600,7 +674,7 @@ pub struct Draft {
     /// The draft's HTML, when it was written with formatting.
     pub html: Option<String>,
     pub reply: Option<ReplyTo>,
-    /// The S/MIME protection it was saved asking for.
+    /// The protection it was saved asking for (S/MIME or OpenPGP).
     pub protection: crate::smime::Protection,
 }
 
@@ -694,7 +768,7 @@ pub struct Outgoing {
     /// Reply-To.
     #[serde(default)]
     pub reply_to: Option<Person>,
-    /// Signed and/or encrypted with S/MIME (`smime::seal`).
+    /// Signed and/or encrypted, with S/MIME or OpenPGP (`protection::seal`).
     #[serde(default)]
     pub protection: crate::smime::Protection,
 }
@@ -707,6 +781,8 @@ pub struct OutgoingFile {
     #[serde(with = "file_bytes")]
     pub bytes: Vec<u8>,
 }
+
+pub(crate) mod header_protection;
 
 /// A file's bytes as base64 text: as a list of numbers, the JSON a message being sent is
 /// kept as was 3.5 times their size. Reads that list too, from what was kept before.
@@ -945,6 +1021,88 @@ fn message_as_is(bytes: &[u8], boundary: &str) -> Option<(&'static str, String)>
     Some((encoding, out))
 }
 
+/// Text as a quoted-printable body (RFC 2045), each line ending CRLF: how mail programs
+/// send text, where base64 text is what spam filters score as disguised. Lines end at
+/// `\n` (with or without its `\r`); a stray `\r` and every byte that is not printable
+/// ASCII is escaped, as are a line's trailing blank and the "F" of a "From " starting
+/// one, so that nothing on the way changes it (or breaks a signature over it).
+pub(crate) fn push_quoted_printable(out: &mut String, text: &str) {
+    // At most 76 characters a line, a soft break's "=" included.
+    const WIDTH: usize = 76;
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        if line.is_empty() && lines.peek().is_none() {
+            break;
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let bytes = line.as_bytes();
+        let mut width = 0;
+        for (at, &byte) in bytes.iter().enumerate() {
+            let last = at + 1 == bytes.len();
+            let plain = match byte {
+                b' ' | b'\t' => !last,
+                b'F' => !(at == 0 && line.starts_with("From ")),
+                b'=' => false,
+                33..=126 => true,
+                _ => false,
+            };
+            let size = if plain { 1 } else { 3 };
+            // Only the line's last character may end it without room for a soft break.
+            let room = if last { WIDTH } else { WIDTH - 1 };
+            if width + size > room {
+                out.push_str("=\r\n");
+                width = 0;
+            }
+            if plain {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("={byte:02X}"));
+            }
+            width += size;
+        }
+        out.push_str("\r\n");
+    }
+}
+
+/// The Subject header, CRLF included: as typed when that is plain ASCII, as mail programs
+/// send it (an encoded one that needs no encoding is a spam sign), else as encoded words;
+/// folded at its spaces so that its lines stay short.
+pub(crate) fn subject_header(subject: &str) -> String {
+    let plain = subject.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+        && !subject.contains("=?")
+        && subject.split(' ').all(|word| word.len() < 900);
+    let words = if plain {
+        subject.to_string()
+    } else {
+        encoded_words(subject)
+    };
+    let mut header = String::from("Subject:");
+    let mut width = header.len();
+    for (index, word) in words.split(' ').enumerate() {
+        if index > 0 && width + 1 + word.len() > 78 {
+            header.push_str("\r\n");
+            width = 0;
+        }
+        header.push(' ');
+        header.push_str(word);
+        width += 1 + word.len();
+    }
+    header.push_str("\r\n");
+    header
+}
+
+/// A file name parameter (`name` or `filename`): quoted when the name is plain ASCII, as
+/// mail programs write it (filters can take a file with no plain name for a disguised
+/// one), else in RFC 2231's percent-encoded `*=UTF-8''` form.
+fn file_name_parameter(key: &str, name: &str) -> String {
+    if name.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{key}=\"{quoted}\"")
+    } else {
+        format!("{key}*=UTF-8''{}", encode_filename(name))
+    }
+}
+
 /// RFC 2231 file name parameter value: percent-encoded UTF-8.
 pub(crate) fn encode_filename(name: &str) -> String {
     name.bytes()
@@ -1062,19 +1220,21 @@ impl Outgoing {
             .from
             .as_ref()
             .map_or(keys.address(), |from| from.address.as_str());
-        self.build(self.from.as_ref(), sender, draft, extra, keys)
+        self.build("", self.from.as_ref(), sender, draft, extra, keys)
     }
 
-    /// The message, with a From header for `from` when given; sealed as from `sender`.
+    /// The message: `prelude` (headers that come first), a From header for `from` when
+    /// given, the rest; sealed as from `sender`, with its headers protected when it is
+    /// encrypted (`header_protection`).
     fn build(
         &self,
+        prelude: &str,
         from: Option<&Person>,
         sender: &str,
         draft: bool,
         extra: &[OutgoingFile],
         keys: &crate::smime::Keys,
     ) -> Result<Vec<u8>> {
-        use base64::engine::general_purpose::STANDARD;
         let (to, cc, bcc) = match self.recipients() {
             Ok(lists) => lists,
             Err(_) if draft => {
@@ -1097,12 +1257,25 @@ impl Outgoing {
             }
             None => (None, Vec::new()),
         };
+        // Encrypted: the main text and HTML show the hidden Subject to programs that know
+        // nothing of header protection (its Legacy Display Element).
+        let protect_headers = header_protection::applies(self.protection, draft);
+        let subject = clean_header(&self.subject);
+        let html = match html {
+            Some(html) if protect_headers => Some(header_protection::legacy_html(&subject, &html)),
+            html => html,
+        };
+        let legacy = if protect_headers {
+            header_protection::LEGACY_DISPLAY
+        } else {
+            ""
+        };
         let size: u64 = files.iter().map(|f| f.bytes.len() as u64).sum::<u64>()
             + pictures.iter().map(|p| p.bytes.len() as u64).sum::<u64>();
         if size > ATTACHMENT_LIMIT {
             bail!("Attachments are over Gmail’s 25 MB limit.");
         }
-        let mut message = String::new();
+        let mut message = prelude.to_string();
         if let Some(from) = from {
             message.push_str(&format!("From: {}\r\n", from_header(from)?));
         }
@@ -1114,11 +1287,7 @@ impl Outgoing {
                 message.push_str(&format!("{name}: {}\r\n", list.join(", ")));
             }
         }
-        // Encoded-word form keeps the header ASCII and free of line breaks whatever was typed.
-        message.push_str(&format!(
-            "Subject: =?UTF-8?B?{}?=\r\n",
-            STANDARD.encode(clean_header(&self.subject))
-        ));
+        message.push_str(&subject_header(&subject));
         if let Some(reply) = &self.reply
             && is_message_id(&reply.message_id)
         {
@@ -1132,14 +1301,19 @@ impl Outgoing {
         if draft && self.protection.any() {
             message.push_str(&format!(
                 "{}: {}\r\n",
-                crate::smime::PROTECTION_HEADER,
+                crate::protection::PROTECTION_HEADER,
                 self.protection.header_value()
             ));
         }
-        message.push_str("MIME-Version: 1.0\r\n");
-        // The body, with its own Content-* headers: what S/MIME signs and encrypts.
+        // The body, with its own Content-* headers: what S/MIME or OpenPGP signs and
+        // encrypts.
         let mut entity = String::new();
         let text = self.body.replace("\r\n", "\n").replace('\n', "\r\n");
+        let text = if protect_headers {
+            header_protection::legacy_text(&subject, &text)
+        } else {
+            text
+        };
         let body_part = |message: &mut String| -> Result<()> {
             match &html {
                 Some(html) => {
@@ -1148,9 +1322,11 @@ impl Outgoing {
                         "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n"
                     ));
                     message.push_str(&format!("--{boundary}\r\n"));
-                    message.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
-                    message.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-                    push_base64(message, text.as_bytes());
+                    message.push_str(&format!(
+                        "Content-Type: text/plain; charset=UTF-8{legacy}\r\n"
+                    ));
+                    message.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                    push_quoted_printable(message, &text);
                     message.push_str(&format!("--{boundary}\r\n"));
                     // With pictures: the HTML and its pictures together (multipart/related).
                     let related = if pictures.is_empty() {
@@ -1164,9 +1340,11 @@ impl Outgoing {
                         ));
                         message.push_str(&format!("--{related}\r\n"));
                     }
-                    message.push_str("Content-Type: text/html; charset=UTF-8\r\n");
-                    message.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-                    push_base64(message, html.as_bytes());
+                    message.push_str(&format!(
+                        "Content-Type: text/html; charset=UTF-8{legacy}\r\n"
+                    ));
+                    message.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                    push_quoted_printable(message, html);
                     if let Some(related) = &related {
                         for picture in &pictures {
                             message.push_str(&format!("--{related}\r\n"));
@@ -1181,9 +1359,11 @@ impl Outgoing {
                     message.push_str(&format!("--{boundary}--\r\n"));
                 }
                 None => {
-                    message.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
-                    message.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-                    push_base64(message, text.as_bytes());
+                    message.push_str(&format!(
+                        "Content-Type: text/plain; charset=UTF-8{legacy}\r\n"
+                    ));
+                    message.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                    push_quoted_printable(message, &text);
                 }
             }
             Ok(())
@@ -1220,11 +1400,14 @@ impl Outgoing {
                     None if mime == "message/rfc822" => "application/octet-stream",
                     _ => mime,
                 };
-                let encoded = encode_filename(&name);
                 entity.push_str(&format!("--{boundary}\r\n"));
-                entity.push_str(&format!("Content-Type: {mime}; name*=UTF-8''{encoded}\r\n"));
                 entity.push_str(&format!(
-                    "Content-Disposition: attachment; filename*=UTF-8''{encoded}\r\n"
+                    "Content-Type: {mime}; {}\r\n",
+                    file_name_parameter("name", &name)
+                ));
+                entity.push_str(&format!(
+                    "Content-Disposition: attachment; {}\r\n",
+                    file_name_parameter("filename", &name)
                 ));
                 match whole {
                     Some((encoding, text)) => {
@@ -1239,13 +1422,27 @@ impl Outgoing {
             }
             entity.push_str(&format!("--{boundary}--\r\n"));
         }
-        let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
-        let entity = crate::smime::seal(
+        let recipients: Vec<String> = to.into_iter().chain(cc).collect();
+        let (mut message, entity) = if protect_headers {
+            header_protection::protect(&message, &entity)
+        } else {
+            (message, entity)
+        };
+        // The account's public key, on mail it signs or encrypts with OpenPGP only. Outer
+        // headers only: Autocrypt is read from the message as it travels.
+        if let Some(autocrypt) =
+            crate::openpgp::autocrypt::outgoing(self.protection, keys, sender, draft)
+        {
+            message.push_str(&format!("Autocrypt: {autocrypt}\r\n"));
+        }
+        message.push_str("MIME-Version: 1.0\r\n");
+        let entity = crate::protection::seal(
             entity.into_bytes(),
             self.protection,
             keys,
             sender,
             &recipients,
+            &bcc,
             draft,
         )?;
         let mut message = message.into_bytes();
@@ -1290,14 +1487,11 @@ impl Outgoing {
         }
         let sender = from.address.clone();
         let from = from_header(from)?;
-        let body = self.build(None, &sender, draft, extra, keys)?;
-        let mut message = format!(
+        let prelude = format!(
             "From: {from}\r\nDate: {}\r\nMessage-ID: {message_id}\r\n",
             chrono::Local::now().to_rfc2822()
-        )
-        .into_bytes();
-        message.extend_from_slice(&body);
-        Ok(message)
+        );
+        self.build(&prelude, None, &sender, draft, extra, keys)
     }
 }
 
@@ -1839,11 +2033,17 @@ pub enum View {
     /// `View::ALL_INBOXES`, every account's Inbox.
     Every(usize),
     Inbox,
-    /// Gmail's inbox categories.
+    /// The inbox categories (`CategoryStyle::Categories`): People (Gmail's Primary),
+    /// Notifications (Gmail's Updates, Forums and Social together), Newsletters (Gmail's
+    /// Promotions). Social is Gmail's alone, in no list of mailboxes.
     Primary,
     Updates,
     Promotions,
     Social,
+    /// In the Important & Other style (`CategoryStyle::ImportantOther`): Important, the
+    /// inbox's People and its one-off system mail (Gmail's Updates); Other, the rest.
+    Priority,
+    Other,
     /// One of the user's own labels, by position in the fetched label list.
     Label(usize),
     /// Results of a search; the query travels alongside.
@@ -1919,6 +2119,30 @@ pub struct Label {
     /// `false` for the user's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed: bool,
+    /// What it is on the server: a folder (or Gmail's label, Proton's place), or a tag the
+    /// server keeps as a keyword on each message (IMAP, `Provider::keeps_tags`). A tag
+    /// never moves a message: adding or removing it leaves the message where it is.
+    #[serde(default, skip_serializing_if = "LabelKind::is_folder")]
+    pub kind: LabelKind,
+}
+
+/// What a label is on the server (`Label::kind`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LabelKind {
+    /// A folder, or a label the server keeps as one (Gmail's, Proton Bridge's).
+    #[default]
+    Folder,
+    /// A tag kept as an IMAP keyword on each message: any number per message, and adding
+    /// or removing one never moves the message.
+    Tag,
+}
+
+impl LabelKind {
+    /// Whether it is a folder (`LabelKind::Folder`).
+    pub fn is_folder(&self) -> bool {
+        *self == LabelKind::Folder
+    }
 }
 
 impl Label {
@@ -1931,7 +2155,21 @@ impl Label {
             proton: None,
             shared: None,
             fixed: false,
+            kind: LabelKind::Folder,
         }
+    }
+
+    /// A tag (`LabelKind::Tag`) without a colour.
+    pub fn tag(id: impl Into<String>, name: impl Into<String>) -> Label {
+        Label {
+            kind: LabelKind::Tag,
+            ..Label::new(id, name)
+        }
+    }
+
+    /// Whether it is a tag (`LabelKind::Tag`) rather than a folder.
+    pub fn is_tag(&self) -> bool {
+        self.kind == LabelKind::Tag
     }
 
     /// Whether its count is every thread rather than the unread ones: a shared mailbox's
@@ -2117,6 +2355,11 @@ pub struct Summary {
     /// learn them as the row is fetched. Not kept with the row: what was learnt is kept.
     #[serde(skip)]
     pub people: Vec<Met>,
+    /// What each message's headers say it is (`sorting::shape`), for the Split Inbox of an
+    /// account whose server has no categories (`sorting::sort`). Not kept with the row: its
+    /// category is. `None` for one whose headers are not read yet.
+    #[serde(skip)]
+    pub shapes: Vec<Option<crate::sorting::Shape>>,
 }
 
 /// The people of one message, for address suggestions (`contacts.rs`).
@@ -2126,7 +2369,8 @@ pub struct Met {
     pub to: Vec<Person>,
     pub cc: Vec<Person>,
     pub timestamp_ms: i64,
-    /// Sent from the account (in Sent). One from its own address counts as well.
+    /// Sent from the account (in Sent). Its own address in From says nothing: anyone can
+    /// write it.
     #[serde(default)]
     pub sent: bool,
 }
@@ -2220,6 +2464,10 @@ pub struct Message {
     /// to self as received, and anything not known is false, so the account's picture shows
     /// on it only as `accounts::Held::Received` allows.
     pub own_copy: bool,
+    /// Written but not sent, whoever wrote it (Nimbra, an assistant, another mail app): its
+    /// labels say so (`is_unsent`). An app says it on the message, which otherwise looks just
+    /// like one that was sent (`own_copy` is true for both).
+    pub draft: bool,
     /// Not read yet: no copy of it that arrived is (the account's own Sent or Drafts copy never counts).
     /// Set by the backend; a thread opens on these (`listing::Earlier::expanded`).
     pub unread: bool,
@@ -2229,6 +2477,9 @@ pub struct Message {
     pub bin: Option<Bin>,
     /// Its S/MIME signature and encryption, as checked when it was read.
     pub security: crate::smime::Security,
+    /// The Subject its encryption hid, when it carries protected headers (OpenPGP's Memory
+    /// Hole or RFC 9788): shown in place of the outer one (`listing::Row::fill`).
+    pub protected_subject: Option<String>,
 }
 
 /// The most an empty of Trash or Spam deletes at once (`Provider::empty_bin`): what is past
@@ -2265,6 +2516,14 @@ impl Bin {
             _ => None,
         }
     }
+}
+
+/// Whether a message's labels (`Summary::message_labels`) say it was written but not sent:
+/// it is in Drafts, and not in Sent too (some apps leave the draft behind once it is sent,
+/// with the Message-ID of the copy in Sent).
+pub fn is_unsent(labels: &[String]) -> bool {
+    let has = |label: &str| labels.iter().any(|l| l == label);
+    has("DRAFT") && !has("SENT")
 }
 
 /// `"Mira Kovač" <mira@example.com>` becomes `Mira Kovač`; a bare address stays as is.
@@ -2451,6 +2710,19 @@ impl SearchCount {
     };
 }
 
+/// Filing after the server accepted a message. None of these outcomes calls for resending.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SentCopy {
+    /// The provider handles filing itself.
+    ProviderManaged,
+    /// Found by Message-ID or accepted by IMAP APPEND.
+    Confirmed,
+    /// Accepted, with the original kept in the account store for an IMAP-only retry.
+    SavedLocally,
+    /// Accepted for delivery, but the copy could not be confirmed.
+    Unconfirmed,
+}
+
 /// A connection to one account's mail, whichever provider it is with. Blocking: the app
 /// calls it from background threads. Ids (threads, messages, drafts, labels) are the
 /// provider's, and only ever handed back to the connection that gave them.
@@ -2477,8 +2749,30 @@ pub trait Provider: Send + Sync {
     }
     /// Changes asked for so far, so that what was listed before one is known to be old.
     fn writes(&self) -> u64;
+    /// Bytes of messages fetched whole so far (IMAP's), for the background fill's daily
+    /// budget (`mailstore::Pace::daily_bytes`). 0 where none is counted. Not blocking.
+    fn downloaded(&self) -> u64 {
+        0
+    }
     /// Forgets the list rows kept in memory.
     fn forget_rows(&self);
+    /// Sorts the inbox into the Split Inbox with what the account knows of people
+    /// (`sorting::sort`), where the server has no categories of its own (IMAP, JMAP). The
+    /// default does nothing.
+    fn sort_with(&self, _contacts: &std::sync::Arc<crate::contacts::Contacts>) {}
+    /// Whether the account's Split Inbox is on (`Settings::has_split`): off until told, and
+    /// only then does a provider do what costs requests or changes mail for it. JMAP reads
+    /// and sorts inbox pages, IMAP reads the headers of an inbox indexed before again, and
+    /// Gmail moves automated mail out of its Primary. The default does nothing.
+    fn sort_inbox(&self, _on: bool) {}
+    /// The Split Inbox category the user put a sender in (bare address), if any.
+    fn chosen_category(&self, _address: &str) -> Option<crate::sorting::Category> {
+        None
+    }
+    /// Puts a sender in a Split Inbox category, or back to the one their mail says
+    /// (`None`): kept by `contacts::Learning`, and the provider has their threads sorted
+    /// again (the change feed tells of them).
+    fn choose_category(&self, _address: &str, _category: Option<crate::sorting::Category>) {}
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     fn keep_rows_in(&self, store: &std::sync::Arc<crate::store::Store>);
     /// Looks in the account's mail store for the rows of threads that have not moved since
@@ -2625,7 +2919,8 @@ pub trait Provider: Send + Sync {
     /// Whether threads have files attached and invitations (`Summary::has_attachments`,
     /// `Summary::has_invite`), for rows that do not say: `ids` are a run of a mailbox's
     /// rows (`view`, and `label_id` as for `threads_page`) in their listed order, the
-    /// newest of them dated `newest_ms`. Each `None` when not known. Asked apart from the
+    /// newest of them dated `newest_ms`: threads, or message rows (`messages_page`), each
+    /// then about its message alone. Each `None` when not known. Asked apart from the
     /// rows, so a page never waits for it.
     /// - Gmail: one `has:attachment` list of the same mailbox (`gmail::Client::
     ///   attachment_flags`), then a `filename:ics` one when any has files, at most two
@@ -2654,6 +2949,30 @@ pub trait Provider: Send + Sync {
     }
     /// A thread's messages, oldest first.
     fn thread(&self, id: &str) -> Result<Vec<Message>>;
+    /// `thread` for each of several threads, for the background fill (`mailstore::Backfill`):
+    /// a result for each id, in order, or for the first few, up to and with one that
+    /// failed. Servers that fetch many messages in a request (IMAP) do; the others ask for
+    /// each thread on its own, stopping at a failure. Blocking (network).
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        let mut all = Vec::new();
+        for id in ids {
+            let thread = crate::quota::go_on()
+                .map_err(anyhow::Error::from)
+                .and_then(|()| self.thread(id));
+            let failed = thread.is_err();
+            all.push(thread);
+            if failed {
+                break;
+            }
+        }
+        all
+    }
+    /// How many threads one step of the background fill fetches the messages of
+    /// (`threads`): more where they come in a few requests whatever their number (IMAP).
+    /// Not blocking.
+    fn fill_threads(&self) -> usize {
+        10
+    }
     /// An attachment's content; with `ORIGINAL`, the whole message as it arrived.
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>>;
     /// Archives, trashes, stars, marks read… a thread; given a message row's id
@@ -2696,8 +3015,28 @@ pub trait Provider: Send + Sync {
     }
     /// Sends a draft as it is saved.
     fn send_saved_draft(&self, id: &str) -> Result<()>;
+    /// The same, saying what became of its copy in Sent. Blocking (network).
+    fn send_saved_with_copy(&self, id: &str) -> Result<SentCopy> {
+        self.send_saved_draft(id)?;
+        Ok(SentCopy::ProviderManaged)
+    }
     fn delete_draft(&self, id: &str) -> Result<()>;
     fn send_message(&self, outgoing: &Outgoing) -> Result<()>;
+    /// Files in Sent the copies an IMAP account kept of messages it sent (`SavedLocally`),
+    /// never sending one again; for when the user reloads Sent. `None`: there were none.
+    /// Blocking (network).
+    fn retry_sent_copies(&self) -> Option<SentCopy> {
+        None
+    }
+    /// Sends a message (and deletes its draft, when it has one) once, saying what became of
+    /// its copy in Sent apart from whether it was sent. Blocking (network).
+    fn send_with_copy(&self, draft: Option<&str>, outgoing: &Outgoing) -> Result<SentCopy> {
+        match draft {
+            Some(id) => self.send_draft(id, outgoing)?,
+            None => self.send_message(outgoing)?,
+        }
+        Ok(SentCopy::ProviderManaged)
+    }
     /// Deletes a thread for good; given a message row's id (`message_row_id`), only that
     /// message.
     fn delete_thread(&self, id: &str) -> Result<()>;
@@ -2746,7 +3085,28 @@ pub trait Provider: Send + Sync {
     fn folders_only(&self) -> bool {
         false
     }
+    /// The folder doing each job that Settings can give another one (`settings::Mailboxes`),
+    /// named as it would be as one of the user's labels: its label id then, which is what
+    /// Settings keeps, and its path. Not blocking: what is known so far, empty before the
+    /// folders are listed, and where those jobs are the server's own (Gmail's labels).
+    fn role_folders(&self) -> Vec<(Role, Label)> {
+        Vec::new()
+    }
     fn create_label(&self, name: &str) -> Result<Label>;
+    /// Whether the account keeps tags (`LabelKind::Tag`) beside its folders: an IMAP server
+    /// that lets a client make its own keywords (INBOX's PERMANENTFLAGS has `\*`), and is
+    /// neither Gmail nor Proton Mail Bridge nor seen to keep each message in one folder.
+    /// `labels` then lists its tags after its folders, and a tag's id may be added or
+    /// removed with `relabel` like a label's, without moving anything. Not blocking: what
+    /// is known so far (`false` before the inbox was first opened).
+    fn keeps_tags(&self) -> bool {
+        false
+    }
+    /// A new tag called `name` (`Label::tag`), only where `keeps_tags`. Nothing is written
+    /// to the server until a message gets it. Not blocking.
+    fn create_tag(&self, _name: &str) -> Result<Label> {
+        anyhow::bail!("This mail server does not keep tags.")
+    }
     fn rename_label(&self, id: &str, name: &str) -> Result<()>;
     /// Whether the server keeps label colours (Gmail): a colour is then set with
     /// `set_label_color` and read back in `Label::color`. Elsewhere the app keeps it
@@ -3292,8 +3652,8 @@ mod tests {
                      Message-ID: <inner@example.com>\nContent-Type: text/plain\n\nHello there.\n";
         let (text, raw) = forward_with(inner.as_bytes());
         assert!(text.contains(
-            "Content-Type: message/rfc822; name*=UTF-8''Inner.eml\r\n\
-             Content-Disposition: attachment; filename*=UTF-8''Inner.eml\r\n\
+            "Content-Type: message/rfc822; name=\"Inner.eml\"\r\n\
+             Content-Disposition: attachment; filename=\"Inner.eml\"\r\n\
              Content-Transfer-Encoding: 7bit\r\n\r\n"
         ));
         // As it was, its line ends CRLF.
@@ -3349,8 +3709,8 @@ mod tests {
             let (text, raw) = forward_with(&inner);
             assert!(!text.contains("message/rfc822"), "{text}");
             assert!(text.contains(
-                "Content-Type: application/octet-stream; name*=UTF-8''Inner.eml\r\n\
-                 Content-Disposition: attachment; filename*=UTF-8''Inner.eml\r\n\
+                "Content-Type: application/octet-stream; name=\"Inner.eml\"\r\n\
+                 Content-Disposition: attachment; filename=\"Inner.eml\"\r\n\
                  Content-Transfer-Encoding: base64\r\n"
             ));
             // The whole message is 7-bit, and the file reads back byte for byte.
@@ -4215,5 +4575,97 @@ mod tests {
             vec![person("Ana", "ana@x.test"), person("Ben", "ben@x.test")]
         );
         assert!(Cast::of(&[]).is_empty());
+    }
+
+    /// What a spam filter reads (issue 1115): an ASCII subject, text and file name go as
+    /// they are, without base64; and every part reads back as it was written.
+    #[test]
+    fn plain_mail_with_a_file_is_written_as_mail_programs_write_it() {
+        let mail = Outgoing {
+            to: "ana@example.com".into(),
+            subject: "test message".into(),
+            body: "Hi Ana,\nthe file.".into(),
+            html: Some("<p>Hi Ana,<br>the file.</p>".into()),
+            files: vec![OutgoingFile {
+                name: "notes.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"notes".to_vec(),
+            }],
+            ..Outgoing::default()
+        };
+        let raw = mail
+            .to_rfc822(false, &[], &crate::smime::Keys::none())
+            .unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
+        assert!(text.contains("\r\nSubject: test message\r\n"), "{text}");
+        assert!(text.contains("Content-Type: text/plain; name=\"notes.txt\"\r\n"));
+        assert!(text.contains("Content-Disposition: attachment; filename=\"notes.txt\"\r\n"));
+        assert!(text.contains("\r\n\r\nHi Ana,\r\nthe file.\r\n--alt-"));
+        assert!(text.contains("\r\n\r\n<p>Hi Ana,<br>the file.</p>\r\n--alt-"));
+        assert_eq!(text.matches("quoted-printable").count(), 2);
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.subject(), Some("test message"));
+        assert_eq!(parsed.body_text(0).unwrap(), "Hi Ana,\r\nthe file.");
+        let file = parsed.attachments().next().unwrap();
+        assert_eq!(file.attachment_name(), Some("notes.txt"));
+        assert_eq!(file.decoded().as_ref(), b"notes");
+    }
+
+    #[test]
+    fn text_that_is_not_plain_ascii_reads_back_byte_for_byte() {
+        let long = "word ".repeat(40);
+        let body = format!(
+            "Grüße aus Wien = 100%\nFrom here on\ntrailing \n\ttab\t\n{long}\n.\n\nend\r\nlone\rcr"
+        );
+        let mail = Outgoing {
+            to: "ana@example.com".into(),
+            subject: "Grüße".into(),
+            body: body.clone(),
+            files: vec![OutgoingFile {
+                name: "Résumé \"final\".pdf".into(),
+                mime: "application/pdf".into(),
+                bytes: vec![0, 1, 2, 255],
+            }],
+            ..Outgoing::default()
+        };
+        let raw = mail
+            .to_rfc822(false, &[], &crate::smime::Keys::none())
+            .unwrap();
+        // All 7-bit, the text's lines within 76 characters.
+        assert!(raw.is_ascii());
+        let text = String::from_utf8(raw.clone()).unwrap();
+        let (_, part) = text.split_once("quoted-printable\r\n\r\n").unwrap();
+        let (part, _) = part.split_once("\r\n--mixed-").unwrap();
+        assert!(part.split("\r\n").all(|line| line.len() <= 76), "{text}");
+        assert!(text.contains("\r\n=46rom here on\r\n"));
+        assert!(text.contains("\r\ntrailing=20\r\n"));
+        assert!(text.contains("filename*=UTF-8''R%C3%A9sum%C3%A9%20%22final%22.pdf\r\n"));
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.subject(), Some("Grüße"));
+        let expected = body.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(parsed.body_text(0).unwrap(), expected);
+        let file = parsed.attachments().next().unwrap();
+        assert_eq!(file.attachment_name(), Some("Résumé \"final\".pdf"));
+        assert_eq!(file.decoded().as_ref(), [0, 1, 2, 255]);
+    }
+
+    #[test]
+    fn a_subject_is_folded_and_encoded_only_when_it_must_be() {
+        assert_eq!(subject_header("Plans"), "Subject: Plans\r\n");
+        assert_eq!(subject_header(""), "Subject: \r\n");
+        // Text that looks like an encoded word would be read as one.
+        assert!(subject_header("=?UTF-8?B?SGk=?=").starts_with("Subject: =?UTF-8?B?"));
+        for subject in ["a few words ".repeat(30), "Grüße aus Wien ".repeat(12)] {
+            let subject = clean_header(&subject);
+            let header = subject_header(&subject);
+            assert!(header.ends_with("\r\n") && header.lines().count() > 1);
+            // Each line within 78 characters, or "Subject: " and one encoded word.
+            assert!(header.trim_end().split("\r\n").all(|line| line.len() <= 84));
+            let raw = format!("{header}\r\nbody");
+            let parsed = mail_parser::MessageParser::default()
+                .parse(raw.as_bytes())
+                .unwrap();
+            assert_eq!(parsed.subject(), Some(subject.as_str()));
+        }
     }
 }

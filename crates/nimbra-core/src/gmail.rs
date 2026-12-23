@@ -33,8 +33,6 @@ use crate::store::Store;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-/// Google's endpoint that ends a sign-in (RFC 7009).
-const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 /// `API`'s path, for the calls in a batch request.
 const API_PATH: &str = "/gmail/v1/users/me";
@@ -257,22 +255,6 @@ pub fn forget_refresh_token(account: &str) {
     if let Ok(user) = keychain_user(account) {
         crate::secret_store::forget(KEYCHAIN_SERVICE, &user);
     }
-}
-
-/// Ends the account's saved sign-in at Google, best effort: Google invalidates the refresh
-/// token and every access token made from it, and Nimbra leaves the account's Third-party
-/// apps list. Google ends the whole grant, so the same Google account signed in to Nimbra
-/// on another Mac with the same client has to sign in again too. Nothing is sent when no
-/// sign-in is saved; a token Google already ended, or no network, changes nothing here.
-/// Blocking (Keychain; network: Google).
-pub fn revoke_refresh_token(account: &str) {
-    let Ok(Some(token)) = stored_refresh_token(account) else {
-        return;
-    };
-    let _ = http()
-        .post(REVOKE_URL)
-        .timeout(Duration::from_secs(10))
-        .send_form(&[("token", token.as_str())]);
 }
 
 // ------------------------------------------------------------------ oauth
@@ -592,6 +574,13 @@ pub struct Client {
     /// The account's address (`with_address`): who a message without a From is from, as
     /// S/MIME signs it.
     address: String,
+    /// The label Done adds as it takes mail out of the inbox (`settings::Mailboxes::archive`),
+    /// and Undo takes off; `None` for only the inbox's (All Mail, as on Gmail).
+    archive_label: Option<String>,
+    /// Threads Done gave `archive_label` that did not have it before, for Undo (and Move to
+    /// Inbox) to take it off again; one that had it keeps it, as Gmail's own Move to Inbox
+    /// keeps labels. Kept in memory only: after a restart, Undo leaves the label on.
+    done_labelled: Mutex<std::collections::HashSet<String>>,
     /// Changes asked of Gmail, so that what was listed before one is known to be old.
     writes: AtomicU64,
     /// List rows by thread (and whether they name the recipient), each with the thread's
@@ -611,6 +600,15 @@ pub struct Client {
     quota: Arc<crate::quota::Quota>,
     /// When each label was last counted (`Provider::count_clock`).
     clock: crate::listing::CountClock,
+    /// The account's people (`Provider::sort_with`), for checking what Gmail put in the
+    /// inbox's People (`recheck`).
+    contacts: std::sync::OnceLock<Arc<crate::contacts::Contacts>>,
+    /// Whether the account's inbox categories are on (`Provider::sort_inbox`): `recheck`
+    /// changes labels on Gmail, so it is off until the app says so.
+    recheck_on: std::sync::atomic::AtomicBool,
+    /// The threads already checked, each at its number of messages (`checked_key`), so a
+    /// thread the user put back is left there: kept in the account's store (`RECHECKED`).
+    rechecked: Mutex<Vec<String>>,
 }
 
 impl Client {
@@ -625,6 +623,8 @@ impl Client {
             deadline: None,
             account,
             address: String::new(),
+            archive_label: None,
+            done_labelled: Mutex::default(),
             writes: AtomicU64::new(0),
             rows: Mutex::new(HashMap::new()),
             rows_kept_in: Mutex::new(None),
@@ -632,6 +632,9 @@ impl Client {
             fetching: Mutex::new(HashSet::new()),
             fetched: Condvar::new(),
             clock: crate::listing::CountClock::default(),
+            contacts: std::sync::OnceLock::new(),
+            recheck_on: std::sync::atomic::AtomicBool::new(false),
+            rechecked: Mutex::default(),
         }
     }
 
@@ -642,10 +645,73 @@ impl Client {
         self
     }
 
+    /// The same connection, with the account's inbox categories on or off
+    /// (`Settings::has_split`): off, as it starts, what Gmail put in People is left there
+    /// (`recheck`).
+    pub fn with_categories(self, on: bool) -> Self {
+        self.recheck_on.store(on, Ordering::Relaxed);
+        self
+    }
+
     /// The same connection, knowing the account's address (`address`).
     pub fn with_address(mut self, address: &str) -> Self {
         self.address = address.to_string();
         self
+    }
+
+    /// With Done adding one of the user's labels as it archives (`archive_label`). Gmail's
+    /// own Trash, Spam, Sent and Drafts are kept whatever else is chosen.
+    pub fn with_mailboxes(mut self, mailboxes: &crate::settings::Mailboxes) -> Self {
+        self.archive_label = mailboxes
+            .archive
+            .clone()
+            .filter(|label| label.starts_with("Label_") && is_label_id(label));
+        self
+    }
+
+    /// The one call a change is (`one_call`), the same for every thread: Done adds the
+    /// chosen archive label (`archive_label`). `None` too for Undo with one chosen, which
+    /// is each thread's own (`unarchive_body`).
+    fn call_of(&self, change: Change) -> Option<(&'static str, serde_json::Value)> {
+        match (change, self.archive_label.as_deref()) {
+            (Change::Archive, Some(label)) => Some(("modify", labels_body(&[label], &["INBOX"]))),
+            (Change::Unarchive, Some(_)) => None,
+            _ => one_call(change),
+        }
+    }
+
+    /// Before Done with an archive label goes out: the threads (by row id, a message's
+    /// row standing for its thread) whose listed rows do not have the label yet, for Undo
+    /// to take it off them alone. One not listed is taken as without it.
+    fn note_done(&self, ids: &[String], change: Change) {
+        let Some(label) = self.archive_label.as_deref() else {
+            return;
+        };
+        if change != Change::Archive {
+            return;
+        }
+        let rows = self.rows.lock().unwrap();
+        let mut labelled = self.done_labelled.lock().unwrap();
+        for id in ids {
+            let thread = message_row(id).map_or(id.as_str(), |(thread, _)| thread);
+            let had = rows
+                .iter()
+                .any(|((t, _), (_, row))| t == thread && row.labels.iter().any(|l| l == label));
+            if !had {
+                labelled.insert(thread.to_string());
+            }
+        }
+    }
+
+    /// Undo's (or Move to Inbox's) body for a thread with an archive label chosen: back to
+    /// the inbox, and the label off only where Done put it there (`done_labelled`).
+    fn unarchive_body(&self, id: &str, label: &str) -> serde_json::Value {
+        let thread = message_row(id).map_or(id, |(thread, _)| thread);
+        if self.done_labelled.lock().unwrap().remove(thread) {
+            labels_body(&["INBOX"], &[label])
+        } else {
+            labels_body(&["INBOX"], &[])
+        }
     }
 
     /// The account's S/MIME certificates.
@@ -969,6 +1035,13 @@ impl Client {
         for (id, recipient, version, row) in kept {
             rows.entry((id, recipient)).or_insert((version, row));
         }
+        drop(rows);
+        let mut checked: Vec<String> = store.load(RECHECKED).unwrap_or_default();
+        let mut rechecked = self.rechecked.lock().unwrap();
+        checked.retain(|key| !rechecked.contains(key));
+        checked.append(&mut rechecked);
+        *rechecked = checked;
+        drop(rechecked);
         *self.rows_kept_in.lock().unwrap() = Some(store.clone());
     }
 
@@ -1000,6 +1073,7 @@ impl Client {
                 && !version.is_empty()
                 && kept == version
                 && row.senders.len() == row.message_count
+                && !self.unchecked(&row)
             {
                 self.keep_row(&thread.id, &thread.history_id, recipient, &row);
                 rows[k] = Some(row);
@@ -1066,7 +1140,20 @@ impl Client {
         let rows = self.rows.lock().unwrap();
         let (kept, row) = rows.get(&(id.to_string(), recipient))?;
         // Kept before rows knew their senders (blocked senders need them).
-        (*kept == version && row.senders.len() == row.message_count).then(|| row.clone())
+        (*kept == version && row.senders.len() == row.message_count && !self.unchecked(row))
+            .then(|| row.clone())
+    }
+
+    /// A kept row of a thread `recheck` would check and has not yet, at its number of
+    /// messages: fetched again once, for it to be (its headers' shapes are not kept).
+    fn unchecked(&self, row: &Summary) -> bool {
+        if !self.recheck_on.load(Ordering::Relaxed) || row.shapes.len() == row.message_count {
+            return false;
+        }
+        self.contacts
+            .get()
+            .is_some_and(|contacts| to_recheck(row, &**contacts))
+            && !self.was_rechecked(&checked_key(row))
     }
 
     /// Keeps a row fetched for a thread at `version` (its history id as listed).
@@ -1441,6 +1528,7 @@ impl Client {
         for chunk in ids.chunks(size) {
             rows.extend(self.summaries_batch(chunk, recipient)?);
         }
+        self.recheck(&mut rows);
         Ok(rows)
     }
 
@@ -1700,7 +1788,8 @@ impl Client {
 
     /// Whether a thread has files attached other than an invitation's calendar
     /// (`Summary::has_attachments`), from its messages' part tree alone (`PART_TREE_DEPTH`
-    /// deep: types, names and headers, no bodies). Blocking (network: 10 units).
+    /// deep: types, names and headers, no bodies); for a message row, that message.
+    /// Blocking (network: 10 units, 5 for a message).
     fn other_files(&self, id: &str) -> Result<bool> {
         #[derive(Deserialize)]
         struct Thread {
@@ -1711,10 +1800,25 @@ impl Client {
         struct Message {
             payload: Option<Part>,
         }
+        let tree = part_tree(PART_TREE_DEPTH);
+        // One message's own parts, for a message row.
+        if message_row(id).is_some() {
+            let path = target(id).context("unexpected message id")?;
+            let message: Message = self.send(
+                http()
+                    .get(&format!("{API}/{path}"))
+                    .query("format", "full")
+                    .query("fields", &format!("payload({tree})")),
+                None,
+            )?;
+            return Ok(message
+                .payload
+                .is_some_and(|payload| other_file(&payload, false)));
+        }
         if !is_id(id) {
             bail!("unexpected thread id");
         }
-        let fields = format!("messages(payload({}))", part_tree(PART_TREE_DEPTH));
+        let fields = format!("messages(payload({tree}))");
         let thread: Thread = self.send(
             http()
                 .get(&format!("{API}/threads/{id}"))
@@ -1737,7 +1841,8 @@ impl Client {
     /// among them after one that is: the rows are a run of the mailbox's threads in the
     /// same order), at most `ATTACHMENT_PAGES` pages of `ATTACHMENT_PAGE`. Each of `page`
     /// (their ids, in order): `Some(true)` when listed, `Some(false)` when the list was
-    /// read past the rows and it was not, else `None`.
+    /// read past the rows and it was not, else `None`. For message rows, `messages.list`
+    /// (5 units) the same way.
     fn listed_with(
         &self,
         words: &str,
@@ -1746,23 +1851,37 @@ impl Client {
         page: &[String],
         newest_ms: i64,
     ) -> Result<Vec<Option<bool>>> {
-        if page.iter().any(|id| !is_id(id)) {
+        let messages = page.iter().any(|id| message_row(id).is_some());
+        if page
+            .iter()
+            .any(|id| target(id).is_none() || message_row(id).is_some() != messages)
+        {
             bail!("unexpected thread id");
         }
         let Some(scope) = Scope::of(view, label_id)? else {
             return Ok(vec![None; page.len()]);
         };
+        let (list, fields) = if messages {
+            ("messages", "messages(id,threadId),nextPageToken")
+        } else {
+            ("threads", "threads(id),nextPageToken")
+        };
         let before = newest_ms.div_euclid(1000) + DAY_SECONDS;
         let words = format!("{words} before:{before}");
         page_with_files(page, |token| {
             let mut request = http()
-                .get(&format!("{API}/threads"))
+                .get(&format!("{API}/{list}"))
                 .query("maxResults", &ATTACHMENT_PAGE.to_string())
-                .query("fields", "threads(id),nextPageToken");
+                .query("fields", fields);
             if let Some(token) = token {
                 request = request.query("pageToken", token);
             }
-            self.send(scope.apply(request, Some(&words)), None)
+            let request = scope.apply(request, Some(&words));
+            if messages {
+                let listed: ListedMessages = self.send(request, None)?;
+                return Ok(listed.into_rows());
+            }
+            self.send(request, None)
         })
     }
 
@@ -2011,7 +2130,7 @@ impl Client {
         )?;
         let mut message = self.message(&raw);
         if let (Some(html), Some(payload)) = (message.html.as_mut(), raw.payload.as_ref())
-            && !raw.is_smime()
+            && !raw.is_protected()
             && html.contains("cid:")
         {
             self.inline_images(html, payload, &raw.id);
@@ -2024,24 +2143,65 @@ impl Client {
         if !is_id(id) {
             bail!("unexpected thread id");
         }
-        let thread: Thread = self.send(
+        Ok(self.messages_of(&self.full_thread(id)?))
+    }
+
+    /// `thread` for several threads (`Provider::threads`), in batch requests
+    /// (`read_batched`): as many in a request as the rate limit's bucket holds, rather than
+    /// a request each. One gone has no messages. Paused, offline, signed out or rate
+    /// limited, it fails for them all; any other failure, it asks for each thread on its
+    /// own, so only the one that fails does. Blocking (network).
+    pub fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        if ids.iter().any(|id| !is_id(id)) {
+            return ids.iter().map(|id| self.thread(id)).collect();
+        }
+        let read = self.read_batched(
+            ids,
+            |id| format!("/gmail/v1/users/me/threads/{id}?format=full"),
+            |id, body| {
+                serde_json::from_str::<Thread>(body)
+                    .ok()
+                    .filter(|t| t.id == id)
+            },
+            |id| self.full_thread(id).map(Some),
+        );
+        match read {
+            Ok(threads) => threads
+                .into_iter()
+                .map(|thread| Ok(thread.map_or_else(Vec::new, |t| self.messages_of(&t))))
+                .collect(),
+            Err(error) if every_thread_waits(&error) => {
+                let mut errors = Errors::new(error);
+                ids.iter().map(|_| Err(errors.next())).collect()
+            }
+            Err(_) => ids.iter().map(|id| self.thread(id)).collect(),
+        }
+    }
+
+    /// A thread with its messages' full content: one request.
+    fn full_thread(&self, id: &str) -> Result<Thread> {
+        self.send(
             http()
                 .get(&format!("{API}/threads/{id}"))
                 .query("format", "full"),
             None,
-        )?;
+        )
+    }
+
+    /// `thread`'s messages, from the thread Gmail gave.
+    fn messages_of(&self, thread: &Thread) -> Vec<Message> {
         let mut messages: Vec<Message> = thread.messages.iter().map(|m| self.message(m)).collect();
         // Images embedded in the message itself (`cid:` links) are inlined as data URLs,
         // so the original view can show them without any network access.
         for (message, raw) in messages.iter_mut().zip(&thread.messages) {
             if let (Some(html), Some(payload)) = (message.html.as_mut(), raw.payload.as_ref())
-                && !raw.is_smime()
+                && !raw.is_protected()
                 && html.contains("cid:")
             {
                 self.inline_images(html, payload, &raw.id);
             }
         }
-        Ok(messages)
+        messages
     }
 
     /// Replaces `cid:` image links in `html` with the image data from the message's parts.
@@ -2081,17 +2241,19 @@ impl Client {
         }
     }
 
-    /// One message of a thread. An S/MIME one is read from its original bytes, the only
-    /// ones its signature can be checked against and its encryption undone from (with its
-    /// labels from `m`); else, or when that fails, from Gmail's parts.
+    /// One message of a thread. A signed or encrypted one (S/MIME or OpenPGP) is read from
+    /// its original bytes, the only ones its signature can be checked against and its
+    /// encryption undone from (with its labels from `m`); else, or when that fails, from
+    /// Gmail's parts.
     fn message(&self, m: &RawMessage) -> Message {
-        let opened = m.is_smime().then(|| {
+        let opened = m.is_protected().then(|| {
             let raw = self.download(&m.id, crate::mail::ORIGINAL).ok()?;
             crate::mime::message(&raw, &m.id, &crate::mail::Receiver::Gmail, &self.keys())
         });
         match opened.flatten() {
             Some(message) => Message {
                 own_copy: is_own_copy(&m.label_ids),
+                draft: crate::mail::is_unsent(&m.label_ids),
                 unread: m.label_ids.iter().any(|l| l == "UNREAD"),
                 bin: crate::mail::Bin::of_labels(&m.label_ids),
                 timestamp_ms: m.timestamp_ms(),
@@ -2102,8 +2264,8 @@ impl Client {
     }
 
     /// Downloads one attachment's bytes, or with `mail::ORIGINAL` the whole message as it
-    /// arrived (`format=raw`). An S/MIME message's attachments are its parts' places
-    /// (`mime::attachment`), read from the original.
+    /// arrived (`format=raw`). A signed or encrypted message's attachments are its parts'
+    /// places (`mime::attachment`), read from the original.
     pub fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
         #[derive(Deserialize)]
         struct Body {
@@ -2185,7 +2347,13 @@ impl Client {
                 )?;
                 ("modify", labels_body(&["INBOX"], &[]))
             }
-            plain => one_call(plain).expect("a change of one call"),
+            Change::Unarchive if let Some(label) = self.archive_label.as_deref() => {
+                ("modify", self.unarchive_body(id, label))
+            }
+            plain => {
+                self.note_done(&[id.to_string()], plain);
+                self.call_of(plain).expect("a change of one call")
+            }
         };
         self.send::<serde_json::Value>(
             http().post(&format!("{API}/threads/{id}/{action}")),
@@ -2208,7 +2376,13 @@ impl Client {
                 )?;
                 ("modify", labels_body(&["INBOX"], &[]))
             }
-            plain => one_call(plain).expect("a change of one call"),
+            Change::Unarchive if let Some(label) = self.archive_label.as_deref() => {
+                ("modify", self.unarchive_body(id, label))
+            }
+            plain => {
+                self.note_done(&[id.to_string()], plain);
+                self.call_of(plain).expect("a change of one call")
+            }
         };
         self.send::<serde_json::Value>(http().post(&format!("{API}/{path}/{action}")), Some(body))?;
         Ok(())
@@ -2225,9 +2399,10 @@ impl Client {
     /// only made again). Not spam and Restore look at a thread's messages first: those go
     /// one thread at a time, as `change`. Blocking (network).
     pub fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
-        let Some((action, body)) = one_call(change) else {
+        let Some((action, body)) = self.call_of(change) else {
             return ids.iter().map(|id| self.change(id, change)).collect();
         };
+        self.note_done(ids, change);
         self.send_many(
             ids,
             |path| gmail_batch::Call::post(format!("{API_PATH}/{path}/{action}"), &body),
@@ -2357,6 +2532,114 @@ impl Client {
         ))
     }
 
+    /// Puts each inbox thread Gmail filed under People (Primary) that is not from a person
+    /// in the category its mail says (`sorting::category`), on Gmail too, so People means
+    /// the same on every account. A sender the user put in a category goes there from any
+    /// of them. Each thread is checked once at its number of messages (`checked_key`): one
+    /// the user moves back stays. Nothing while the account's categories are off, or for a
+    /// row read without its headers (`shape_of`). Blocking (network).
+    fn recheck(&self, rows: &mut [Option<Summary>]) {
+        if !self.recheck_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(contacts) = self.contacts.get() else {
+            return;
+        };
+        // The rows to move, by the labels they gain and lose: one batch for each.
+        let mut moves: HashMap<(&'static str, Vec<String>), Vec<usize>> = HashMap::new();
+        let mut checked = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(row) = row else { continue };
+            if !to_recheck(row, &**contacts) {
+                continue;
+            }
+            let key = checked_key(row);
+            if self.was_rechecked(&key) {
+                continue;
+            }
+            match recheck_move(row, &**contacts) {
+                Some(change) => moves.entry(change).or_default().push(index),
+                None => checked.push(key),
+            }
+        }
+        for ((add, remove), indexes) in moves {
+            let ids: Vec<String> = indexes
+                .iter()
+                .filter_map(|&index| rows[index].as_ref().map(|row| row.id.clone()))
+                .collect();
+            let removed: Vec<&str> = remove.iter().map(String::as_str).collect();
+            let results = self.relabel_many(&ids, &[add], &removed);
+            for (index, result) in indexes.into_iter().zip(results) {
+                // One Gmail refused is tried again the next time it is read.
+                if let (Some(row), Ok(())) = (rows[index].as_mut(), result) {
+                    move_row(row, add, &remove);
+                    checked.push(checked_key(row));
+                }
+            }
+        }
+        if !checked.is_empty() {
+            self.mark_rechecked(checked);
+        }
+    }
+
+    /// Puts the inbox threads from `address` (up to a page of them) in `category` on Gmail.
+    /// Blocking (network).
+    fn move_sender(&self, address: &str, category: crate::sorting::Category) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Page {
+            #[serde(default)]
+            threads: Vec<Id>,
+        }
+        #[derive(Deserialize)]
+        struct Id {
+            id: String,
+        }
+        let address = address.trim().to_lowercase();
+        let plain = address.contains('@')
+            && address
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@._+-".contains(c));
+        if !plain {
+            bail!("unexpected address");
+        }
+        let query = format!("in:inbox from:{address}");
+        let page: Page = self.send(elsewhere_page_request(&query, None)?, None)?;
+        let add = category.label();
+        let remove: Vec<&str> = CATEGORY_LABELS
+            .iter()
+            .copied()
+            .filter(|l| *l != add)
+            .collect();
+        let ids: Vec<String> = page
+            .threads
+            .into_iter()
+            .map(|thread| thread.id)
+            .filter(|id| is_id(id))
+            .collect();
+        self.relabel_many(&ids, &[add], &remove)
+            .into_iter()
+            .collect()
+    }
+
+    fn was_rechecked(&self, key: &str) -> bool {
+        self.rechecked.lock().unwrap().iter().any(|k| k == key)
+    }
+
+    /// Remembers these threads as checked (`checked_key`), here and in the account's store.
+    fn mark_rechecked(&self, keys: Vec<String>) {
+        let list = {
+            let mut list = self.rechecked.lock().unwrap();
+            list.extend(keys);
+            let extra = list.len().saturating_sub(RECHECKED_KEPT);
+            list.drain(..extra);
+            list.clone()
+        };
+        let store = self.rows_kept_in.lock().unwrap().clone();
+        if let Some(store) = store {
+            store.save_soon(RECHECKED, list);
+        }
+    }
+
     /// Adds and removes labels on some of a thread's messages (`messages_in`).
     fn modify_messages(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
         if !ids.iter().all(|id| is_id(id)) {
@@ -2441,7 +2724,7 @@ impl Client {
             thread_id
         };
         // An encrypted draft is read from its original bytes, decrypted.
-        if message.is_smime() {
+        if message.is_protected() {
             let raw = self.download(&message.id, crate::mail::ORIGINAL)?;
             return crate::mime::draft(&raw, &id, &message.id, thread_id, &self.keys())
                 .context("That draft could not be read.");
@@ -2486,8 +2769,8 @@ impl Client {
                 ),
                 message_id: in_reply_to,
             }),
-            protection: crate::smime::protection_of(
-                message.header(crate::smime::PROTECTION_HEADER),
+            protection: crate::protection::protection_of(
+                message.header(crate::protection::PROTECTION_HEADER),
             ),
         })
     }
@@ -3055,6 +3338,23 @@ impl Provider for Client {
     fn keep_listed_in(&self, db: &Arc<MailStore>) {
         Client::keep_listed_in(self, db)
     }
+    fn sort_with(&self, contacts: &Arc<crate::contacts::Contacts>) {
+        let _ = self.contacts.set(contacts.clone());
+    }
+    fn sort_inbox(&self, on: bool) {
+        self.recheck_on.store(on, Ordering::Relaxed);
+    }
+    /// The sender's inbox threads go to the category the user put them in, on Gmail too,
+    /// as `recheck` puts their next ones (the choice itself is kept with the contacts:
+    /// `contacts::Learning`). Back to automatic, they stay where they are.
+    fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
+        let Some(category) = category else {
+            return;
+        };
+        if let Err(error) = self.move_sender(address, category) {
+            eprintln!("nimbra: a sender's threads were not moved to their category: {error:#}");
+        }
+    }
     fn people_page(&self, sent: bool, page: Option<&str>) -> Result<(Vec<Met>, Option<String>)> {
         Client::people_page(self, sent, page)
     }
@@ -3127,6 +3427,12 @@ impl Provider for Client {
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         Client::thread(self, id)
+    }
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        Client::threads(self, ids)
+    }
+    fn fill_threads(&self) -> usize {
+        50
     }
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
         Client::download(self, message_id, attachment_id)
@@ -3247,9 +3553,23 @@ impl Scope {
             // (A base is never every account's.)
             View::Inbox | View::Every(_) => (labels(&["INBOX"]), None, false),
             View::Primary => (labels(&["INBOX", "CATEGORY_PERSONAL"]), None, false),
-            View::Updates => (labels(&["INBOX", "CATEGORY_UPDATES"]), None, false),
+            View::Updates => (
+                labels(&["INBOX"]),
+                Some("{category:updates category:forums category:social}".to_string()),
+                false,
+            ),
             View::Promotions => (labels(&["INBOX", "CATEGORY_PROMOTIONS"]), None, false),
             View::Social => (labels(&["INBOX", "CATEGORY_SOCIAL"]), None, false),
+            View::Priority => (
+                labels(&["INBOX"]),
+                Some("{category:primary category:updates}".to_string()),
+                false,
+            ),
+            View::Other => (
+                labels(&["INBOX"]),
+                Some("-category:primary -category:updates".to_string()),
+                false,
+            ),
             // Gmail's own search syntax; the client library URL-encodes it.
             View::Search => (Vec::new(), Some(search_query(label_id)?), false),
             View::Label(_) => match label_id.filter(|id| is_label_id(id)) {
@@ -3340,7 +3660,8 @@ fn part_tree(depth: usize) -> String {
 /// Whether a message's parts (`part_tree`) hold a file other than an invitation's calendar
 /// (`is_invite_file`), by the rule IMAP reads its parts with (`imap_mail::has_attachment`):
 /// a part with a file name, but not an image shown in the body (with a Content-ID, inline
-/// or in a multipart/related) nor an S/MIME signature. `related` when it sits in one.
+/// or in a multipart/related), an S/MIME or OpenPGP signature, nor PGP/MIME's `Version: 1`
+/// part. `related` when it sits in one.
 fn other_file(part: &Part, related: bool) -> bool {
     let mime = part.mime_type.to_ascii_lowercase();
     if mime.starts_with("multipart/") {
@@ -3352,8 +3673,13 @@ fn other_file(part: &Part, related: bool) -> bool {
             || part
                 .header("Content-Disposition")
                 .is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("inline")));
-    let signature =
-        mime == "application/pkcs7-signature" || mime == "application/x-pkcs7-signature";
+    let signature = matches!(
+        mime.as_str(),
+        "application/pkcs7-signature"
+            | "application/x-pkcs7-signature"
+            | "application/pgp-signature"
+            | "application/pgp-encrypted"
+    );
     !part.filename.trim().is_empty()
         && !shown
         && !signature
@@ -3681,6 +4007,12 @@ fn note_slow_down(code: u16, body: &str, asked: Option<Duration>) {
     }
 }
 
+/// Whether a failure is the account's or the connection's (paused, offline, signed out,
+/// the rate limit) rather than one thread's: the fill then waits for every thread.
+fn every_thread_waits(error: &anyhow::Error) -> bool {
+    error.is::<crate::quota::Held>() || error.is::<SignedOut>() || retry_later(error)
+}
+
 /// A readable error from Gmail's error body.
 fn api_error(code: u16, body: &str) -> anyhow::Error {
     #[derive(Deserialize)]
@@ -3855,6 +4187,30 @@ const METADATA: &[(&str, &str)] = &[
     ("metadataHeaders", "Delivered-To"),
     // Each message's, for links to it (`Summary::message_ids`).
     ("metadataHeaders", "Message-ID"),
+    // What `sorting::shape` reads (`sorting::SHAPE_HEADERS`), for the inbox's People
+    // to be checked (`Client::recheck`).
+    ("metadataHeaders", "List-Id"),
+    ("metadataHeaders", "List-Post"),
+    ("metadataHeaders", "List-Unsubscribe"),
+    ("metadataHeaders", "List-Unsubscribe-Post"),
+    ("metadataHeaders", "List-Help"),
+    ("metadataHeaders", "Return-Path"),
+    ("metadataHeaders", "Precedence"),
+    ("metadataHeaders", "Auto-Submitted"),
+    ("metadataHeaders", "X-Auto-Response-Suppress"),
+    ("metadataHeaders", "Feedback-ID"),
+    ("metadataHeaders", "X-SES-Outgoing"),
+    ("metadataHeaders", "X-Mailgun-Sid"),
+    ("metadataHeaders", "X-SG-EID"),
+    ("metadataHeaders", "X-MC-User"),
+    ("metadataHeaders", "X-Mandrill-User"),
+    ("metadataHeaders", "X-PM-Message-Id"),
+    ("metadataHeaders", "X-SFMC-Stack"),
+    ("metadataHeaders", "X-MSFBL"),
+    ("metadataHeaders", "X-CSA-Complaints"),
+    ("metadataHeaders", "X-MSYS-API"),
+    ("metadataHeaders", "X-MarketoID"),
+    ("metadataHeaders", "Reply-To"),
     (
         "fields",
         "id,messages(snippet,labelIds,internalDate,payload/headers)",
@@ -3945,10 +4301,20 @@ fn metadata_path(id: &str) -> String {
     format!("{API_PATH}/threads/{id}?{query}")
 }
 
+/// Gmail's inbox categories, which a thread is moved between (`Client::recheck`).
+const CATEGORY_LABELS: [&str; 5] = [
+    "CATEGORY_PERSONAL",
+    "CATEGORY_UPDATES",
+    "CATEGORY_FORUMS",
+    "CATEGORY_PROMOTIONS",
+    "CATEGORY_SOCIAL",
+];
+
 /// A label `relabel` may add or take off: one of the user's, or a system one that moves a
-/// thread (Inbox, Spam, Trash) or marks it.
+/// thread (Inbox, Spam, Trash, an inbox category) or marks it.
 fn is_relabel_id(label: &&str) -> bool {
     ["INBOX", "SPAM", "TRASH", "UNREAD", "STARRED", "IMPORTANT"].contains(label)
+        || CATEGORY_LABELS.contains(label)
         || is_label_id(label)
 }
 
@@ -4225,7 +4591,21 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
         has_attachments: None,
         has_invite: None,
         people: thread.messages.iter().map(met).collect(),
+        shapes: thread.messages.iter().map(shape_of).collect(),
     }
+}
+
+/// What a message's headers say it is (`sorting::shape`), when they were asked for
+/// (`METADATA`): a row read without them (kept from before) has none, and is not checked.
+fn shape_of(message: &RawMessage) -> Option<crate::sorting::Shape> {
+    let part = message.payload.as_ref()?;
+    // Return-Path is on every message Gmail delivers: without it, the headers were not asked.
+    part.header("Return-Path")?;
+    Some(crate::sorting::shape(
+        |name| part.header(name),
+        &address_of(message.header("From")),
+        message.header("Subject"),
+    ))
 }
 
 /// The Gmail thread a message goes into: a reply's, unless it has none (a reply written
@@ -4285,6 +4665,61 @@ fn is_topic(topic: &str) -> bool {
 
 /// The store record of the list rows.
 const ROWS: &str = "rows";
+
+/// The threads `Client::recheck` checked (`checked_key`), newest last, at most
+/// `RECHECKED_KEPT`.
+const RECHECKED: &str = "rechecked";
+const RECHECKED_KEPT: usize = 10_000;
+
+/// A thread as `Client::recheck` checked it: a new message makes it a thread to check again.
+fn checked_key(row: &Summary) -> String {
+    format!("{}:{}", row.id, row.message_count)
+}
+
+/// Whether `Client::recheck` checks a thread: one in the inbox under People (Gmail's
+/// Primary), or with a sender the user put in a category.
+fn to_recheck(row: &Summary, knows: &impl crate::sorting::Knows) -> bool {
+    let has = |l: &str| row.labels.iter().any(|x| x == l);
+    has("INBOX")
+        && (has(crate::sorting::Category::Primary.label())
+            || row.senders.iter().any(|s| knows.chosen(s).is_some()))
+}
+
+/// The labels that put an inbox thread where `Client::recheck` would have it, and those
+/// it takes off: `None` to leave it (`to_recheck`, or in its category already).
+fn recheck_move(
+    row: &Summary,
+    knows: &impl crate::sorting::Knows,
+) -> Option<(&'static str, Vec<String>)> {
+    if !to_recheck(row, knows) {
+        return None;
+    }
+    let has = |l: &str| row.labels.iter().any(|x| x == l);
+    let category = crate::sorting::category(row, knows);
+    let add = category.label();
+    let remove: Vec<String> = row
+        .labels
+        .iter()
+        .filter(|l| l.starts_with("CATEGORY_") && l.as_str() != add)
+        .cloned()
+        .collect();
+    (!remove.is_empty() || !has(add)).then_some((add, remove))
+}
+
+/// Moves a row to the category `add` from those in `remove`, as Gmail did the thread.
+fn move_row(row: &mut Summary, add: &str, remove: &[String]) {
+    for labels in std::iter::once(&mut row.labels).chain(row.message_labels.iter_mut()) {
+        let had = labels.iter().any(|l| remove.contains(l));
+        labels.retain(|l| !remove.contains(l));
+        if had && !labels.iter().any(|l| l == add) {
+            labels.push(add.to_string());
+        }
+    }
+    if !row.labels.iter().any(|l| l == add) {
+        row.labels.push(add.to_string());
+    }
+}
+
 /// A row as kept: thread, whether it names the recipient, its history id, and the row.
 type KeptRow = (String, bool, String, Summary);
 
@@ -4294,6 +4729,39 @@ struct Listing {
     #[serde(default)]
     threads: Vec<ListedThread>,
     next_page_token: Option<String>,
+}
+
+/// A `messages.list` page, with each message's thread.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ListedMessages {
+    #[serde(default)]
+    messages: Vec<ListedMessage>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedMessage {
+    id: String,
+    thread_id: String,
+}
+
+impl ListedMessages {
+    /// The page as `Listing` has a thread list's: each message by its row id.
+    fn into_rows(self) -> Listing {
+        Listing {
+            threads: self
+                .messages
+                .into_iter()
+                .map(|m| ListedThread {
+                    id: message_row_id(&m.thread_id, &m.id),
+                    history_id: String::new(),
+                })
+                .collect(),
+            next_page_token: self.next_page_token,
+        }
+    }
 }
 
 /// A search in Gmail's own words (`Query::gmail`): neither empty nor too long.
@@ -4449,6 +4917,7 @@ fn message_of(m: &RawMessage) -> Message {
             &crate::mail::Receiver::Gmail,
         ),
         own_copy: is_own_copy(&m.label_ids),
+        draft: crate::mail::is_unsent(&m.label_ids),
         unread: m.label_ids.iter().any(|l| l == "UNREAD"),
         bin: crate::mail::Bin::of_labels(&m.label_ids),
         delivered_to: crate::mail::delivered_to(
@@ -4478,6 +4947,7 @@ fn message_of(m: &RawMessage) -> Message {
             .filter(|bytes| bytes.len() <= crate::mail::MAX_HTML_BYTES)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
         security: crate::smime::Security::default(),
+        protected_subject: None,
     }
 }
 
@@ -4489,11 +4959,14 @@ fn is_own_copy(label_ids: &[String]) -> bool {
 }
 
 impl RawMessage {
-    /// Whether it is S/MIME: signed or encrypted as a whole.
-    fn is_smime(&self) -> bool {
-        self.payload
-            .as_ref()
-            .is_some_and(|payload| crate::mime::is_smime_type(&payload.mime_type))
+    /// Whether it is signed or encrypted as a whole, with S/MIME or OpenPGP: told apart by
+    /// its whole `Content-Type` (`protocol`), which `mimeType` leaves out.
+    fn is_protected(&self) -> bool {
+        self.payload.as_ref().is_some_and(|payload| {
+            crate::mime::is_protected_type(
+                payload.header("Content-Type").unwrap_or(&payload.mime_type),
+            )
+        })
     }
 
     /// Every value of a header, in order (topmost first).
@@ -4650,6 +5123,7 @@ fn user_labels(listing: LabelListing) -> Vec<Label> {
             proton: None,
             shared: None,
             fixed: false,
+            kind: crate::mail::LabelKind::Folder,
         })
         .collect();
     crate::listing::sort_labels(&mut labels);
@@ -4694,8 +5168,8 @@ mod tests {
         ids.push("INBOX".into());
         ids.push("bad id/..".into());
         let asked: Vec<&str> = counted(&ids).into_iter().map(String::as_str).collect();
-        // The seven system mailboxes and all thirty labels, no cap; each once.
-        assert_eq!(asked.len(), 7 + 30);
+        // The eight system mailboxes and all thirty labels, no cap; each once.
+        assert_eq!(asked.len(), 8 + 30);
         assert!(asked.contains(&"Label_30"));
         assert!(!asked.contains(&"bad id/.."));
     }
@@ -5034,6 +5508,75 @@ mod tests {
         let related = json!({ "mimeType": "multipart/related", "parts": [
             { "mimeType": "text/html", "filename": "" }, logo] });
         assert!(!other_file(&mixed(vec![related, ics]), false));
+        // An OpenPGP signature or PGP/MIME's version part is no file; what is encrypted is.
+        let signature =
+            json!({ "mimeType": "application/pgp-signature", "filename": "signature.asc" });
+        let version = json!({ "mimeType": "application/pgp-encrypted", "filename": "version.txt" });
+        let encrypted =
+            json!({ "mimeType": "application/octet-stream", "filename": "encrypted.asc" });
+        assert!(!other_file(
+            &part(json!({ "mimeType": "multipart/signed", "parts": [text_part(), signature] })),
+            false
+        ));
+        assert!(other_file(
+            &part(json!({ "mimeType": "multipart/encrypted", "parts": [version, encrypted] })),
+            false
+        ));
+    }
+
+    fn text_part() -> serde_json::Value {
+        serde_json::json!({ "mimeType": "text/plain", "filename": "" })
+    }
+
+    #[test]
+    fn signed_or_encrypted_mail_is_read_raw_by_its_whole_content_type() {
+        use serde_json::json;
+        let message = |mime: &str, content_type: Option<&str>| {
+            let headers = content_type
+                .map(|value| json!([{ "name": "Content-Type", "value": value }]))
+                .unwrap_or(json!([]));
+            serde_json::from_value::<RawMessage>(json!({
+                "id": "m", "threadId": "t",
+                "payload": { "mimeType": mime, "filename": "", "headers": headers }
+            }))
+            .unwrap()
+        };
+        for (mime, content_type) in [
+            (
+                "multipart/signed",
+                "multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=a",
+            ),
+            (
+                "multipart/signed",
+                "multipart/signed; protocol=\"application/pgp-signature\"; boundary=a",
+            ),
+            (
+                "multipart/encrypted",
+                "multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b",
+            ),
+            (
+                "application/pkcs7-mime",
+                "application/pkcs7-mime; smime-type=enveloped-data",
+            ),
+        ] {
+            assert!(
+                message(mime, Some(content_type)).is_protected(),
+                "{content_type}"
+            );
+        }
+        // Without its protocol, a signed message is S/MIME as it always was, read raw; of
+        // another protocol, it is read as Gmail gives it.
+        assert!(message("multipart/signed", Some("multipart/signed; boundary=a")).is_protected());
+        assert!(message("multipart/signed", None).is_protected());
+        assert!(
+            !message(
+                "multipart/signed",
+                Some("multipart/signed; protocol=\"application/x-unknown\"; boundary=a")
+            )
+            .is_protected()
+        );
+        assert!(message("application/pkcs7-mime", None).is_protected());
+        assert!(!message("multipart/mixed", Some("multipart/mixed; boundary=m")).is_protected());
     }
 
     #[test]
@@ -5512,6 +6055,49 @@ mod tests {
     }
 
     #[test]
+    fn done_adds_the_chosen_archive_label_and_undo_takes_it_off() {
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some("Label_7"));
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "a".into())
+            .with_mailboxes(&chosen);
+        assert_eq!(
+            client.call_of(Change::Archive).unwrap().1,
+            serde_json::json!({ "addLabelIds": ["Label_7"], "removeLabelIds": ["INBOX"] })
+        );
+        // Undo takes the label off only where Done put it.
+        let listed = |labels: &[&str]| crate::testing::Fake::thread("t", labels, 0);
+        client
+            .rows
+            .lock()
+            .unwrap()
+            .insert(("t1".into(), false), ("1".into(), listed(&["INBOX"])));
+        client.rows.lock().unwrap().insert(
+            ("t2".into(), false),
+            ("1".into(), listed(&["INBOX", "Label_7"])),
+        );
+        client.note_done(&["t1".into(), "t2".into()], Change::Archive);
+        assert_eq!(client.call_of(Change::Unarchive), None);
+        assert_eq!(
+            client.unarchive_body("t1", "Label_7"),
+            serde_json::json!({ "addLabelIds": ["INBOX"], "removeLabelIds": ["Label_7"] })
+        );
+        assert_eq!(
+            client.unarchive_body("t2", "Label_7"),
+            serde_json::json!({ "addLabelIds": ["INBOX"], "removeLabelIds": [] })
+        );
+        // Once: Move to Inbox later keeps it, as Gmail's own does.
+        assert_eq!(
+            client.unarchive_body("t1", "Label_7"),
+            serde_json::json!({ "addLabelIds": ["INBOX"], "removeLabelIds": [] })
+        );
+        // Only one of the user's labels: Gmail's own stay Gmail's.
+        chosen.set(crate::mail::Role::Archive, Some("TRASH"));
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "b".into())
+            .with_mailboxes(&chosen);
+        assert_eq!(client.call_of(Change::Archive), one_call(Change::Archive));
+    }
+
+    #[test]
     fn a_change_of_one_call_goes_in_a_batch_and_one_that_looks_first_does_not() {
         let (action, body) = one_call(Change::Archive).unwrap();
         assert_eq!(action, "modify");
@@ -5780,6 +6366,12 @@ mod tests {
         assert!(message(&["INBOX", "SENT", "UNREAD"]).unread);
         assert!(!message(&["INBOX"]).unread);
         assert!(!message(&["SENT"]).unread);
+        // Only what has not gone out is a draft.
+        assert!(message(&["DRAFT"]).draft);
+        assert!(message(&["DRAFT", "Label_7"]).draft);
+        assert!(!message(&["DRAFT", "SENT"]).draft);
+        assert!(!message(&["SENT"]).draft);
+        assert!(!message(&["INBOX"]).draft);
     }
 
     #[test]
@@ -5854,6 +6446,7 @@ mod tests {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         };
         let done = |messages: &[&[&str]]| View::Done.takes(&thread(messages), None);
         assert!(done(&[&["CATEGORY_UPDATES"]]) && done(&[&[]]));
@@ -5988,6 +6581,7 @@ mod tests {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         };
         let takes = |view: View, messages: &[&[&str]]| view.takes(&thread(messages), None);
         // A draft moved to Trash keeps its DRAFT label: Gmail's Drafts no longer lists it.
@@ -6117,10 +6711,10 @@ mod tests {
         .unwrap();
         assert!(text.contains("Bcc: hidden@example.com\r\n"));
         assert!(text.contains("Content-Type: multipart/mixed; boundary=\"mixed-"));
-        // The odd content type is replaced and the file name is percent-encoded.
+        // The odd content type is replaced and the file name is quoted.
         assert!(
             text.contains(
-                "Content-Type: application/octet-stream; name*=UTF-8''Plan%20%22Q4%22.pdf"
+                "Content-Type: application/octet-stream; name=\"Plan \\\"Q4\\\".pdf\"\r\n"
             )
         );
         assert!(!text.contains("X-Evil"));
@@ -6195,7 +6789,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(!text.contains("To:") && text.contains("Subject: =?UTF-8?B?"));
+        assert!(!text.contains("To:") && text.contains("Subject: "));
     }
 
     #[test]
@@ -6297,10 +6891,8 @@ mod tests {
         );
         assert!(headers.contains("To: ana@example.com\r\n"));
         assert!(headers.contains("In-Reply-To: <abc@mail.example.com>"));
-        assert!(headers.contains("Subject: =?UTF-8?B?"));
-        use base64::engine::general_purpose::STANDARD;
-        let decoded = STANDARD.decode(body.replace("\r\n", "")).unwrap();
-        assert_eq!(String::from_utf8(decoded).unwrap(), "Hello\r\nthere");
+        assert!(headers.contains("Subject: Hi Bcc: evil@example.com\r\n"));
+        assert_eq!(body, "Hello\r\nthere\r\n");
 
         mail.reply.as_mut().unwrap().message_id = "<a>\r\nBcc: evil@x.co".into();
         let text = String::from_utf8(
@@ -6308,7 +6900,12 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(!text.contains("In-Reply-To") && !text.to_lowercase().contains("bcc"));
+        assert!(!text.contains("In-Reply-To") && !text.contains("evil@x.co"));
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.to_lowercase().starts_with("bcc:"))
+        );
     }
 
     #[test]
@@ -6699,44 +7296,15 @@ mod tests {
     }
 
     #[test]
-    fn revoking_sends_the_saved_refresh_token_to_google() {
+    fn signing_out_forgets_the_sign_in_without_ending_it_at_google() {
         use crate::fetching::serve::{Reply, Server};
         crate::testing::keychain_in_memory();
         let server = Server::start(&["oauth2.googleapis.com"]);
         server.handle(|_| Some(Reply::json(200, &serde_json::json!({}))));
-        store_refresh_token("7e01", "saved").unwrap();
-        revoke_refresh_token("7e01");
-        let asked = server.log();
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].method, "POST");
-        assert_eq!(asked[0].path, "/revoke");
-        assert_eq!(asked[0].form("token").as_deref(), Some("saved"));
-    }
-
-    #[test]
-    fn revoking_with_no_saved_sign_in_sends_nothing() {
-        use crate::fetching::serve::{Reply, Server};
-        crate::testing::keychain_in_memory();
-        let server = Server::start(&["oauth2.googleapis.com"]);
-        server.handle(|_| Some(Reply::json(200, &serde_json::json!({}))));
-        revoke_refresh_token("7e02");
-        assert!(server.log().is_empty());
-    }
-
-    #[test]
-    fn a_token_google_already_ended_is_still_forgotten() {
-        use crate::fetching::serve::{Reply, Server};
-        crate::testing::keychain_in_memory();
-        let server = Server::start(&["oauth2.googleapis.com"]);
-        server.handle(|_| {
-            Some(Reply::json(
-                400,
-                &serde_json::json!({"error": "invalid_token"}),
-            ))
-        });
-        store_refresh_token("7e03", "ended").unwrap();
+        store_refresh_token("7e03", "saved").unwrap();
         crate::accounts::sign_out("7e03");
-        assert_eq!(server.log().len(), 1);
+        // Revoking would end the grant, and so the account's sign-in on every other device.
+        assert!(server.log().is_empty());
         assert_eq!(stored_refresh_token("7e03").unwrap(), None);
     }
 
@@ -7060,6 +7628,127 @@ mod tests {
         server
     }
 
+    /// The fill's threads come in one batch request, each with its messages; one gone
+    /// has none, and none is asked for on its own.
+    #[test]
+    fn the_fills_threads_come_in_one_batch() {
+        use crate::fetching::serve::{Reply, Server};
+        crate::testing::keychain_in_memory();
+        let server = Server::start(&["oauth2.googleapis.com", "gmail.googleapis.com"]);
+        let thread = |id: &str| {
+            serde_json::json!({"id": id, "messages": [{"id": format!("{id}m"), "threadId": id,
+            "labelIds": ["INBOX"], "internalDate": "1000", "snippet": "Hi",
+            "payload": {"mimeType": "text/plain", "headers": [
+                {"name": "From", "value": "Ana <ana@example.com>"},
+                {"name": "Subject", "value": "Plans"},
+            ], "body": {"data": "SGVsbG8"}}}]})
+        };
+        let part = |n: usize, status: &str, body: String| {
+            format!(
+                "--b\r\nContent-Type: application/http\r\nContent-ID: <response-item{n}>\r\n\r\n\
+                 HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{body}\r\n"
+            )
+        };
+        let answer = format!(
+            "{}{}{}--b--\r\n",
+            part(0, "200 OK", thread("t1").to_string()),
+            part(1, "404 Not Found", "{}".into()),
+            part(2, "200 OK", thread("t3").to_string()),
+        );
+        server.handle(move |asked| {
+            let path = asked.path.as_str();
+            Some(if path == "/token" {
+                Reply::json(
+                    200,
+                    &serde_json::json!({"access_token": "fresh", "expires_in": 3600}),
+                )
+            } else if path.starts_with("/batch/") {
+                let body = String::from_utf8_lossy(&asked.body);
+                assert!(body.contains("GET /gmail/v1/users/me/threads/t1?format=full"));
+                Reply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "multipart/mixed; boundary=b".into())],
+                    body: answer.clone().into_bytes(),
+                }
+            } else {
+                panic!("{path} asked on its own")
+            })
+        });
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "a".into());
+        let ids = ["t1", "t2", "t3"].map(String::from);
+        let threads = client.threads(&ids);
+        assert_eq!(threads.len(), 3);
+        let t1 = threads[0].as_ref().unwrap();
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].from.address, "ana@example.com");
+        assert!(threads[1].as_ref().unwrap().is_empty());
+        assert_eq!(threads[2].as_ref().unwrap()[0].key, "t3m");
+        let batches = server
+            .log()
+            .iter()
+            .filter(|a| a.path.starts_with("/batch/"))
+            .count();
+        assert_eq!(batches, 1);
+    }
+
+    /// A thread Gmail cannot give fails on its own: the others in its batch are asked for
+    /// one by one and come, rather than failing with it.
+    #[test]
+    fn one_thread_gmail_cannot_give_fails_alone() {
+        use crate::fetching::serve::{Reply, Server};
+        crate::testing::keychain_in_memory();
+        let server = Server::start(&["oauth2.googleapis.com", "gmail.googleapis.com"]);
+        let thread = |id: &str| {
+            serde_json::json!({"id": id, "messages": [{"id": format!("{id}m"), "threadId": id,
+            "labelIds": ["INBOX"], "internalDate": "1000", "snippet": "Hi",
+            "payload": {"mimeType": "text/plain", "headers": [
+                {"name": "From", "value": "Ana <ana@example.com>"},
+                {"name": "Subject", "value": "Plans"},
+            ], "body": {"data": "SGVsbG8"}}}]})
+        };
+        let bad = r#"{"error":{"code":400,"message":"Invalid id"}}"#;
+        let part = |n: usize, status: &str, body: String| {
+            format!(
+                "--b\r\nContent-Type: application/http\r\nContent-ID: <response-item{n}>\r\n\r\n\
+                 HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{body}\r\n"
+            )
+        };
+        let answer = format!(
+            "{}{}{}--b--\r\n",
+            part(0, "200 OK", thread("t1").to_string()),
+            part(1, "400 Bad Request", bad.into()),
+            part(2, "200 OK", thread("t3").to_string()),
+        );
+        server.handle(move |asked| {
+            let path = asked.path.as_str();
+            Some(if path == "/token" {
+                Reply::json(
+                    200,
+                    &serde_json::json!({"access_token": "fresh", "expires_in": 3600}),
+                )
+            } else if path.starts_with("/batch/") {
+                Reply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "multipart/mixed; boundary=b".into())],
+                    body: answer.clone().into_bytes(),
+                }
+            } else if path.starts_with("/gmail/v1/users/me/threads/t2") {
+                Reply::json(400, &serde_json::from_str(bad).unwrap())
+            } else {
+                let id = path.trim_start_matches("/gmail/v1/users/me/threads/");
+                let id = id.split('?').next().unwrap_or_default();
+                Reply::json(200, &thread(id))
+            })
+        });
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "a".into());
+        let ids = ["t1", "t2", "t3"].map(String::from);
+        let threads = client.threads(&ids);
+        assert_eq!(threads.len(), 3);
+        assert_eq!(threads[0].as_ref().unwrap()[0].key, "t1m");
+        assert!(threads[1].is_err());
+        assert_eq!(threads[2].as_ref().unwrap()[0].key, "t3m");
+    }
+
     #[test]
     fn messages_are_listed_one_row_each_with_their_own_labels() {
         let server = messages_server();
@@ -7098,6 +7787,94 @@ mod tests {
         let ids: Vec<&str> = rows[0].iter().flatten().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["m:t1:m1", "m:t1:m2"]);
         assert!(rows[1].is_none());
+    }
+
+    #[test]
+    fn a_message_rows_own_row_comes_fresh_beside_a_threads() {
+        let _server = messages_server();
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "m6".into());
+        let row = crate::mail::row_of(&client, "m:t1:m1", false).unwrap();
+        assert_eq!(row.id, "m:t1:m1");
+        assert_eq!(row.sender_address, "ana@example.com");
+        assert_eq!((row.subject.as_str(), row.message_count), ("Plans", 1));
+        // Not in its thread: gone, as a message deleted meanwhile.
+        assert!(
+            crate::mail::row_of(&client, "m:t1:m9", false).is_err_and(|e| crate::mail::is_gone(&e))
+        );
+        let ids = ["m:t1:m2", "m:t1:m9", "m:t1:m1"].map(String::from);
+        let rows = crate::mail::rows_of(&client, &ids, false).unwrap();
+        let found: Vec<Option<&str>> = rows
+            .iter()
+            .map(|r| r.as_ref().map(|r| r.id.as_str()))
+            .collect();
+        assert_eq!(found, [Some("m:t1:m2"), None, Some("m:t1:m1")]);
+    }
+
+    /// Message rows ask `messages.list` which messages have files, never their threads: a
+    /// thread's file says nothing of its other messages.
+    #[test]
+    fn a_message_rows_files_are_its_own() {
+        use crate::fetching::serve::{Reply, Server};
+        crate::testing::keychain_in_memory();
+        let server = Server::start(&["oauth2.googleapis.com", "gmail.googleapis.com"]);
+        server.handle(move |asked| {
+            let path = asked.path.as_str();
+            let listed = |ids: &[&str]| {
+                let messages: Vec<_> = ids
+                    .iter()
+                    .map(|id| serde_json::json!({"id": id, "threadId": "t1"}))
+                    .collect();
+                Reply::json(200, &serde_json::json!({ "messages": messages }))
+            };
+            Some(if path == "/token" {
+                Reply::json(
+                    200,
+                    &serde_json::json!({"access_token": "fresh", "expires_in": 3600}),
+                )
+            } else if path.starts_with("/gmail/v1/users/me/messages?") {
+                if path.contains("ics") {
+                    listed(&["m3"])
+                } else {
+                    listed(&["m3", "m1"])
+                }
+            } else if path.starts_with("/gmail/v1/users/me/messages/m3?") {
+                // An invitation alone.
+                Reply::json(
+                    200,
+                    &serde_json::json!({"payload": {"mimeType": "multipart/mixed", "parts": [
+                        {"mimeType": "text/plain", "filename": ""},
+                        {"mimeType": "text/calendar", "filename": "invite.ics"},
+                    ]}}),
+                )
+            } else {
+                panic!("{path}")
+            })
+        });
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "m7".into());
+        let ids = ["m:t1:m3", "m:t1:m2", "m:t1:m1"].map(String::from);
+        let found = client
+            .attachment_flags(View::Inbox, None, &ids, 1_000)
+            .unwrap();
+        let files: Vec<_> = found.iter().map(|a| a.files).collect();
+        let invites: Vec<_> = found.iter().map(|a| a.invite).collect();
+        assert_eq!(files, [Some(false), Some(false), Some(true)]);
+        assert_eq!(invites, [Some(true), Some(false), Some(false)]);
+        // A search's rows: the same words, beside the files'.
+        client
+            .attachment_flags(View::Search, Some("from:ana"), &ids, 1_000)
+            .unwrap();
+        assert!(server.log().iter().any(|asked| {
+            asked.path.starts_with("/gmail/v1/users/me/messages?")
+                && asked.path.contains("ana")
+                && asked.path.contains("attachment")
+        }));
+        // Rows of both kinds are no run of one list.
+        let mixed = ["t1", "m:t1:m1"].map(String::from);
+        assert!(
+            client
+                .attachment_flags(View::Inbox, None, &mixed, 1_000)
+                .is_err()
+        );
     }
 
     #[test]
@@ -7194,5 +7971,176 @@ mod tests {
         assert_eq!(message.key, "m1");
         assert_eq!(message.address, "ana@example.com");
         assert!(Provider::message(&client, "t1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+    use crate::sorting::{Category, Knows, Shape};
+
+    #[derive(Default)]
+    struct Known {
+        wrote: Vec<&'static str>,
+        chosen: Vec<(&'static str, Category)>,
+    }
+
+    impl Knows for Known {
+        fn is_me(&self, address: &str) -> bool {
+            address == "me@example.com"
+        }
+        fn wrote_to(&self, address: &str) -> bool {
+            self.wrote.contains(&address)
+        }
+        fn chosen(&self, address: &str) -> Option<Category> {
+            self.chosen
+                .iter()
+                .find(|(a, _)| *a == address)
+                .map(|(_, c)| *c)
+        }
+    }
+
+    fn row(labels: &[&str], sender: &str, shape: Option<Shape>) -> Summary {
+        let mut row = crate::testing::Fake::thread("t1", labels, 1);
+        row.senders = vec![sender.to_string()];
+        row.shapes = vec![shape];
+        row.message_labels = vec![labels.iter().map(|l| l.to_string()).collect()];
+        row
+    }
+
+    #[test]
+    fn automated_mail_gmail_put_in_people_goes_to_notifications() {
+        let known = Known::default();
+        let receipt = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "intuit@notices.intuit.com",
+            Some(Shape::Automated),
+        );
+        assert_eq!(
+            recheck_move(&receipt, &known),
+            Some(("CATEGORY_UPDATES", vec!["CATEGORY_PERSONAL".to_string()]))
+        );
+        let news = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "news@paper.example",
+            Some(Shape::Bulk),
+        );
+        assert_eq!(
+            recheck_move(&news, &known).unwrap().0,
+            "CATEGORY_PROMOTIONS"
+        );
+    }
+
+    #[test]
+    fn people_and_unread_headers_and_other_categories_are_left_alone() {
+        let known = Known {
+            wrote: vec!["help@shop.example"],
+            ..Known::default()
+        };
+        // A person.
+        let person = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "ann@example.com",
+            Some(Shape::Plain),
+        );
+        assert_eq!(recheck_move(&person, &known), None);
+        // A system the account corresponds with.
+        let support = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "help@shop.example",
+            Some(Shape::Automated),
+        );
+        assert_eq!(recheck_move(&support, &known), None);
+        // Headers not read (a row kept from before): not judged.
+        let unread = row(&["INBOX", "CATEGORY_PERSONAL"], "x@notices.example", None);
+        assert_eq!(recheck_move(&unread, &known), None);
+        // Gmail's own other categories, and mail outside the inbox, stay as Gmail has them.
+        let updates = row(
+            &["INBOX", "CATEGORY_UPDATES"],
+            "ann@example.com",
+            Some(Shape::Plain),
+        );
+        assert_eq!(recheck_move(&updates, &known), None);
+        let archived = row(
+            &["CATEGORY_PERSONAL"],
+            "x@notices.example",
+            Some(Shape::Automated),
+        );
+        assert_eq!(recheck_move(&archived, &known), None);
+    }
+
+    #[test]
+    fn a_sender_the_user_put_in_a_category_goes_there_from_any() {
+        let known = Known {
+            chosen: vec![
+                ("sales@shop.example", Category::Updates),
+                ("ann@example.com", Category::Primary),
+            ],
+            ..Known::default()
+        };
+        let flow = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "sales@shop.example",
+            Some(Shape::Plain),
+        );
+        assert_eq!(recheck_move(&flow, &known).unwrap().0, "CATEGORY_UPDATES");
+        let ann = row(
+            &["INBOX", "CATEGORY_UPDATES"],
+            "ann@example.com",
+            Some(Shape::Automated),
+        );
+        assert_eq!(
+            recheck_move(&ann, &known),
+            Some(("CATEGORY_PERSONAL", vec!["CATEGORY_UPDATES".to_string()]))
+        );
+    }
+
+    #[test]
+    fn a_thread_is_judged_again_only_with_a_new_message() {
+        let mut thread = row(&["INBOX"], "a@example.com", None);
+        let first = checked_key(&thread);
+        assert_eq!(first, checked_key(&thread));
+        thread.message_count += 1;
+        assert_ne!(first, checked_key(&thread));
+    }
+
+    #[test]
+    fn a_kept_row_is_read_again_once_and_only_with_categories_on() {
+        // As taken up from the store: without its headers' shapes.
+        let mut kept = row(&["INBOX", "CATEGORY_PERSONAL"], "ann@example.com", None);
+        kept.shapes.clear();
+        let offline = || {
+            let config = Config::new("id", None).unwrap();
+            let client = Client::new(config, "refresh".into(), "me@example.com".into());
+            client.sort_with(&Arc::new(crate::contacts::Contacts::new("me@example.com")));
+            client
+        };
+        let client = offline();
+        assert!(!client.unchecked(&kept), "off until the app turns it on");
+        let client = client.with_categories(true);
+        assert!(client.unchecked(&kept));
+        client.mark_rechecked(vec![checked_key(&kept)]);
+        assert!(!client.unchecked(&kept), "a person's thread too");
+        // The next launch remembers.
+        let store = Arc::new(Store::temp());
+        store.save(RECHECKED, &vec![checked_key(&kept)]).unwrap();
+        let next = offline().with_categories(true);
+        next.keep_rows_in(&store);
+        assert!(!next.unchecked(&kept));
+        kept.message_count += 1;
+        assert!(next.unchecked(&kept), "a new message");
+    }
+
+    #[test]
+    fn metadata_asks_for_every_header_the_sorter_reads() {
+        for header in crate::sorting::SHAPE_HEADERS {
+            assert!(METADATA.contains(&("metadataHeaders", header)), "{header}");
+        }
+    }
+
+    #[test]
+    fn categories_can_be_moved_on_gmail() {
+        assert!(is_relabel_id(&"CATEGORY_UPDATES"));
+        assert!(is_relabel_id(&"CATEGORY_PERSONAL"));
     }
 }

@@ -1,0 +1,37 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Release review moved to Thursday
+Date: Tue, 22 Dec 2026 10:00:00 +0100
+Message-ID: <signed-tampered-0003@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha512;
+ protocol="application/pgp-signature";
+ boundary="------------signed-0003"
+
+This is an OpenPGP/MIME signed message (RFC 4880 and 3156)
+--------------signed-0003
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Hi Bob,
+
+The release review moved to Thursday at 11:00. Bring the notes from the caf=
+=C3=A9 meeting, and the numbers for the second quarter.
+
+See you there,
+Alice
+
+--------------signed-0003
+Content-Type: application/pgp-signature; name="OpenPGP_signature.asc"
+Content-Description: OpenPGP digital signature
+Content-Disposition: attachment; filename="OpenPGP_signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iIgEABYKADAWIQT7gpB2btOyROUVJE741/WdezAkmQUCaypILhIcYWxpY2VAZXhh
+bXBsZS5vcmcACgkQ+Nf1nXswJJkBdgD/RBdCuc3T0TXnj6iKDkfWatJpSIS0EmGk
+9QFNY6/wYVgA/15kqaGKmZPsqsX4oPdJSa0HnAqUUQhCU2cSoNQJbFwC
+=ilm8
+-----END PGP SIGNATURE-----
+
+--------------signed-0003--

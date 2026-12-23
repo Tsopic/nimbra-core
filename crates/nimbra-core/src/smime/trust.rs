@@ -1,12 +1,21 @@
-//! The certificate authorities a signature is trusted through: the system's own, as the
-//! user's other mail apps see them. Gathered once a run.
+//! The certificate authorities a signature is trusted through: the system's own where an
+//! app can read them, as the user's other mail apps see them. Gathered once a run.
 //!
-//! - Linux: OpenSSL's default places, the distribution's bundle (`/etc/ssl/certs`), which
-//!   carries the authorities trusted for mail.
+//! - Linux: OpenSSL's default places, the distribution's bundle (`/etc/ssl/certs`). Most
+//!   distributions build it from Mozilla's list of authorities trusted for websites
+//!   (TLS server roots).
 //! - macOS: the system's roots and those an administrator or the user added, less any
 //!   the user set to never trust.
 //! - Windows: the user's trusted roots.
-//! - Elsewhere (iOS, Android) none yet: an intact signature is `Untrusted` there.
+//! - iOS and Android: Mozilla's TLS server roots, compiled in (`webpki-root-certs`, the
+//!   ones the TLS connections trust too), as Linux effectively uses: neither system lets
+//!   an app read its trust store for this, and without any every intact signature would
+//!   be `Untrusted`. An authority Mozilla trusts only for mail is not among them, and its
+//!   signatures are `Untrusted`.
+//!
+//! Whichever roots, `PKCS7_verify` (`cms::verify`) still holds the signer's certificate
+//! to the S/MIME signing purpose (its key usage and extended key usage), so a root
+//! trusted for websites does not make a certificate only for websites sign mail.
 
 use std::sync::OnceLock;
 
@@ -77,8 +86,69 @@ fn add_system_roots(builder: &mut X509StoreBuilder) -> anyhow::Result<bool> {
     Ok(added)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg_attr(test, allow(dead_code))]
+fn add_system_roots(builder: &mut X509StoreBuilder) -> anyhow::Result<bool> {
+    Ok(add_mozilla_roots(builder))
+}
+
+/// Adds Mozilla's roots (`webpki-root-certs`) to `builder`. Whether any was added.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+fn add_mozilla_roots(builder: &mut X509StoreBuilder) -> bool {
+    let mut added = false;
+    for root in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        if let Ok(cert) = openssl::x509::X509::from_der(root.as_ref()) {
+            added |= builder.add_cert(cert).is_ok();
+        }
+    }
+    added
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "ios",
+    target_os = "android"
+)))]
 #[cfg_attr(test, allow(dead_code))]
 fn add_system_roots(_builder: &mut X509StoreBuilder) -> anyhow::Result<bool> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use openssl::stack::Stack;
+    use openssl::x509::store::X509StoreBuilder;
+    use openssl::x509::{X509, X509Ref, X509StoreContext};
+
+    fn verifies(store: &openssl::x509::store::X509Store, cert: &X509Ref) -> bool {
+        let mut context = X509StoreContext::new().unwrap();
+        let chain = Stack::new().unwrap();
+        context
+            .init(store, cert, &chain, |context| context.verify_cert())
+            .unwrap()
+    }
+
+    #[test]
+    fn mobile_trusts_mozillas_roots_and_not_an_authority_outside_them() {
+        let mut builder = X509StoreBuilder::new().unwrap();
+        assert!(super::add_mozilla_roots(&mut builder));
+        let store = builder.build();
+        // Every root is there (each one is its own chain), well over a hundred of them.
+        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+        assert!(roots.len() > 100);
+        let parsed: Vec<X509> = roots
+            .iter()
+            .filter_map(|root| X509::from_der(root.as_ref()).ok())
+            .collect();
+        assert!(parsed.len() > 100);
+        assert!(
+            parsed.iter().filter(|root| verifies(&store, root)).count() > 100,
+            "Mozilla's roots verify against the store"
+        );
+        // The tests' own authority (and what it issued) is not one of them.
+        let ours = &super::super::tests::authority().cert;
+        assert!(!verifies(&store, ours));
+    }
 }

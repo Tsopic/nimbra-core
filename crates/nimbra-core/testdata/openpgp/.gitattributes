@@ -1,0 +1,6 @@
+# The messages are CRLF on purpose (RFC 5322 on the wire) and signatures cover exact
+# bytes: git must never convert line endings here.
+*.eml -text
+*.asc -text
+*.gpg binary
+generate.sh text eol=lf

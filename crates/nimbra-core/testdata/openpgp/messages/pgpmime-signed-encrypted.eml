@@ -1,0 +1,40 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Budget approved
+Date: Tue, 22 Dec 2026 11:05:00 +0100
+Message-ID: <signed-encrypted-0006@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted;
+ protocol="application/pgp-encrypted";
+ boundary="------------enc-0006"
+
+This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)
+--------------enc-0006
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--------------enc-0006
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4D6UQQbOkBJfMSAQdARDOGWTYOfr0V//r/QG8HSHIsSl3qlz2NQaWtZxyntxww
+orQz50G+ycZlKcemOHkfJyEz/pZJfXjcVFTTFrdD+mozo9qdNTNMU/Q0ELIPk3pl
+hF4DpuoqUaoH4a8SAQdAycM/PVbLnk2SI/MVGlLmGYAWBvpeeY+W6r8TLDgYEXYw
+eVwv4hSWOdi7vM1wFtWuufaVDR3ci739TW1JEhDzVq016yd4Y7WG7pfOIxp6RJI8
+0sCqASOciF+lbeJVZt3ObKeixDeliPiSC9oaEm1y6Q1HqxWqgglNTJSe9/uiM49J
+o1Or+OsyJqXN1pUP3ShKpIFweW1wWC7nHy9WZRjLwfkp0/S68xhO+wsIws0lPTXm
+Nq5WUDbnK7z2eVjimUgJpvIK/+XfdkNVqXrjKZBQS4QvBiKwxgDb7kub+cCqbTrp
+BocKmnTflkU/3vUAjgZYiGgbHTweHrn6ICSbF7RCxlqkxB00rhNhw1jQrYWMSJ2K
+wL05IsKPwQNNCquJ+SDZL+gHG0N9hJ7ORrRVPwCBwfjjioo5hCOmEXcNJz2hQcjB
+W+i6jmsdSEX8mlzUSZanET95g/dEsjBhzyFD7tbm8iV8q5nd26sZJXY76MwALUxP
+30BQCYOIsmWcJ4xDn6/9ZUrG0TUns3kY1Xnp1urdx4w1+XDhwfkd4l0UAjslnQb0
+4DUYz1t31yblSoNo3+nvc/wOdAA5iZBeMoSjN30=
+=ul62
+-----END PGP MESSAGE-----
+
+--------------enc-0006--

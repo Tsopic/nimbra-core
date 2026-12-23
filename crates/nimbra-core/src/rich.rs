@@ -58,7 +58,8 @@ pub struct Span {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
-    /// Destination, already limited to http, https and mailto.
+    /// Destination, already limited to http, https, mailto and links to an email
+    /// (`links::parse`: `nimbra://message/…`).
     pub link: Option<String>,
 }
 
@@ -97,7 +98,7 @@ pub fn from_text(paragraphs: Vec<String>) -> Vec<Block> {
             let spans = find_urls(&text)
                 .into_iter()
                 .map(|range| Span {
-                    link: Some(text[range.clone()].to_string()),
+                    link: Some(link_to(&text[range.clone()])),
                     range,
                     bold: false,
                     italic: false,
@@ -112,25 +113,195 @@ pub fn from_text(paragraphs: Vec<String>) -> Vec<Block> {
         .collect()
 }
 
+/// Where `text` writes out an address to link: a web address (`http://`, `https://`,
+/// `www.` or a bare domain with a common ending), a link to an email (`message_links`) or an
+/// email address. `link_to` gives each one's destination.
 fn find_urls(text: &str) -> Vec<Range<usize>> {
+    let mut found = web_addresses(text);
+    // One inside a web address (`https://x.example/?to=nimbra:message/…`) is part of it.
+    for link in message_links(text) {
+        if !found
+            .iter()
+            .any(|url| url.start < link.end && link.start < url.end)
+        {
+            found.push(link);
+        }
+    }
+    for email in emails(text).into_iter().chain(bare_domains(text)) {
+        if !found
+            .iter()
+            .any(|url| url.start < email.end && email.start < url.end)
+        {
+            found.push(email);
+        }
+    }
+    found.sort_by_key(|range| range.start);
+    found
+}
+
+/// Where a link to `address`, written out in mail as `find_urls` finds it, goes: a web
+/// address without its scheme opens as https, an email address writes to it.
+fn link_to(address: &str) -> String {
+    if address.contains("://") || crate::links::is_link(address) {
+        address.to_string()
+    } else if address.contains('@') && !address.contains(['/', '?', '#', ':']) {
+        format!("mailto:{address}")
+    } else {
+        format!("https://{address}")
+    }
+}
+
+/// Sentence punctuation right after an address is not part of it.
+const TRAILING: [char; 9] = ['.', ',', ')', ']', ';', ':', '!', '?', '\''];
+
+fn web_addresses(text: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(offset) = text[from..].find("http") {
+    while let Some(offset) = text[from..].find(['h', 'H', 'w', 'W']) {
         let start = from + offset;
         let rest = &text[start..];
-        if !(rest.starts_with("https://") || rest.starts_with("http://")) {
-            from = start + 4;
+        let starts = |prefix: &str| {
+            rest.as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        };
+        let scheme = if starts("https://") {
+            "https://".len()
+        } else if starts("http://") {
+            "http://".len()
+        } else if starts("www.") && !text[..start].ends_with(continues_word) {
+            0
+        } else {
+            from = start + 1;
             continue;
-        }
+        };
         let len = rest
             .find(|c: char| c.is_whitespace() || "<>\"".contains(c))
             .unwrap_or(rest.len());
-        // Sentence punctuation right after a URL is not part of it.
-        let url = rest[..len].trim_end_matches(['.', ',', ')', ']', ';', ':', '!', '?', '\'']);
-        if url.len() > "https://".len() {
+        let len = before_entity(&rest[..len]);
+        let url = rest[..len].trim_end_matches(TRAILING);
+        // After `www.`, a host name of its own: `www.example.com`, not `www.nodomain`.
+        let linked = if scheme > 0 {
+            url.len() > scheme
+        } else {
+            // A `www.` cut to `www` by its trailing dot names no host (and has no byte 4).
+            url.get(4..).is_some_and(|rest| {
+                host_named(&rest[..rest.find(['/', '?', '#', ':']).unwrap_or(rest.len())])
+            })
+        };
+        if linked {
             found.push(start..start + url.len());
         }
-        from = start + len.max(4);
+        from = start + len.max(1);
+    }
+    found
+}
+
+/// Links to an email written out in `text`, only those `links::parse` reads: any other
+/// `nimbra:` address stays text.
+fn message_links(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = find_ascii_ci(&text[from..], "nimbra:") {
+        let start = from + offset;
+        let rest = &text[start..];
+        let len = rest
+            .find(|c: char| c.is_whitespace() || "<>\"".contains(c))
+            .unwrap_or(rest.len());
+        let link = rest[..before_entity(&rest[..len])].trim_end_matches(TRAILING);
+        if !text[..start].ends_with(continues_word) && crate::links::parse(link).is_some() {
+            found.push(start..start + link.len());
+        }
+        from = start + len;
+    }
+    found
+}
+
+/// Endings a bare domain (`google.com/maps`) is linked with: common ones only, and none that
+/// is also a file type (`.zip`, `.mov`, `.md`, `.sh`), so file names and `node.js` stay text.
+const BARE_ENDINGS: &[&str] = &[
+    "com", "org", "net", "edu", "gov", "io", "co", "ai", "app", "dev", "me", "us", "uk", "ca",
+    "de", "fr", "nl", "eu", "au", "nz", "in", "jp", "it", "es", "ch", "se", "no", "dk", "fi", "be",
+    "at", "ie", "pl", "br", "mx", "cn", "ru", "kr", "tw", "hk", "sg", "za", "ar", "cl", "pt", "gr",
+    "cz", "tr", "il", "ua", "ro", "hu", "vn", "tv", "info", "biz", "xyz", "online", "site",
+    "store", "tech", "blog", "shop", "cloud", "news", "email", "studio", "design",
+];
+
+/// Bare domains written out as words, with a path or not: `google.com`, `shop.co.uk/sale`.
+fn bare_domains(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    // `;` too: in markup, `&nbsp;google.com&gt;` is a domain between entities.
+    for word in text.split(|c: char| c.is_whitespace() || "<>\"(;".contains(c)) {
+        let start = at;
+        at += word.len()
+            + text[at + word.len()..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        let word = word[..before_entity(word)].trim_end_matches(TRAILING);
+        let host = &word[..word.find(['/', '?', '#', ':']).unwrap_or(word.len())];
+        let ending = host.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        if host_named(host) && BARE_ENDINGS.contains(&ending.as_str()) {
+            found.push(start..start + word.len());
+        }
+    }
+    found
+}
+
+/// How much of `address` comes before an entity that ends it in markup (`URL_ENDS`).
+fn before_entity(address: &str) -> usize {
+    URL_ENDS
+        .iter()
+        .filter_map(|e| address.find(e))
+        .fold(address.len(), usize::min)
+}
+
+/// Whether a character before `www.` or an email address makes it part of a longer word.
+fn continues_word(c: char) -> bool {
+    c.is_alphanumeric() || "._%+-/@".contains(c)
+}
+
+/// A host name with a top-level domain: `example.com`, not `localhost` or `1.2.3`.
+fn host_named(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic))
+}
+
+fn emails(text: &str) -> Vec<Range<usize>> {
+    let local_char = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
+    let domain_char = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let before = &text[..at];
+        let start = before
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| local_char(c))
+            .last()
+            .map_or(at, |(i, _)| i);
+        let after = &text[at + 1..];
+        let domain = after[..after.find(|c: char| !domain_char(c)).unwrap_or(after.len())]
+            .trim_end_matches(TRAILING);
+        let local = &text[start..at];
+        if local.is_empty()
+            || local.starts_with('.')
+            || local.ends_with('.')
+            || text[..start].ends_with(continues_word)
+            || !host_named(domain)
+        {
+            continue;
+        }
+        found.push(start..at + 1 + domain.len());
     }
     found
 }
@@ -148,7 +319,8 @@ const URL_ENDS: &[&str] = &["&lt", "&gt", "&quot", "&apos", "&nbsp", "&#"];
 
 /// `html` with each web address written out as text (`http://` or `https://`, outside a
 /// link) made a link, as Gmail shows one, for the email's own view: the reader links them
-/// itself (`from_html`). Only text between tags changes; tags, comments and the text of
+/// itself (`from_html`). Links to an email (`nimbra://message/…`) stay text here: that view
+/// follows only web and mail links. Only text between tags changes; tags, comments and the text of
 /// links, scripts, styles and form fields stay byte for byte.
 pub fn link_bare_urls(html: &str) -> String {
     let mut out = String::with_capacity(html.len() + html.len() / 64);
@@ -245,27 +417,18 @@ fn find_ascii_ci(hay: &str, needle: &str) -> Option<usize> {
 
 /// Text from between tags, with its web addresses linked when `link`.
 fn push_linked(out: &mut String, text: &str, link: bool) {
-    if !link || !text.contains("http") {
+    if !link || !(text.contains('.') || text.contains("://")) {
         out.push_str(text);
         return;
     }
     let mut at = 0;
     for url in find_urls(text) {
-        let mut end = url.end;
-        if let Some(cut) = URL_ENDS
-            .iter()
-            .filter_map(|e| text[url.clone()].find(e))
-            .min()
-        {
-            end = url.start + cut;
-        }
-        let address =
-            text[url.start..end].trim_end_matches(['.', ',', ')', ']', ';', ':', '!', '?', '\'']);
-        if address.len() <= "https://".len() {
+        let address = &text[url.clone()];
+        if crate::links::is_link(address) {
             continue;
         }
         out.push_str(&text[at..url.start]);
-        out.push_str(&format!("<a href=\"{address}\">{address}</a>"));
+        out.push_str(&format!("<a href=\"{}\">{address}</a>", link_to(address)));
         at = url.start + address.len();
     }
     out.push_str(&text[at..]);
@@ -605,7 +768,7 @@ impl Builder {
             if styled && at < url.start {
                 self.push_span(at..url.start, self.link.clone());
             }
-            let link = self.text[url.clone()].to_string();
+            let link = link_to(&self.text[url.clone()]);
             self.push_span(url.clone(), Some(link));
             at = url.end;
         }
@@ -727,12 +890,16 @@ fn is_hidden(style: Option<&str>) -> bool {
     style.contains("display:none") || style.contains("visibility:hidden")
 }
 
-/// Only schemes that are safe to hand to the system: no `javascript:`, `file:`, `data:`.
+/// Only schemes that are safe to hand to the system: no `javascript:`, `file:`, `data:`. Of
+/// `nimbra:`, only a link to an email, which only ever opens it (`links`).
 fn safe_link(href: &str) -> Option<String> {
     let href = href.trim();
     let lower = href.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:"))
-        .then(|| href.to_string())
+    (lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:")
+        || crate::links::parse(href).is_some())
+    .then(|| href.to_string())
 }
 
 fn is_remote_image(src: &str) -> bool {
@@ -993,6 +1160,68 @@ mod tests {
     }
 
     #[test]
+    fn links_to_an_email_are_kept_and_no_other_nimbra_link_is() {
+        let good = "nimbra://message/%3CCAF1%2Bx@mail.gmail.com%3E";
+        let links = |blocks: &[Block]| -> Vec<(String, String)> {
+            let of = |b: &Block| {
+                let found = b.spans.iter().filter_map(|s| {
+                    let link = s.link.clone()?;
+                    Some((b.text[s.range.clone()].to_string(), link))
+                });
+                found.collect::<Vec<_>>()
+            };
+            blocks.iter().flat_map(of).collect()
+        };
+        let same = |link: &str| (link.to_string(), link.to_string());
+        // A link in the email, and one written out in it or in plain text.
+        assert_eq!(
+            links(&from_html(&format!(
+                "<p><a href='{good}'>the email</a></p>"
+            ))),
+            [("the email".to_string(), good.to_string())]
+        );
+        assert_eq!(
+            links(&from_html(&format!("<p>See {good}.</p>"))),
+            [same(good)]
+        );
+        let text = format!("é ({good}), NIMBRA:message/1~a@x.example; www.x.example");
+        assert_eq!(
+            links(&from_text(vec![text])),
+            [
+                same(good),
+                same("NIMBRA:message/1~a@x.example"),
+                ("www.x.example".into(), "https://www.x.example".into())
+            ]
+        );
+        // Part of a web address, it is that address's.
+        let web = format!("https://x.example/?to={good}");
+        assert_eq!(links(&from_text(vec![web.clone()])), [same(&web)]);
+
+        for bad in [
+            "nimbra://thread/1",
+            "nimbra://inbox/a",
+            "nimbra://notification?id=1",
+            "nimbra://message/",
+            "nimbra://message/%3Ca%20b%3E",
+            "nimbra://message/%ZZ",
+            "nimbra-image:https",
+            "xnimbra://message/1",
+            "message://%3C1%3E",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///etc/passwd",
+            "tel:123",
+        ] {
+            let html = format!("<p><a href='{bad}'>open</a></p>");
+            assert_eq!(links(&from_html(&html)), [], "{bad}");
+            assert_eq!(links(&from_text(vec![bad.into()])), [], "{bad}");
+        }
+        // The email's own view is left as it is.
+        let html = format!("<p>See {good} now.</p>");
+        assert_eq!(link_bare_urls(&html), html);
+    }
+
+    #[test]
     fn scripts_styles_and_hidden_text_are_dropped() {
         let blocks = from_html(
             "<html><head><style>p{color:red}</style></head><body>\
@@ -1149,6 +1378,81 @@ mod tests {
             .filter_map(|s| s.link.as_deref())
             .collect();
         assert_eq!(links, ["https://example.com/a?b=1", "http://x.test/y"]);
+    }
+
+    #[test]
+    fn www_and_email_addresses_written_as_text_become_links() {
+        let blocks = from_text(vec![
+            "Order at www.Example.com/shop?id=2. Mail ana.b+x@mail.example.org, or \
+             <sales@example.co.uk>; WWW.caps.example works too."
+                .into(),
+        ]);
+        let text = &blocks[0].text;
+        let links: Vec<_> = blocks[0]
+            .spans
+            .iter()
+            .map(|s| (&text[s.range.clone()], s.link.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (
+                    "www.Example.com/shop?id=2",
+                    "https://www.Example.com/shop?id=2"
+                ),
+                (
+                    "ana.b+x@mail.example.org",
+                    "mailto:ana.b+x@mail.example.org"
+                ),
+                ("sales@example.co.uk", "mailto:sales@example.co.uk"),
+                ("WWW.caps.example", "https://WWW.caps.example"),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_domains_with_a_common_ending_become_links() {
+        let blocks = from_text(vec![
+            "Try google.com, (shop.co.uk/sale) or medium.com/@ana; not notes.md.".into(),
+        ]);
+        let text = &blocks[0].text;
+        let links: Vec<_> = blocks[0]
+            .spans
+            .iter()
+            .map(|s| (&text[s.range.clone()], s.link.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("google.com", "https://google.com"),
+                ("shop.co.uk/sale", "https://shop.co.uk/sale"),
+                ("medium.com/@ana", "https://medium.com/@ana"),
+            ]
+        );
+    }
+
+    #[test]
+    fn look_alikes_of_www_and_email_addresses_are_not_links() {
+        for text in [
+            "node.js, report.pdf, archive.zip, e.g. and v1.2.3",
+            "www.nodomain and xwww.nodomain",
+            "Go to www. now, or www.) and (www.), then www.",
+            "WWW.",
+            "@handle, me@localhost, pkg@1.2.3, a@b.c and .a@example.com",
+            "See https://x.example/@ana@b.example for it",
+        ] {
+            let links: Vec<_> = from_text(vec![text.into()])[0]
+                .spans
+                .iter()
+                .filter_map(|s| s.link.clone())
+                .collect();
+            let expected: &[&str] = if text.starts_with("See") {
+                &["https://x.example/@ana@b.example"]
+            } else {
+                &[]
+            };
+            assert_eq!(links, expected, "{text}");
+        }
     }
 
     #[test]
@@ -1341,6 +1645,19 @@ mod tests {
             "<p class=\"x>y\">See <a href=\"https://wormhole.app/a?b=1&amp;c=2\">\
              https://wormhole.app/a?b=1&amp;c=2</a>, then &lt;<a href=\"https://angle.example/p\">\
              https://angle.example/p</a>&gt; and https://</p>"
+        );
+    }
+
+    #[test]
+    fn the_emails_own_view_links_www_and_email_addresses_written_as_text() {
+        let html = "<p>Ana &lt;ana@example.com&gt; at www.example.com/a?b=1&amp;c=2.&nbsp;google.com&gt; \
+                    <a href='mailto:x@y.example'>x@y.example</a></p>";
+        assert_eq!(
+            link_bare_urls(html),
+            "<p>Ana &lt;<a href=\"mailto:ana@example.com\">ana@example.com</a>&gt; at \
+             <a href=\"https://www.example.com/a?b=1&amp;c=2\">www.example.com/a?b=1&amp;c=2</a>.&nbsp;\
+             <a href=\"https://google.com\">google.com</a>&gt; \
+             <a href='mailto:x@y.example'>x@y.example</a></p>"
         );
     }
 

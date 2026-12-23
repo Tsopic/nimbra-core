@@ -315,6 +315,12 @@ impl Response {
         self.0.headers().get(name)?.to_str().ok()
     }
 
+    /// Every value of a header given more than once, those that are text.
+    pub(crate) fn all(&self, name: &str) -> impl Iterator<Item = &str> {
+        let values = self.0.headers().get_all(name).into_iter();
+        values.filter_map(|value| value.to_str().ok())
+    }
+
     /// The URL answered, after any redirects.
     pub(crate) fn get_url(&self) -> String {
         use ureq::ResponseExt as _;

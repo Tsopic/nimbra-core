@@ -9,40 +9,12 @@
 //!   and the sender, so the Sent copy stays readable. Signed first, then encrypted.
 //! - A draft is only ever read by its writer: an encrypted one is encrypted to the sender
 //!   alone, and none is signed. What it asks for is noted in `PROTECTION_HEADER`, so a
-//!   saved draft is sealed for real when it is sent.
+//!   saved draft is sealed for real when it is sent (`protection`).
 
 use anyhow::Result;
 
 use super::{Keys, NoCertificate, Protection, book, cms};
 use crate::mail::{push_base64, random_hex};
-
-/// The header a draft notes its protection in: `sign`, `encrypt` or both, by commas.
-pub(crate) const PROTECTION_HEADER: &str = "X-Nimbra-Protection";
-
-impl Protection {
-    /// The value of `PROTECTION_HEADER` that asks for this.
-    pub(crate) fn header_value(self) -> String {
-        [(self.sign, "sign"), (self.encrypt, "encrypt")]
-            .iter()
-            .filter(|(on, _)| *on)
-            .map(|(_, name)| *name)
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-/// What a `PROTECTION_HEADER` value asks for (nothing it does not know).
-pub(crate) fn protection_of(value: &str) -> Protection {
-    let asks = |name: &str| {
-        value
-            .split(',')
-            .any(|word| word.trim().eq_ignore_ascii_case(name))
-    };
-    Protection {
-        sign: asks("sign"),
-        encrypt: asks("encrypt"),
-    }
-}
 
 /// The entity as it goes out: as it is when nothing is asked; signed and/or encrypted by
 /// `keys`' identity when `sender` is its address; for a draft, encrypted to the sender

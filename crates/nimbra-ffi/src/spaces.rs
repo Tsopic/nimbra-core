@@ -31,6 +31,7 @@ pub(crate) fn spaces_of(settings: &Settings) -> Vec<Space> {
             icon: space.icon.clone(),
             color: space.color.clone(),
             muted: settings.muted_spaces.contains(&space.id),
+            hidden_from_badge: settings.unbadged_spaces.contains(&space.id),
         })
         .collect()
 }
@@ -39,12 +40,6 @@ pub(crate) fn spaces_of(settings: &Settings) -> Vec<Space> {
 /// is on when there are no Spaces.
 pub(crate) fn listed_ids(settings: &Settings) -> Vec<String> {
     settings.space_accounts().map(|a| a.id.clone()).collect()
-}
-
-/// Whether new mail of `account` stays silent for its Space: only a muted Space's, while
-/// there are Spaces.
-pub(crate) fn space_muted(settings: &Settings, account: &str) -> bool {
-    settings.spaces_on() && settings.muted_spaces.contains(settings.space_of(account))
 }
 
 /// How many Spaces a backup file brings, as the Mac counts them: its distinct Spaces up to
@@ -268,11 +263,13 @@ mod tests {
     fn a_muted_space_is_muted_and_silences_only_its_accounts() {
         let mut settings = two_spaces();
         let personal = settings.spaces[0].id.clone();
+        settings.notifications = true;
         settings.mute_space(&personal, true);
         assert!(spaces_of(&settings)[0].muted);
         assert!(!spaces_of(&settings)[1].muted);
-        assert!(space_muted(&settings, "a3"));
-        assert!(!space_muted(&settings, "a1"));
+        assert!(!settings.notifies_account("a3"));
+        assert!(settings.notifies_account("a1"));
+        assert!(!settings.badges_account("a3"));
     }
 
     #[test]
